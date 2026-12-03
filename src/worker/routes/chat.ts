@@ -12,7 +12,7 @@ import type {
   GroundingSource,
   RegulationYear,
 } from "../../shared/types";
-import { callGemini, type GeminiMessage } from "../services/gemini";
+import { callGemini, DEFAULT_GEMINI_MODEL, type GeminiMessage } from "../services/gemini";
 import { getTraceBundle } from "../services/traceStorage";
 import { searchKnowledgeChunks } from "./knowledge";
 
@@ -328,7 +328,7 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
   }));
 
   const apiKey = c.env.GEMINI_API_KEY;
-  const model = c.env.GEMINI_MODEL || "gemini-3.8-flash";
+  const model = c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
 
   let assistantText: string;
   let webSources: GroundingSource[] = [];
@@ -351,6 +351,8 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
         systemInstruction,
         contents,
         enableGoogleSearch: true,
+        thinkingLevel: "MEDIUM",
+        maxOutputTokens: 6144,
       });
       assistantText = result.text;
       webSources = result.webSources;
@@ -421,6 +423,8 @@ async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: 
       model,
       enableGoogleSearch: false,
       temperature: 0.2,
+      thinkingLevel: "LOW",
+      maxOutputTokens: 1024,
       systemInstruction:
         "Summarize the following sim racing coaching conversation excerpt into 3-5 concise bullet points capturing the driver's habits, tracks practiced, drills assigned, preferences, and progress. Omit small talk.",
       contents: [{ role: "user", parts: [{ text: transcript }] }],

@@ -1,5 +1,9 @@
 import type { GroundingSource } from "../../shared/types";
 
+export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
+
+export type ThinkingLevel = "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+
 export interface GeminiMessage {
   role: "user" | "model";
   parts: Array<{ text: string }>;
@@ -12,6 +16,8 @@ export interface GeminiCallOptions {
   contents: GeminiMessage[];
   enableGoogleSearch?: boolean;
   temperature?: number;
+  thinkingLevel?: ThinkingLevel;
+  maxOutputTokens?: number;
 }
 
 export interface GeminiResult {
@@ -21,6 +27,7 @@ export interface GeminiResult {
 }
 
 const FALLBACK_MODELS = [
+  "gemini-4-hydrogen",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
   "gemini-3.5-flash",
@@ -33,21 +40,31 @@ async function attemptGeminiCall(
   systemInstruction: string,
   contents: GeminiMessage[],
   enableGoogleSearch: boolean,
-  temperature: number
+  temperature: number,
+  thinkingLevel: ThinkingLevel,
+  maxOutputTokens: number
 ): Promise<{ ok: true; result: GeminiResult } | { ok: false; status: number; errText: string }> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const generationConfig: Record<string, unknown> = {
+    temperature,
+    maxOutputTokens,
+  };
+
+  if (model.startsWith("gemini-4")) {
+    generationConfig.thinkingConfig = {
+      thinkingLevel,
+    };
+  }
 
   const body: Record<string, unknown> = {
     system_instruction: {
       parts: [{ text: systemInstruction }],
     },
     contents,
-    generationConfig: {
-      temperature,
-      maxOutputTokens: 2048,
-    },
+    generationConfig,
   };
 
   if (enableGoogleSearch) {
@@ -67,7 +84,7 @@ async function attemptGeminiCall(
 
   const data = (await res.json()) as {
     candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       groundingMetadata?: {
         groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
       };
@@ -77,7 +94,8 @@ async function attemptGeminiCall(
   const candidate = data.candidates?.[0];
   const text =
     candidate?.content?.parts
-      ?.map((p) => p.text ?? "")
+      ?.filter((p) => !p.thought)
+      .map((p) => p.text ?? "")
       .join("")
       .trim() || "I couldn't generate a response right now—could you try asking that again?";
 
@@ -100,9 +118,9 @@ async function attemptGeminiCall(
 }
 
 /**
- * Calls Gemini with automatic free-tier resilience:
- * - If Google Search Grounding hits 429 (free-tier quota limit), retries without search tool.
- * - If a model hits 429/503/404 (demand spike or quota), falls back down the Flash chain.
+ * Calls Gemini with automatic quota/outage resilience:
+ * - If Google Search Grounding hits 429, retries without search tool.
+ * - If a model hits 429/503/404 (demand spike or quota), falls back down the model chain.
  */
 export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult> {
   const {
@@ -112,6 +130,8 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
     contents,
     enableGoogleSearch = true,
     temperature = 0.65,
+    thinkingLevel = "MEDIUM",
+    maxOutputTokens = 6144,
   } = opts;
 
   const modelOrder = [model, ...FALLBACK_MODELS.filter((m) => m !== model)];
@@ -127,13 +147,15 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
         systemInstruction,
         contents,
         true,
-        temperature
+        temperature,
+        thinkingLevel,
+        maxOutputTokens
       );
       if (attempt.ok) return attempt.result;
 
       lastError = `Gemini API error (${attempt.status}): ${attempt.errText.slice(0, 300)}`;
       if (attempt.status === 429) {
-        // Free-tier Google Search grounding often returns 429 — disable search and retry same model
+        // Google Search grounding quota hit — disable search and retry same model
         searchAllowed = false;
       } else if (attempt.status !== 503 && attempt.status !== 404) {
         throw new Error(lastError);
@@ -147,7 +169,9 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
       systemInstruction,
       contents,
       false,
-      temperature
+      temperature,
+      thinkingLevel,
+      maxOutputTokens
     );
     if (plainAttempt.ok) return plainAttempt.result;
 

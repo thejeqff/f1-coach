@@ -4,7 +4,7 @@
 interface __BaseEnv_Env {
 	TELEMETRY_BUCKET: R2Bucket;
 	DB: D1Database;
-	GEMINI_MODEL: "gemini-3.8-flash";
+	GEMINI_MODEL: "gemini-4-hydrogen";
 	AUTH_MODE: "dev";
 }
 declare namespace Cloudflare {
