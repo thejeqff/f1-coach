@@ -19,7 +19,7 @@
     {
       "binding": "DB",
       "database_name": "f1-coach-db",
-      "database_id": "local-f1-coach-db",
+      "database_id": "f8eb6814-17a4-4eaa-aff2-0e3fee79c2e8",
       "migrations_dir": "migrations"
     }
   ],
@@ -31,6 +31,6 @@
   ],
   "vars": {
     "GEMINI_MODEL": "gemini-4-hydrogen",
-    "AUTH_MODE": "dev"
+    "AUTH_MODE": "cloudflare-access"
   }
 }
