@@ -111,65 +111,87 @@ chatRoutes.post("/", async (c) => {
   ).all<{ role: string; content: string }>();
   recentRows.reverse();
 
-  // 3. Load Attached Telemetry Context (or latest session summary)
+  // 3. Load Full Session Catalog + Narrow Down Relevant Sessions for Deep Telemetry
   let telemetryContext = "";
   let activeTrackCity = "";
   let activeRegYear: RegulationYear = "2026";
+  const matchedTrackCities = new Set<string>();
 
-  const targetSessionId =
-    sessionId ??
-    (
-      await c.env.DB.prepare("SELECT id FROM sessions ORDER BY created_at DESC LIMIT 1").first<{
-        id: string;
-      }>()
-    )?.id ??
-    null;
+  const { results: allSessions } = await c.env.DB.prepare(
+    `SELECT id, game_display_name, filename, car_id, track_raw, track_city,
+            track_length_m, regulation_year, session_type, recorded_at, weather,
+            track_temp_c, air_temp_c, best_lap_s, valid_lap_count, total_lap_count,
+            user_notes, setup_json, assists_json, r2_trace_key
+     FROM sessions
+     ORDER BY recorded_at DESC, created_at DESC
+     LIMIT 500`
+  ).all<Record<string, unknown>>();
 
-  if (targetSessionId) {
-    const sess = await c.env.DB.prepare("SELECT * FROM sessions WHERE id = ?")
-      .bind(targetSessionId)
-      .first<Record<string, unknown>>();
+  if (allSessions.length > 0) {
+    const indexLines = allSessions.map((s) => {
+      const note = String(s.user_notes || "").trim();
+      return `- [${s.id === sessionId ? "OPEN IN STUDIO | " : ""}${String(s.recorded_at).slice(0, 10)}] ${s.track_city} · ${s.regulation_year} ${s.session_type} · ${s.car_id} | Best ${formatLapTime(s.best_lap_s !== null ? Number(s.best_lap_s) : null)} | ${s.valid_lap_count}/${s.total_lap_count} valid laps | ${s.weather}${note ? ` | Note: ${note}` : ""} (${s.filename})`;
+    });
 
-    if (sess) {
-      activeTrackCity = String(sess.track_city || "");
-      activeRegYear = (String(sess.regulation_year || "2026") as RegulationYear) || "2026";
+    const selectedSessions = selectRelevantSessions(allSessions, sessionId, userText, 6);
+    const detailBlocks: string[] = [];
+
+    for (const sess of selectedSessions) {
+      const sid = String(sess.id);
+      const trackCity = String(sess.track_city || "");
+      const regYear = (String(sess.regulation_year || "2026") as RegulationYear) || "2026";
+      if (!activeTrackCity) {
+        activeTrackCity = trackCity;
+        activeRegYear = regYear;
+      }
+      if (trackCity) matchedTrackCities.add(trackCity);
+
       groundingSources.push({
         type: "telemetry",
-        title: `${sess.car_id} @ ${sess.track_city} (${sess.regulation_year} ${sess.session_type})`,
+        title: `${sess.car_id} @ ${trackCity} (${sess.regulation_year} ${sess.session_type})`,
       });
 
+      const note = String(sess.user_notes || "").trim();
       const parts: string[] = [
-        `SESSION: ${sess.game_display_name} | ${sess.regulation_year} Regs | ${sess.car_id} @ ${sess.track_city} (${sess.track_length_m}m) | ${sess.session_type}`,
+        `=== SESSION: ${sess.game_display_name} | ${sess.regulation_year} Regs | ${sess.car_id} @ ${trackCity} (${sess.track_length_m}m) | ${sess.session_type}${sid === sessionId ? " [CURRENTLY OPEN]" : ""} ===`,
+        `Date: ${sess.recorded_at} | File: ${sess.filename}${note ? ` | User Note: ${note}` : ""}`,
         `Weather: ${sess.weather} (Track ${cToF(Number(sess.track_temp_c || 0))}°F / Air ${cToF(Number(sess.air_temp_c || 0))}°F) | Best Lap: ${formatLapTime(sess.best_lap_s !== null ? Number(sess.best_lap_s) : null)}`,
         `Setup: ${sess.setup_json}`,
         `Assists: ${sess.assists_json}`,
       ];
 
-      // Include deterministic lap summaries + corner-by-corner metrics in Imperial + mm:ss.xxx
       const { results: lapRows } = await c.env.DB.prepare(
         "SELECT * FROM laps WHERE session_id = ? ORDER BY lap_number ASC"
       )
-        .bind(targetSessionId)
+        .bind(sid)
         .all<Record<string, unknown>>();
 
       if (lapRows.length > 0) {
-        parts.push("\n[LAP-BY-LAP SUMMARY (mm:ss.xxx, mph, °F, lbs)]");
+        parts.push("[LAP-BY-LAP SUMMARY (mm:ss.xxx, mph, °F, lbs)]");
         for (const l of lapRows) {
-          const st = Number(l.is_partial) === 1 ? "PARTIAL" : Number(l.is_best) === 1 ? "BEST" : Number(l.is_valid) === 1 ? "VALID" : "INVALID";
+          const st =
+            Number(l.is_partial) === 1
+              ? "PARTIAL"
+              : Number(l.is_best) === 1
+                ? "BEST"
+                : Number(l.is_valid) === 1
+                  ? "VALID"
+                  : "INVALID";
           parts.push(
             `Lap ${l.lap_number}: ${formatLapTime(Number(l.lap_time_s))} [${st}] | ${l.compound} | Top ${kphToMph(Number(l.max_speed_kph))} mph | Avg Tyre ${cToF(Number(l.avg_tyre_temp_c))}°F (max ${cToF(Number(l.max_tyre_temp_c))}°F) | Wear F:${Math.max(Number(l.wear_fl_pct), Number(l.wear_fr_pct))}% R:${Math.max(Number(l.wear_rl_pct), Number(l.wear_rr_pct))}% | Fuel ${kgToLbs(Number(l.fuel_end_kg))} lbs | ERS ${l.ers_end_pct}% | Lockups:${l.lockup_events} Spin:${l.wheelspin_events}`
           );
         }
       }
 
-      const chosenLaps =
-        lapNumbers.length > 0
-          ? lapRows.filter((l) => lapNumbers.includes(Number(l.lap_number)))
-          : lapRows.filter((l) => Number(l.is_best) === 1).slice(0, 1);
+      const useExplicitLaps = sid === sessionId && lapNumbers.length > 0;
+      const chosenLaps = useExplicitLaps
+        ? lapRows.filter((l) => lapNumbers.includes(Number(l.lap_number)))
+        : lapRows.filter((l) => Number(l.is_best) === 1).slice(0, 1);
+      const fallbackLaps = chosenLaps.length > 0 ? chosenLaps : lapRows.slice(0, 1);
 
-      if (chosenLaps.length > 0) {
-        parts.push("\n[CORNER-BY-CORNER DETERMINISTIC METRICS FOR SELECTED LAPS]");
-        for (const l of chosenLaps) {
+      if (fallbackLaps.length > 0) {
+        parts.push("[CORNER-BY-CORNER DETERMINISTIC METRICS]");
+        for (const l of fallbackLaps) {
           const corners = JSON.parse(String(l.corner_metrics_json || "[]")) as CornerMetric[];
           parts.push(`Lap ${l.lap_number} (${formatLapTime(Number(l.lap_time_s))}, ${l.compound}):`);
           for (const cm of corners) {
@@ -183,9 +205,8 @@ chatRoutes.post("/", async (c) => {
           }
         }
 
-        // Also pull compact adaptive corner-focused samples from R2 for the selected lap(s)
         const r2Key = String(sess.r2_trace_key || "");
-        if (r2Key && lapNumbers.length > 0) {
+        if (r2Key && useExplicitLaps) {
           const bundles = await getTraceBundle(c.env.TELEMETRY_BUCKET, r2Key);
           if (bundles.length > 0) {
             for (const ln of lapNumbers.slice(0, 2)) {
@@ -202,42 +223,54 @@ chatRoutes.post("/", async (c) => {
                       `${p.d}m:t=${formatLapTime(p.t)},v=${kphToMph(p.spd)}mph,thr=${p.thr}%,brk=${p.brk}%,g=${p.g},str=${p.str},ers=${p.ers}%`
                   )
                   .join(" | ");
-                parts.push(`\n[ADAPTIVE CORNER TRACE — LAP ${ln}]\n${compact}`);
+                parts.push(`[ADAPTIVE CORNER TRACE — LAP ${ln}]\n${compact}`);
               }
             }
           }
         }
       }
 
-      telemetryContext = parts.join("\n");
+      detailBlocks.push(parts.join("\n"));
     }
+
+    telemetryContext = [
+      `[ALL UPLOADED TELEMETRY SESSIONS INDEX (${allSessions.length} total)]`,
+      ...indexLines,
+      "",
+      `[DETAILED TELEMETRY FOR ${selectedSessions.length} MATCHED SESSION(S)]`,
+      ...detailBlocks,
+    ].join("\n");
   }
 
   // 4. Verified Track & Game Mechanics Grounding (Anti-Hallucination)
-  let trackRefText = "";
-  if (activeTrackCity) {
-    const ref = getTrackReference(activeTrackCity);
+  const trackRefs: string[] = [];
+  for (const city of [...matchedTrackCities].slice(0, 3)) {
+    const ref = getTrackReference(city);
     if (ref) {
       groundingSources.push({
         type: "reference",
         title: `Verified Circuit Data: ${ref.circuit_name} (${ref.turns_count} turns)`,
       });
-      trackRefText = [
-        `VERIFIED CIRCUIT REFERENCE — ${ref.circuit_name} (${ref.city}, ${ref.country}, ${ref.length_m}m, ${ref.turns_count} turns, ${ref.downforce_profile} downforce):`,
-        ref.key_characteristics,
-        "Verified Turns:",
-        ...ref.corners.map(
-          (cn) =>
-            `  - ${cn.turn}${cn.name ? ` (${cn.name})` : ""} [${cn.direction}, ${cn.type}, ~${Math.round(
-              cn.approx_dist_pct * ref.length_m
-            )}m]: ${cn.cue}`
-        ),
-      ].join("\n");
+      trackRefs.push(
+        [
+          `VERIFIED CIRCUIT REFERENCE — ${ref.circuit_name} (${ref.city}, ${ref.country}, ${ref.length_m}m, ${ref.turns_count} turns, ${ref.downforce_profile} downforce):`,
+          ref.key_characteristics,
+          "Verified Turns:",
+          ...ref.corners.map(
+            (cn) =>
+              `  - ${cn.turn}${cn.name ? ` (${cn.name})` : ""} [${cn.direction}, ${cn.type}, ~${Math.round(
+                cn.approx_dist_pct * ref.length_m
+              )}m]: ${cn.cue}`
+          ),
+        ].join("\n")
+      );
     }
   }
+  const trackRefText = trackRefs.join("\n\n");
 
   // 5. Personal Knowledge Library Retrieval (Uploaded Gemini Notebook docs)
-  const kbHits = await searchKnowledgeChunks(c.env.DB, `${activeTrackCity} ${userText}`, 4);
+  const kbQuery = `${[...matchedTrackCities].join(" ")} ${userText}`.trim();
+  const kbHits = await searchKnowledgeChunks(c.env.DB, kbQuery, 4);
   let kbText = "";
   if (kbHits.length > 0) {
     const uniqueTitles = [...new Set(kbHits.map((k) => k.doc_title))];
@@ -451,4 +484,89 @@ async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: 
   } catch (err) {
     console.error(JSON.stringify({ event: "memory_summarize_error", error: String(err) }));
   }
+}
+
+function selectRelevantSessions(
+  allSessions: Array<Record<string, unknown>>,
+  openSessionId: string | null,
+  userText: string,
+  maxCount: number
+): Array<Record<string, unknown>> {
+  const q = userText.toLowerCase();
+  const isBroadQuery = /\b(all|compare|comparison|recent|last|history|progress|trend|sessions?|attempts?|best|pb|across|overall|summary)\b/i.test(
+    q
+  );
+
+  const typeMatchesQuery = (sessionType: string): boolean => {
+    const st = sessionType.toLowerCase();
+    if (st === "gp" && /\b(gp|grand prix|race)\b/.test(q)) return true;
+    if (st === "sprint" && /\bsprint\b/.test(q)) return true;
+    if (st.startsWith("q") && /\b(quali|qualifying|q1|q2|q3)\b/.test(q)) return true;
+    if (st.startsWith("sq") && /\b(sprint quali|sq1|sq2|sq3)\b/.test(q)) return true;
+    if (st.startsWith("fp") && /\b(practice|fp1|fp2|fp3)\b/.test(q)) return true;
+    if (st === "time trial" && /\b(time trial|tt)\b/.test(q)) return true;
+    return q.includes(st);
+  };
+
+  const openSession = openSessionId
+    ? allSessions.find((s) => String(s.id) === openSessionId) ?? null
+    : null;
+
+  const scored = allSessions
+    .filter((s) => String(s.id) !== openSessionId)
+    .map((s, idx) => {
+      let score = 0;
+      const city = String(s.track_city || "").toLowerCase();
+      const raw = String(s.track_raw || "").toLowerCase();
+      const car = String(s.car_id || "").toLowerCase();
+      const reg = String(s.regulation_year || "").toLowerCase();
+      const stype = String(s.session_type || "");
+      const weather = String(s.weather || "").toLowerCase();
+      const notes = String(s.user_notes || "").toLowerCase();
+      const filename = String(s.filename || "").toLowerCase();
+
+      if (city && q.includes(city)) score += 6;
+      else if (raw && raw.split(/[\s_-]+/).some((w) => w.length >= 4 && q.includes(w))) score += 4;
+
+      if (stype && typeMatchesQuery(stype)) score += 4;
+      if (reg && q.includes(reg)) score += 2;
+      if (car && car.split(/[\s_-]+/).some((w) => w.length >= 3 && q.includes(w))) score += 3;
+      if (weather && (q.includes(weather) || (/\b(wet|rain)\b/.test(q) && /wet|rain|storm/.test(weather)))) {
+        score += 2;
+      }
+      if (notes && notes.split(/\s+/).some((w) => w.length >= 3 && q.includes(w))) score += 4;
+      if (/\b(fail|failed|dnf|crash|retire)\b/.test(q) && /\b(fail|dnf|crash|retire)\b/.test(notes)) {
+        score += 4;
+      }
+      if (filename && q.includes(filename)) score += 6;
+      if (isBroadQuery) score += Math.max(0.1, 1 - idx * 0.05);
+
+      return { s, score, idx };
+    });
+
+  const matched = scored
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map((x) => x.s);
+
+  const result: Array<Record<string, unknown>> = [];
+  if (openSession) result.push(openSession);
+
+  for (const s of matched) {
+    if (result.length >= maxCount) break;
+    result.push(s);
+  }
+
+  // Always include up to 3 recent sessions total so the coach has multi-session context even on open-ended questions
+  const minFallback = Math.min(3, maxCount, allSessions.length);
+  if (result.length < minFallback) {
+    for (const s of allSessions) {
+      if (result.length >= minFallback) break;
+      if (!result.some((r) => String(r.id) === String(s.id))) {
+        result.push(s);
+      }
+    }
+  }
+
+  return result;
 }

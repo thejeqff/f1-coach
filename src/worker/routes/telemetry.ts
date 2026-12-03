@@ -5,6 +5,7 @@ import type {
   ParsedSessionPayload,
   SessionDetail,
   SessionListItem,
+  SessionPatch,
 } from "../../shared/types";
 import { getTraceBundle, putTraceBundle } from "../services/traceStorage";
 
@@ -15,7 +16,7 @@ telemetryRoutes.get("/", async (c) => {
     `SELECT id, sim, game_display_name, filename, car_id, track_raw, track_city,
             track_length_m, regulation_year, session_type, game_mode_label,
             recorded_at, weather, track_temp_c, air_temp_c, best_lap_s,
-            valid_lap_count, total_lap_count, created_at
+            valid_lap_count, total_lap_count, user_notes, created_at
      FROM sessions
      ORDER BY recorded_at DESC, created_at DESC
      LIMIT 1000`
@@ -99,6 +100,7 @@ telemetryRoutes.get("/:id", async (c) => {
     best_lap_s: row.best_lap_s !== null ? Number(row.best_lap_s) : null,
     valid_lap_count: Number(row.valid_lap_count),
     total_lap_count: Number(row.total_lap_count),
+    user_notes: String(row.user_notes || ""),
     created_at: String(row.created_at),
     constant_groups: JSON.parse(String(row.constant_groups_json || "{}")),
     assists: JSON.parse(String(row.assists_json || "{}")),
@@ -283,6 +285,52 @@ telemetryRoutes.post("/", async (c) => {
   );
 
   return c.json({ id: sessionId, status: "saved" }, 201);
+});
+
+telemetryRoutes.patch("/:id", async (c) => {
+  const id = c.req.param("id");
+  const existing = await c.env.DB.prepare("SELECT id FROM sessions WHERE id = ?")
+    .bind(id)
+    .first<{ id: string }>();
+  if (!existing) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+
+  const body = (await c.req.json()) as SessionPatch;
+  const sets: string[] = [];
+  const params: unknown[] = [];
+
+  if (typeof body.session_type === "string" && body.session_type.trim()) {
+    sets.push("session_type = ?", "session_confidence = ?", "session_reason = ?");
+    params.push(body.session_type.trim(), "manual", "Manually edited by user");
+  }
+  if (typeof body.track_city === "string" && body.track_city.trim()) {
+    sets.push("track_city = ?");
+    params.push(body.track_city.trim());
+  }
+  if (typeof body.car_id === "string" && body.car_id.trim()) {
+    sets.push("car_id = ?");
+    params.push(body.car_id.trim());
+  }
+  if (body.regulation_year === "2024" || body.regulation_year === "2025" || body.regulation_year === "2026") {
+    sets.push("regulation_year = ?");
+    params.push(body.regulation_year);
+  }
+  if (typeof body.user_notes === "string") {
+    sets.push("user_notes = ?");
+    params.push(body.user_notes.trim());
+  }
+
+  if (sets.length === 0) {
+    return c.json({ error: "No valid fields to update" }, 400);
+  }
+
+  params.push(id);
+  await c.env.DB.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`)
+    .bind(...params)
+    .run();
+
+  return c.json({ updated: true });
 });
 
 telemetryRoutes.delete("/:id", async (c) => {

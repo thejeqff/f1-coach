@@ -135,7 +135,16 @@ export interface SessionListItem {
   best_lap_s: number | null;
   valid_lap_count: number;
   total_lap_count: number;
+  user_notes?: string;
   created_at: string;
+}
+
+export interface SessionPatch {
+  session_type?: string;
+  track_city?: string;
+  car_id?: string;
+  regulation_year?: RegulationYear;
+  user_notes?: string;
 }
 
 export interface SessionDetail extends SessionListItem {

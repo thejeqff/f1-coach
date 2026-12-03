@@ -323,6 +323,9 @@ function classifySession(args: {
     if (sessionLen >= 4 && fuelMax < 15) {
       return { sessionType: "SPRINT", confidence: "high", reason: "No-pit Sprint fuel load in 25%+/35%+ weekend" };
     }
+    if (sessionLen >= 4 && fuelMax >= 15) {
+      return { sessionType: "GP", confidence: "medium", reason: "GP fuel load in 25%+ weekend" };
+    }
     if (sessionLen === 3) return { sessionType: "GP", confidence: "medium", reason: "5-lap Short/Online Race" };
     return { sessionType: "SPRINT", confidence: "medium", reason: "Short no-pit race" };
   }

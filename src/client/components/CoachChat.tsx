@@ -238,12 +238,13 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                 className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500"
               />
               <span>
-                Attach{" "}
+                Prioritize{" "}
                 <strong className="text-emerald-400">
                   {activeSession.track_city} ({activeSession.regulation_year})
                 </strong>
                 {primaryLapNum !== null && ` · Lap ${primaryLapNum}`}
                 {compareLapNum !== null && ` vs Lap ${compareLapNum}`}
+                <span className="text-zinc-500"> · all sessions searchable</span>
               </span>
             </label>
           </div>

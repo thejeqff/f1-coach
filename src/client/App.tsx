@@ -705,6 +705,14 @@ export const App: React.FC = () => {
                 primaryLapNum={primaryLapNum}
                 compareLapNum={compareLapNum}
                 onSelectSession={loadSessionDetail}
+                onUpdateSession={async (id, patch) => {
+                  await api.updateSession(id, patch);
+                  const { sessions: next } = await api.listSessions();
+                  setSessions(next);
+                  if (activeSession?.id === id) {
+                    await loadSessionDetail(id);
+                  }
+                }}
                 onDeleteSession={async (id) => {
                   await api.deleteSession(id);
                   const [{ sessions: next }] = await Promise.all([

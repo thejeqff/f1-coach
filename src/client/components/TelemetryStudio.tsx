@@ -2,18 +2,23 @@ import React, { useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
   CornerDownRight,
   Flag,
   FolderSync,
   Gauge,
+  ListFilter,
   MessageSquarePlus,
+  Pencil,
   Sliders,
   Trash2,
   Upload,
 } from "lucide-react";
-import type { SessionDetail, SessionListItem } from "../../shared/types";
+import type { SessionDetail, SessionListItem, SessionPatch } from "../../shared/types";
 import { cToF, kphToMph } from "../../shared/units";
 import { formatLapTime } from "../api";
+import { SessionBrowser } from "./SessionBrowser";
+import { SessionEditModal } from "./SessionEditModal";
 import { TrackMap } from "./TrackMap";
 import { TelemetryCharts } from "./TelemetryCharts";
 
@@ -24,6 +29,7 @@ interface TelemetryStudioProps {
   primaryLapNum: number | null;
   compareLapNum: number | null;
   onSelectSession: (id: string) => void;
+  onUpdateSession: (id: string, patch: SessionPatch) => Promise<void>;
   onDeleteSession: (id: string) => void;
   onSelectPrimaryLap: (lapNum: number) => void;
   onSelectCompareLap: (lapNum: number | null) => void;
@@ -41,6 +47,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
   primaryLapNum,
   compareLapNum,
   onSelectSession,
+  onUpdateSession,
   onDeleteSession,
   onSelectPrimaryLap,
   onSelectCompareLap,
@@ -50,6 +57,8 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
 }) => {
   const [tab, setTab] = useState<StudioTab>("traces");
   const [hoverDist, setHoverDist] = useState<number | null>(null);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [editingSession, setEditingSession] = useState<SessionListItem | SessionDetail | null>(null);
 
   const primaryLap = useMemo(
     () => activeSession?.laps.find((l) => l.lap_number === primaryLapNum) ?? activeSession?.laps[0] ?? null,
@@ -114,23 +123,41 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
 
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto pr-1">
-      {/* Session Selector Bar */}
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 p-2.5">
-        <select
-          value={activeSession?.id ?? ""}
-          onChange={(e) => onSelectSession(e.target.value)}
-          className="min-w-[220px] flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-100 focus:border-emerald-500 focus:outline-none"
+      {/* Active Session Bar + Browser Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 p-2.5">
+        <button
+          type="button"
+          onClick={() => setBrowserOpen((prev) => !prev)}
+          className="flex min-w-[220px] flex-1 items-center justify-between gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-left text-xs transition hover:border-emerald-500/50"
         >
-          {sessions.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.track_city} · {s.car_id} ({s.regulation_year} {s.session_type}) — Best{" "}
-              {formatLapTime(s.best_lap_s)}
-            </option>
-          ))}
-        </select>
+          <div className="flex min-w-0 items-center gap-2">
+            <ListFilter className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            {activeSession ? (
+              <span className="truncate font-medium text-zinc-100">
+                {activeSession.track_city} · {activeSession.car_id} ({activeSession.regulation_year}{" "}
+                {activeSession.session_type}) — Best {formatLapTime(activeSession.best_lap_s)}
+              </span>
+            ) : (
+              <span className="text-zinc-400">Browse {sessions.length} telemetry sessions...</span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-zinc-400">
+            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+              {sessions.length}
+            </span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform ${browserOpen ? "rotate-180" : ""}`}
+            />
+          </div>
+        </button>
 
         {activeSession && (
-          <>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {activeSession.user_notes && (
+              <span className="rounded-md bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300">
+                {activeSession.user_notes}
+              </span>
+            )}
             <span className="rounded-md bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300">
               {activeSession.regulation_year} Regs
             </span>
@@ -138,15 +165,43 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
               {activeSession.weather} · {cToF(activeSession.track_temp_c)}°F
             </span>
             <button
+              type="button"
+              onClick={() => setEditingSession(activeSession)}
+              title="Edit session metadata (type, track, notes)"
+              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <Pencil className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => onDeleteSession(activeSession.id)}
               title="Delete session"
               className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-rose-500/10 hover:text-rose-400"
             >
               <Trash2 className="h-4 w-4" />
             </button>
-          </>
+          </div>
         )}
       </div>
+
+      {browserOpen && (
+        <SessionBrowser
+          sessions={sessions}
+          activeSessionId={activeSession?.id ?? null}
+          onSelect={onSelectSession}
+          onEdit={(s) => setEditingSession(s)}
+          onDelete={onDeleteSession}
+          onClose={() => setBrowserOpen(false)}
+        />
+      )}
+
+      {editingSession && (
+        <SessionEditModal
+          session={editingSession}
+          onClose={() => setEditingSession(null)}
+          onSave={onUpdateSession}
+        />
+      )}
 
       {loadingSession || !activeSession ? (
         <div className="flex h-64 items-center justify-center text-sm text-zinc-400">

@@ -5,6 +5,7 @@ import type {
   ParsedSessionPayload,
   SessionDetail,
   SessionListItem,
+  SessionPatch,
   SkillMilestone,
 } from "../shared/types";
 
@@ -36,6 +37,11 @@ export const api = {
     apiFetch<{ id: string; status: string; skipped?: boolean }>("/api/sessions", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  updateSession: (id: string, patch: SessionPatch) =>
+    apiFetch<{ updated: boolean }>(`/api/sessions/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
     }),
   deleteSession: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
