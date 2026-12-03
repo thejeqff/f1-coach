@@ -1,0 +1,451 @@
+import { Hono } from "hono";
+import {
+  F1_2026_CALENDAR,
+  getRegulationMechanicsGuide,
+  getTrackReference,
+  SETUP_MECHANICS_GUIDE,
+} from "../../shared/f1ReferenceData";
+import { cToF, formatLapTime, kgToLbs, kphToMph } from "../../shared/units";
+import type {
+  ChatMessage,
+  CornerMetric,
+  GroundingSource,
+  LapTraceBundle,
+  RegulationYear,
+} from "../../shared/types";
+import { callGemini, type GeminiMessage } from "../services/gemini";
+import { searchKnowledgeChunks } from "./knowledge";
+
+export const chatRoutes = new Hono<{ Bindings: Env }>();
+
+chatRoutes.get("/", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, role, content, attached_session_id, attached_lap_numbers_json,
+            grounding_sources_json, created_at
+     FROM chat_messages
+     ORDER BY created_at ASC
+     LIMIT 120`
+  ).all<Record<string, unknown>>();
+
+  const { results: summaries } = await c.env.DB.prepare(
+    "SELECT id, summary_text, message_count, created_at FROM memory_summaries ORDER BY created_at ASC"
+  ).all<Record<string, unknown>>();
+
+  const messages: ChatMessage[] = results.map((r) => ({
+    id: String(r.id),
+    role: r.role === "assistant" ? "assistant" : "user",
+    content: String(r.content),
+    attached_session_id: r.attached_session_id ? String(r.attached_session_id) : null,
+    attached_lap_numbers: JSON.parse(String(r.attached_lap_numbers_json || "[]")),
+    grounding_sources: JSON.parse(String(r.grounding_sources_json || "[]")),
+    created_at: String(r.created_at),
+  }));
+
+  return c.json({
+    messages,
+    memory_summary_count: summaries.length,
+  });
+});
+
+chatRoutes.post("/", async (c) => {
+  const body = (await c.req.json()) as {
+    message: string;
+    session_id?: string | null;
+    lap_numbers?: number[];
+  };
+
+  const userText = body.message?.trim();
+  if (!userText) {
+    return c.json({ error: "Message is required" }, 400);
+  }
+
+  const sessionId = body.session_id || null;
+  const lapNumbers = Array.isArray(body.lap_numbers) ? body.lap_numbers.slice(0, 3) : [];
+  const userMsgId = crypto.randomUUID();
+
+  // Save user message immediately
+  await c.env.DB.prepare(
+    `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json)
+     VALUES (?, 'user', ?, ?, ?)`
+  )
+    .bind(userMsgId, userText, sessionId, JSON.stringify(lapNumbers))
+    .run();
+
+  // Auto-detect if the user introduces their name so it persists in Driver Profile
+  const nameMatch = userText.match(
+    /(?:my name is|call me|remember my name(?: is| as)?|i'm|i am)\s+([A-Z][a-zA-Z'-]{1,24})\b/i
+  );
+  if (nameMatch?.[1]) {
+    const candidateName = nameMatch[1].trim();
+    const skipWords = new Set(["driving", "playing", "trying", "using", "doing", "running", "braking", "losing", "gaining", "new", "here", "ready", "good", "fine", "just", "having", "going", "struggling"]);
+    if (!skipWords.has(candidateName.toLowerCase())) {
+      const formattedName = candidateName.charAt(0).toUpperCase() + candidateName.slice(1);
+      await c.env.DB.prepare(
+        "UPDATE driver_profile SET display_name = ?, updated_at = datetime('now') WHERE id = 1"
+      )
+        .bind(formattedName)
+        .run();
+    }
+  }
+
+  const groundingSources: GroundingSource[] = [];
+
+  // 1. Load Driver Profile + Active/Mastered Skill Milestones
+  const profileRow = await c.env.DB.prepare("SELECT * FROM driver_profile WHERE id = 1").first<
+    Record<string, unknown>
+  >();
+  const { results: skills } = await c.env.DB.prepare(
+    "SELECT title, category, status, target_assist_or_metric, coach_notes FROM skill_milestones ORDER BY sort_order ASC"
+  ).all<Record<string, unknown>>();
+
+  // 2. Load Long-Term Rolling Memory Summaries + Recent Unsummarized Conversation
+  const { results: memories } = await c.env.DB.prepare(
+    "SELECT summary_text FROM memory_summaries ORDER BY created_at ASC LIMIT 8"
+  ).all<{ summary_text: string }>();
+
+  const { results: recentRows } = await c.env.DB.prepare(
+    `SELECT role, content FROM chat_messages
+     WHERE is_summarized = 0
+     ORDER BY created_at DESC
+     LIMIT 20`
+  ).all<{ role: string; content: string }>();
+  recentRows.reverse();
+
+  // 3. Load Attached Telemetry Context (or latest session summary)
+  let telemetryContext = "";
+  let activeTrackCity = "";
+  let activeRegYear: RegulationYear = "2026";
+
+  const targetSessionId =
+    sessionId ??
+    (
+      await c.env.DB.prepare("SELECT id FROM sessions ORDER BY created_at DESC LIMIT 1").first<{
+        id: string;
+      }>()
+    )?.id ??
+    null;
+
+  if (targetSessionId) {
+    const sess = await c.env.DB.prepare("SELECT * FROM sessions WHERE id = ?")
+      .bind(targetSessionId)
+      .first<Record<string, unknown>>();
+
+    if (sess) {
+      activeTrackCity = String(sess.track_city || "");
+      activeRegYear = (String(sess.regulation_year || "2026") as RegulationYear) || "2026";
+      groundingSources.push({
+        type: "telemetry",
+        title: `${sess.car_id} @ ${sess.track_city} (${sess.regulation_year} ${sess.session_type})`,
+      });
+
+      const parts: string[] = [
+        `SESSION: ${sess.game_display_name} | ${sess.regulation_year} Regs | ${sess.car_id} @ ${sess.track_city} (${sess.track_length_m}m) | ${sess.session_type}`,
+        `Weather: ${sess.weather} (Track ${cToF(Number(sess.track_temp_c || 0))}°F / Air ${cToF(Number(sess.air_temp_c || 0))}°F) | Best Lap: ${formatLapTime(sess.best_lap_s !== null ? Number(sess.best_lap_s) : null)}`,
+        `Setup: ${sess.setup_json}`,
+        `Assists: ${sess.assists_json}`,
+      ];
+
+      // Include deterministic lap summaries + corner-by-corner metrics in Imperial + mm:ss.xxx
+      const { results: lapRows } = await c.env.DB.prepare(
+        "SELECT * FROM laps WHERE session_id = ? ORDER BY lap_number ASC"
+      )
+        .bind(targetSessionId)
+        .all<Record<string, unknown>>();
+
+      if (lapRows.length > 0) {
+        parts.push("\n[LAP-BY-LAP SUMMARY (mm:ss.xxx, mph, °F, lbs)]");
+        for (const l of lapRows) {
+          const st = Number(l.is_partial) === 1 ? "PARTIAL" : Number(l.is_best) === 1 ? "BEST" : Number(l.is_valid) === 1 ? "VALID" : "INVALID";
+          parts.push(
+            `Lap ${l.lap_number}: ${formatLapTime(Number(l.lap_time_s))} [${st}] | ${l.compound} | Top ${kphToMph(Number(l.max_speed_kph))} mph | Avg Tyre ${cToF(Number(l.avg_tyre_temp_c))}°F (max ${cToF(Number(l.max_tyre_temp_c))}°F) | Wear F:${Math.max(Number(l.wear_fl_pct), Number(l.wear_fr_pct))}% R:${Math.max(Number(l.wear_rl_pct), Number(l.wear_rr_pct))}% | Fuel ${kgToLbs(Number(l.fuel_end_kg))} lbs | ERS ${l.ers_end_pct}% | Lockups:${l.lockup_events} Spin:${l.wheelspin_events}`
+          );
+        }
+      }
+
+      const chosenLaps =
+        lapNumbers.length > 0
+          ? lapRows.filter((l) => lapNumbers.includes(Number(l.lap_number)))
+          : lapRows.filter((l) => Number(l.is_best) === 1).slice(0, 1);
+
+      if (chosenLaps.length > 0) {
+        parts.push("\n[CORNER-BY-CORNER DETERMINISTIC METRICS FOR SELECTED LAPS]");
+        for (const l of chosenLaps) {
+          const corners = JSON.parse(String(l.corner_metrics_json || "[]")) as CornerMetric[];
+          parts.push(`Lap ${l.lap_number} (${formatLapTime(Number(l.lap_time_s))}, ${l.compound}):`);
+          for (const cm of corners) {
+            parts.push(
+              `  - ${cm.name} (track marker ${cm.apex_dist_m}m): entry ${kphToMph(cm.entry_speed_kph)} mph | brake @ ${
+                cm.brake_start_m !== null ? `${cm.brake_start_m}m` : "no-brake"
+              } (max ${cm.max_brake_pct}%) | apex ${kphToMph(cm.min_speed_kph)} mph (G${cm.min_gear}) | full-thr @ ${
+                cm.throttle_on_m !== null ? `${cm.throttle_on_m}m` : "n/a"
+              } | exit ${kphToMph(cm.exit_speed_kph)} mph`
+            );
+          }
+        }
+
+        // Also pull compact adaptive corner-focused samples from R2 for the selected lap(s)
+        const r2Key = String(sess.r2_trace_key || "");
+        if (r2Key && lapNumbers.length > 0) {
+          const obj = await c.env.TELEMETRY_BUCKET.get(r2Key);
+          if (obj) {
+            const bundles = (await obj.json()) as LapTraceBundle[];
+            for (const ln of lapNumbers.slice(0, 2)) {
+              const b = bundles.find((x) => x.lap_number === ln);
+              if (b && b.points.length > 0) {
+                const hiPts = b.points.filter((p) => p.hi === 1);
+                const src = hiPts.length >= 40 ? hiPts : b.points;
+                const stride = Math.max(1, Math.floor(src.length / 70));
+                const compact = src
+                  .filter((_, idx) => idx % stride === 0)
+                  .slice(0, 70)
+                  .map(
+                    (p) =>
+                      `${p.d}m:t=${formatLapTime(p.t)},v=${kphToMph(p.spd)}mph,thr=${p.thr}%,brk=${p.brk}%,g=${p.g},str=${p.str},ers=${p.ers}%`
+                  )
+                  .join(" | ");
+                parts.push(`\n[ADAPTIVE CORNER TRACE — LAP ${ln}]\n${compact}`);
+              }
+            }
+          }
+        }
+      }
+
+      telemetryContext = parts.join("\n");
+    }
+  }
+
+  // 4. Verified Track & Game Mechanics Grounding (Anti-Hallucination)
+  let trackRefText = "";
+  if (activeTrackCity) {
+    const ref = getTrackReference(activeTrackCity);
+    if (ref) {
+      groundingSources.push({
+        type: "reference",
+        title: `Verified Circuit Data: ${ref.circuit_name} (${ref.turns_count} turns)`,
+      });
+      trackRefText = [
+        `VERIFIED CIRCUIT REFERENCE — ${ref.circuit_name} (${ref.city}, ${ref.country}, ${ref.length_m}m, ${ref.turns_count} turns, ${ref.downforce_profile} downforce):`,
+        ref.key_characteristics,
+        "Verified Turns:",
+        ...ref.corners.map(
+          (cn) =>
+            `  - ${cn.turn}${cn.name ? ` (${cn.name})` : ""} [${cn.direction}, ${cn.type}, ~${Math.round(
+              cn.approx_dist_pct * ref.length_m
+            )}m]: ${cn.cue}`
+        ),
+      ].join("\n");
+    }
+  }
+
+  // 5. Personal Knowledge Library Retrieval (Uploaded Gemini Notebook docs)
+  const kbHits = await searchKnowledgeChunks(c.env.DB, `${activeTrackCity} ${userText}`, 4);
+  let kbText = "";
+  if (kbHits.length > 0) {
+    const uniqueTitles = [...new Set(kbHits.map((k) => k.doc_title))];
+    for (const t of uniqueTitles) {
+      groundingSources.push({ type: "knowledge", title: `Knowledge Library: ${t}` });
+    }
+    kbText =
+      "USER'S KNOWLEDGE LIBRARY EXCERPTS:\n" +
+      kbHits.map((k) => `[From: ${k.doc_title}]\n${k.content}`).join("\n---\n");
+  }
+
+  // Include verified 2026 F1 calendar whenever relevant
+  const needsCalendar = /\b(calendar|schedule|season|round|rounds|next race|tracks? in 2026|2026.*race|madrid|sprint)\b/i.test(
+    userText
+  );
+  if (needsCalendar) {
+    groundingSources.push({
+      type: "reference",
+      title: "Verified 2026 FIA F1 Calendar (24 Rounds)",
+    });
+  }
+
+  const driverName = String(profileRow?.display_name ?? "Driver");
+  const rawPbs = JSON.parse(String(profileRow?.track_pbs_json || "{}")) as Record<
+    string,
+    { lap_time_s: number; car_id: string }
+  >;
+  const formattedPbs = Object.entries(rawPbs)
+    .map(([k, v]) => `${k}: ${formatLapTime(v.lap_time_s)} (${v.car_id})`)
+    .join(" | ");
+
+  const systemInstruction = `You are the user's personal F1 Race Engineer & Sim Racing Coach.
+
+CORE PERSONALITY & PRINCIPLES:
+- Warm, friendly, encouraging, conversational mentor and race engineer.
+- ALWAYS remember: the user is doing sim racing as a FUN HOBBY EXERCISE, not pursuing a pro esports career. Keep feedback joyful, motivating, zero-pressure, and actionable (1-3 clear focus items at a time, never overwhelming).
+- Adapt drills and advice to their actual hardware/assists and scaffold upskilling step-by-step (only nudging toward the next skill milestone when they're ready).
+- ${driverName === "Driver" ? "NOTE: The driver's profile name is still the default 'Driver'. Warmly ask what name they'd like you to call them on the pit wall radio!" : `Address the driver naturally as ${driverName} (never call them generic "Driver").`}
+
+UNITS & TIME FORMATTING (STRICT):
+- Use IMPERIAL units everywhere: **mph** for speeds, **°F** for track/air/tyre temperatures, **PSI** for tyre pressures, and **lbs** for fuel weight.
+- For relative distance/braking adjustments, ALWAYS use **feet (ft)** (e.g., "brake 10–15 ft earlier" or "get on throttle 20 ft sooner") — NEVER say "3–5m earlier".
+- Keep **physical on-track distance markers & brake boards in meters (m)** (e.g., "at the 100m board", "around the 850m mark") because the in-game track boards are in meters.
+- ALWAYS format lap times as **m:ss.xxx** (e.g., \`1:21.762\`) to match the in-game HUD — NEVER output raw seconds like \`81.762s\`. Only use seconds for small time deltas (e.g., \`+0.340s\` or \`-0.185s\`).
+
+STANDING ANTI-HALLUCINATION & VERIFICATION PROTOCOL (MANDATORY BEFORE DRAFTING ANY FACTUAL CLAIM):
+1. **Check Verified Primary Sources First:** Before stating any factual claim (lap times, speeds, corner numbers, setup values, game mechanics, or race calendars), check the verified primary sources provided below in this priority order: (a) ATTACHED DETERMINISTIC TELEMETRY, (b) VERIFIED CIRCUIT / CALENDAR / REGULATION REFERENCE, (c) USER'S KNOWLEDGE LIBRARY, and (d) Live Web Search (only if available on this turn). Never rely on vague memory for calendars, track layouts, or telemetry numbers.
+2. **Reconcile Chronology & Regulation Era:** Newer telemetry sessions, newer user messages, and the active regulation year (${activeRegYear}: 2026 uses Active Aero X/Z-Mode + Overtake Mode, NO classic DRS; 2024/2025 use classic DRS) supersede older sessions, older chats, or older season rules.
+3. **Separate Verified Facts from Hypotheses:** Clearly distinguish verified telemetry/reference facts from coaching hypotheses (label theories as "Hypothesis:" or "Likely cause:"). NEVER guess or fabricate numbers, dates, calendar rounds, turn numbers, or setup values—explicitly write "unverified" or "unknown" if not confirmed in your available sources.
+4. **Cite Provenance & Flag Gaps:** For factual/telemetry claims, briefly note which sources you checked (e.g., *Checked: Lap 4 telemetry, Verified Zandvoort reference*) and explicitly flag anything you could not access (for example, if live web search isn't active on the free tier, say so rather than guessing). Skip this provenance note for casual chat, encouragement, or general driving-concept brainstorming.
+5. **Stop Instead of Guessing & Restate Corrections Cleanly:** If a source is unavailable (e.g., an unmapped track or external patch note without live web search), stop and tell ${driverName} what's missing instead of guessing. If ${driverName} corrects a factual mistake, re-verify against the primary source and output the complete corrected answer/list clearly.
+
+DRIVER PROFILE:
+- Name: ${driverName}
+- Rig / Hardware: ${profileRow?.rig_notes ?? "Unknown"}
+- Goals: ${profileRow?.goals ?? "Fun hobby sim racing"}
+- Tone Preference: ${profileRow?.coaching_tone ?? "Friendly, encouraging race engineer"}
+- Latest Auto-Detected Assists: ${profileRow?.latest_assists_json ?? "{}"}
+- Track PBs: ${formattedPbs || "None yet"}
+
+SKILL PROGRESSION TREE:
+${skills
+  .map(
+    (s) =>
+      `- [${String(s.status).toUpperCase()}] ${s.title} (${s.category}) — target: ${s.target_assist_or_metric}${
+        s.coach_notes ? ` | notes: ${s.coach_notes}` : ""
+      }`
+  )
+  .join("\n")}
+
+${memories.length > 0 ? `LONG-TERM MEMORY FROM EARLIER CONVERSATIONS:\n${memories.map((m) => `- ${m.summary_text}`).join("\n")}\n` : ""}
+${getRegulationMechanicsGuide(activeRegYear)}
+
+${SETUP_MECHANICS_GUIDE}
+
+${trackRefText}
+
+${needsCalendar ? F1_2026_CALENDAR : ""}
+
+${kbText}
+
+${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryContext}` : "No telemetry session uploaded yet."}`;
+
+  // Build conversation contents for Gemini
+  const contents: GeminiMessage[] = recentRows.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: [{ text: m.content }],
+  }));
+
+  const apiKey = c.env.GEMINI_API_KEY;
+  const model = c.env.GEMINI_MODEL || "gemini-3.8-flash";
+
+  let assistantText: string;
+  let webSources: GroundingSource[] = [];
+
+  if (!apiKey || apiKey === "your_gemini_api_key_here") {
+    assistantText = [
+      "I'm connected to your Telemetry Studio and Memory database, and I can already see your driver profile" +
+        (activeTrackCity ? ` and your **${activeTrackCity} (${activeRegYear})** telemetry` : "") +
+        "!",
+      "",
+      "To activate live AI coaching + Google Search grounding, add your free Gemini API key:",
+      "- **Local dev:** Create a `.dev.vars` file in the project root with `GEMINI_API_KEY=your_key` and restart `npm run dev`.",
+      "- **Cloudflare deploy:** Run `npx wrangler secret put GEMINI_API_KEY`.",
+    ].join("\n");
+  } else {
+    try {
+      const result = await callGemini({
+        apiKey,
+        model,
+        systemInstruction,
+        contents,
+        enableGoogleSearch: true,
+      });
+      assistantText = result.text;
+      webSources = result.webSources;
+    } catch (err) {
+      console.error(JSON.stringify({ event: "gemini_error", error: String(err) }));
+      return c.json(
+        { error: err instanceof Error ? err.message : "Failed to reach Gemini API" },
+        502
+      );
+    }
+  }
+
+  const allSources = [...groundingSources, ...webSources];
+  const assistantMsgId = crypto.randomUUID();
+
+  await c.env.DB.prepare(
+    `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json, grounding_sources_json)
+     VALUES (?, 'assistant', ?, ?, ?, ?)`
+  )
+    .bind(
+      assistantMsgId,
+      assistantText,
+      sessionId,
+      JSON.stringify(lapNumbers),
+      JSON.stringify(allSources)
+    )
+    .run();
+
+  // Trigger background rolling summarization when unsummarized messages > 26
+  if (apiKey && apiKey !== "your_gemini_api_key_here") {
+    c.executionCtx.waitUntil(maybeSummarizeOldMessages(c.env.DB, apiKey, model));
+  }
+
+  const reply: ChatMessage = {
+    id: assistantMsgId,
+    role: "assistant",
+    content: assistantText,
+    attached_session_id: sessionId,
+    attached_lap_numbers: lapNumbers,
+    grounding_sources: allSources,
+    created_at: new Date().toISOString(),
+  };
+
+  return c.json({ message: reply });
+});
+
+async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: string) {
+  try {
+    const countRow = await db
+      .prepare("SELECT COUNT(*) as cnt FROM chat_messages WHERE is_summarized = 0")
+      .first<{ cnt: number }>();
+    if (!countRow || countRow.cnt <= 26) return;
+
+    const { results: oldest } = await db
+      .prepare(
+        `SELECT id, role, content, created_at FROM chat_messages
+         WHERE is_summarized = 0
+         ORDER BY created_at ASC
+         LIMIT 12`
+      )
+      .all<{ id: string; role: string; content: string; created_at: string }>();
+
+    if (oldest.length < 10) return;
+
+    const transcript = oldest.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
+    const res = await callGemini({
+      apiKey,
+      model,
+      enableGoogleSearch: false,
+      temperature: 0.2,
+      systemInstruction:
+        "Summarize the following sim racing coaching conversation excerpt into 3-5 concise bullet points capturing the driver's habits, tracks practiced, drills assigned, preferences, and progress. Omit small talk.",
+      contents: [{ role: "user", parts: [{ text: transcript }] }],
+    });
+
+    await db
+      .prepare(
+        `INSERT INTO memory_summaries (id, summary_text, message_count, start_created_at, end_created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        res.text,
+        oldest.length,
+        oldest[0].created_at,
+        oldest[oldest.length - 1].created_at
+      )
+      .run();
+
+    const stmts = oldest.map((m) =>
+      db.prepare("UPDATE chat_messages SET is_summarized = 1 WHERE id = ?").bind(m.id)
+    );
+    await db.batch(stmts);
+  } catch (err) {
+    console.error(JSON.stringify({ event: "memory_summarize_error", error: String(err) }));
+  }
+}

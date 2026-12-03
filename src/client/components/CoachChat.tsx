@@ -1,0 +1,277 @@
+import React, { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  Activity,
+  BookOpen,
+  Brain,
+  ExternalLink,
+  Globe,
+  Loader2,
+  MapPin,
+  Send,
+  Sparkles,
+} from "lucide-react";
+import type { ChatMessage, SessionDetail } from "../../shared/types";
+
+interface CoachChatProps {
+  messages: ChatMessage[];
+  memorySummaryCount: number;
+  sending: boolean;
+  driverName: string;
+  onSetDriverName: (name: string) => Promise<void>;
+  activeSession: SessionDetail | null;
+  primaryLapNum: number | null;
+  compareLapNum: number | null;
+  draftPrompt: string;
+  onDraftChange: (v: string) => void;
+  onSend: (message: string, attachContext: boolean) => void;
+}
+
+const QUICK_PROMPTS = [
+  "Debrief this session — what went well and what are my top 2 focus areas?",
+  "Compare my selected laps and tell me where I'm leaving the most time on track.",
+  "How are my braking, tyre temps, and lockups looking?",
+  "Based on my current assists and goals, what's a fun next skill drill to try?",
+];
+
+export const CoachChat: React.FC<CoachChatProps> = ({
+  messages,
+  memorySummaryCount,
+  sending,
+  driverName,
+  onSetDriverName,
+  activeSession,
+  primaryLapNum,
+  compareLapNum,
+  draftPrompt,
+  onDraftChange,
+  onSend,
+}) => {
+  const [attachContext, setAttachContext] = useState(true);
+  const [nameInput, setNameInput] = useState("");
+  const [savingName, setSavingName] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, sending]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = draftPrompt.trim();
+    if (!trimmed || sending) return;
+    onSend(trimmed, attachContext);
+    onDraftChange("");
+  };
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/40">
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/80 px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+            <Sparkles className="h-4 w-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">Race Engineer & Coach</h2>
+            <p className="text-[11px] text-zinc-400">
+              Continuous memory · Web-grounded · Fun-first upskilling
+            </p>
+          </div>
+        </div>
+
+        <div
+          title="Older messages are automatically summarized into long-term driver memory"
+          className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400"
+        >
+          <Brain className="h-3.5 w-3.5 text-violet-400" />
+          <span>{memorySummaryCount} memory block{memorySummaryCount === 1 ? "" : "s"}</span>
+        </div>
+      </div>
+
+      {/* First-Run Name Prompt (shown when profile name is still default "Driver") */}
+      {driverName === "Driver" && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const trimmed = nameInput.trim();
+            if (!trimmed || savingName) return;
+            setSavingName(true);
+            try {
+              await onSetDriverName(trimmed);
+              setNameInput("");
+            } finally {
+              setSavingName(false);
+            }
+          }}
+          className="flex flex-wrap items-center gap-2 border-b border-emerald-500/20 bg-emerald-950/30 px-4 py-2.5 text-xs"
+        >
+          <span className="text-emerald-300">What should your race engineer call you?</span>
+          <div className="flex flex-1 items-center gap-1.5 min-w-[180px]">
+            <input
+              value={nameInput}
+              onChange={(e) => setNameInput(e.target.value)}
+              placeholder="Your first name..."
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!nameInput.trim() || savingName}
+              className="shrink-0 rounded-lg bg-emerald-500 px-3 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+            >
+              {savingName ? "..." : "Save"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Messages */}
+      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        {messages.length === 0 && (
+          <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4 text-sm text-zinc-300">
+            <p className="font-medium text-emerald-400">Hey! Welcome to the pit wall.</p>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              I'm your personal F1 race engineer and coach. This is one continuous conversation—I'll
+              remember your driving habits, assists, PBs, and goals as we go. Upload an unmodified
+              SRT file on the left, or ask me anything about track technique, 2026 Active Aero, or
+              your next skill step!
+            </p>
+          </div>
+        )}
+
+        {messages.map((m) => (
+          <div
+            key={m.id}
+            className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
+          >
+            <div
+              className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                m.role === "user"
+                  ? "bg-emerald-500/20 text-zinc-100 border border-emerald-500/30"
+                  : "bg-zinc-900 border border-zinc-800 text-zinc-200"
+              }`}
+            >
+              {m.role === "assistant" ? (
+                <div className="prose prose-invert prose-sm max-w-none prose-p:my-1.5 prose-ul:my-1.5 prose-li:my-0.5 prose-headings:text-emerald-300 prose-strong:text-zinc-100 prose-code:text-emerald-300">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                </div>
+              ) : (
+                <p className="whitespace-pre-wrap">{m.content}</p>
+              )}
+
+              {/* Grounding Sources */}
+              {m.role === "assistant" && m.grounding_sources.length > 0 && (
+                <div className="mt-3 flex flex-wrap gap-1.5 border-t border-zinc-800 pt-2">
+                  {m.grounding_sources.map((src, i) => {
+                    const icon =
+                      src.type === "web" ? (
+                        <Globe className="h-3 w-3 text-sky-400" />
+                      ) : src.type === "knowledge" ? (
+                        <BookOpen className="h-3 w-3 text-violet-400" />
+                      ) : src.type === "telemetry" ? (
+                        <Activity className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <MapPin className="h-3 w-3 text-amber-400" />
+                      );
+
+                    return src.url ? (
+                      <a
+                        key={i}
+                        href={src.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/40"
+                      >
+                        {icon}
+                        <span className="max-w-[160px] truncate">{src.title}</span>
+                        <ExternalLink className="h-2.5 w-2.5 opacity-60" />
+                      </a>
+                    ) : (
+                      <span
+                        key={i}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[10px] text-zinc-400"
+                      >
+                        {icon}
+                        <span className="max-w-[190px] truncate">{src.title}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+
+        {sending && (
+          <div className="flex items-center gap-2 text-xs text-zinc-400">
+            <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+            <span>Analyzing telemetry & checking track references...</span>
+          </div>
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Quick Prompts */}
+      <div className="flex gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2">
+        {QUICK_PROMPTS.map((q) => (
+          <button
+            key={q}
+            disabled={sending}
+            onClick={() => onSend(q, attachContext)}
+            className="shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-[11px] text-zinc-300 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
+          >
+            {q}
+          </button>
+        ))}
+      </div>
+
+      {/* Active Telemetry Context Pill + Input */}
+      <form onSubmit={handleSubmit} className="border-t border-zinc-800 bg-zinc-900/80 p-3">
+        {activeSession && (
+          <div className="mb-2 flex items-center justify-between text-[11px]">
+            <label className="flex cursor-pointer items-center gap-2 text-zinc-400">
+              <input
+                type="checkbox"
+                checked={attachContext}
+                onChange={(e) => setAttachContext(e.target.checked)}
+                className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500"
+              />
+              <span>
+                Attach{" "}
+                <strong className="text-emerald-400">
+                  {activeSession.track_city} ({activeSession.regulation_year})
+                </strong>
+                {primaryLapNum !== null && ` · Lap ${primaryLapNum}`}
+                {compareLapNum !== null && ` vs Lap ${compareLapNum}`}
+              </span>
+            </label>
+          </div>
+        )}
+
+        <div className="flex items-end gap-2">
+          <textarea
+            rows={2}
+            value={draftPrompt}
+            onChange={(e) => onDraftChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSubmit(e);
+              }
+            }}
+            placeholder="Ask your race engineer anything about your laps, corners, setup, or next skill..."
+            className="flex-1 resize-none rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={sending || !draftPrompt.trim()}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
+          >
+            <Send className="h-4 w-4" />
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

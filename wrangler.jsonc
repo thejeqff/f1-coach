@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "f1-coach",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./dist/client",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "f1-coach-db",
+      "database_id": "local-f1-coach-db",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "TELEMETRY_BUCKET",
+      "bucket_name": "f1-coach-telemetry"
+    }
+  ],
+  "vars": {
+    "GEMINI_MODEL": "gemini-3.8-flash",
+    "AUTH_MODE": "dev"
+  }
+}
