@@ -17,6 +17,7 @@
   "dependencies": {
     "hono": "^4.7.6",
     "lucide-react": "^0.511.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",

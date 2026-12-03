@@ -73,7 +73,10 @@ knowledgeRoutes.post("/", async (c) => {
          VALUES (?, ?, ?, ?, ?)`
       ).bind(crypto.randomUUID(), docId, body.title.trim(), idx, text)
     );
-    await c.env.DB.batch(stmts);
+    const BATCH_SIZE = 80;
+    for (let i = 0; i < stmts.length; i += BATCH_SIZE) {
+      await c.env.DB.batch(stmts.slice(i, i + BATCH_SIZE));
+    }
   }
 
   return c.json({ id: docId, chunk_count: chunks.length }, 201);
@@ -101,8 +104,14 @@ export async function searchKnowledgeChunks(
 
   if (keywords.length === 0) return [];
 
+  const whereClauses = keywords
+    .map(() => "(LOWER(doc_title) LIKE ? OR LOWER(content) LIKE ?)")
+    .join(" OR ");
+  const bindParams = keywords.flatMap((kw) => [`%${kw}%`, `%${kw}%`]);
+
   const { results } = await db
-    .prepare("SELECT doc_title, content FROM knowledge_chunks LIMIT 250")
+    .prepare(`SELECT doc_title, content FROM knowledge_chunks WHERE ${whereClauses} LIMIT 400`)
+    .bind(...bindParams)
     .all<{ doc_title: string; content: string }>();
 
   const scored = results
