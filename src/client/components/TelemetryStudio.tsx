@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CornerDownRight,
   Flag,
+  FolderSync,
   Gauge,
   MessageSquarePlus,
   Sliders,
@@ -27,6 +28,7 @@ interface TelemetryStudioProps {
   onSelectPrimaryLap: (lapNum: number) => void;
   onSelectCompareLap: (lapNum: number | null) => void;
   onUploadClick: () => void;
+  onConnectFolder?: () => void;
   onAskCoach: (prompt: string) => void;
 }
 
@@ -43,6 +45,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
   onSelectPrimaryLap,
   onSelectCompareLap,
   onUploadClick,
+  onConnectFolder,
   onAskCoach,
 }) => {
   const [tab, setTab] = useState<StudioTab>("traces");
@@ -81,19 +84,30 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
         <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-500/10 text-emerald-400">
           <Activity className="h-7 w-7" />
         </div>
-        <h2 className="text-lg font-semibold text-zinc-100">Drop an unmodified SRT file to start</h2>
+        <h2 className="text-lg font-semibold text-zinc-100">Drop one or more SRT files to start</h2>
         <p className="mt-2 max-w-md text-sm text-zinc-400">
           Your browser streams and parses full 170+ MB EA Sports F1 SRT telemetry files locally—no
-          manual downsampling needed. We extract lap summaries, corner metrics, car setup, assists,
-          and interactive GPS traces automatically.
+          manual downsampling needed. Select multiple files at once or connect your export folder to
+          auto-sync new sessions (duplicates are skipped automatically).
         </p>
-        <button
-          onClick={onUploadClick}
-          className="mt-5 inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400"
-        >
-          <Upload className="h-4 w-4" />
-          Upload SRT Telemetry (.csv)
-        </button>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            onClick={onUploadClick}
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400"
+          >
+            <Upload className="h-4 w-4" />
+            Upload SRT Telemetry (.csv)
+          </button>
+          {onConnectFolder && (
+            <button
+              onClick={onConnectFolder}
+              className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+            >
+              <FolderSync className="h-4 w-4" />
+              Auto-Sync Export Folder
+            </button>
+          )}
+        </div>
       </div>
     );
   }

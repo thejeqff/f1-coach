@@ -10,10 +10,10 @@ import type {
   ChatMessage,
   CornerMetric,
   GroundingSource,
-  LapTraceBundle,
   RegulationYear,
 } from "../../shared/types";
 import { callGemini, type GeminiMessage } from "../services/gemini";
+import { getTraceBundle } from "../services/traceStorage";
 import { searchKnowledgeChunks } from "./knowledge";
 
 export const chatRoutes = new Hono<{ Bindings: Env }>();
@@ -186,9 +186,8 @@ chatRoutes.post("/", async (c) => {
         // Also pull compact adaptive corner-focused samples from R2 for the selected lap(s)
         const r2Key = String(sess.r2_trace_key || "");
         if (r2Key && lapNumbers.length > 0) {
-          const obj = await c.env.TELEMETRY_BUCKET.get(r2Key);
-          if (obj) {
-            const bundles = (await obj.json()) as LapTraceBundle[];
+          const bundles = await getTraceBundle(c.env.TELEMETRY_BUCKET, r2Key);
+          if (bundles.length > 0) {
             for (const ln of lapNumbers.slice(0, 2)) {
               const b = bundles.find((x) => x.lap_number === ln);
               if (b && b.points.length > 0) {

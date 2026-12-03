@@ -3,15 +3,20 @@ import {
   Activity,
   Award,
   BookOpen,
+  CheckCircle2,
+  FolderSync,
   Gauge,
   Loader2,
   MessageSquare,
+  RefreshCw,
   Upload,
+  X,
 } from "lucide-react";
 import type {
   ChatMessage,
   DriverProfile,
   KnowledgeDoc,
+  ParsedSessionPayload,
   SessionDetail,
   SessionListItem,
   SkillMilestone,
@@ -19,6 +24,17 @@ import type {
 import type { ParseProgress } from "../telemetry/adapter";
 import type { SrtWorkerMessage } from "../telemetry/srtWorker";
 import { api } from "./api";
+import {
+  clearDirectoryHandle,
+  getFolderPermission,
+  isFolderSyncSupported,
+  loadDirectoryHandle,
+  pickTelemetryFolder,
+  requestFolderPermission,
+  scanFolderForNewTelemetry,
+  type DirectoryHandleLike,
+  type FolderPermissionState,
+} from "./folderSync";
 import { TelemetryStudio } from "./components/TelemetryStudio";
 import { CoachChat } from "./components/CoachChat";
 import { DriverHub } from "./components/DriverHub";
@@ -26,6 +42,59 @@ import { KnowledgeLibrary } from "./components/KnowledgeLibrary";
 
 type NavView = "studio" | "driver" | "knowledge";
 type MobilePane = "telemetry" | "chat";
+type UploadSource = "manual" | "auto-sync";
+
+interface UploadBatchState {
+  source: UploadSource;
+  currentFileName: string;
+  currentIndex: number;
+  totalCount: number;
+  uploadedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  progress: ParseProgress | null;
+}
+
+interface UploadSummaryNotice {
+  source: UploadSource;
+  uploaded: number;
+  skipped: number;
+  failed: Array<{ name: string; error: string }>;
+}
+
+const VALID_TELEMETRY_EXT_RE = /\.(csv|tsv|txt)$/i;
+const AUTO_SYNC_INTERVAL_MS = 30_000;
+
+function parseSrtFileInWorker(
+  file: File,
+  onProgress: (progress: ParseProgress) => void
+): Promise<ParsedSessionPayload> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("../telemetry/srtWorker.ts", import.meta.url), {
+      type: "module",
+    });
+
+    worker.onmessage = (ev: MessageEvent<SrtWorkerMessage>) => {
+      const msg = ev.data;
+      if (msg.type === "progress") {
+        onProgress(msg.progress);
+      } else if (msg.type === "result") {
+        worker.terminate();
+        resolve(msg.payload);
+      } else if (msg.type === "error") {
+        worker.terminate();
+        reject(new Error(msg.message));
+      }
+    };
+
+    worker.onerror = (err) => {
+      worker.terminate();
+      reject(new Error(err.message || "Telemetry worker failed"));
+    };
+
+    worker.postMessage({ file });
+  });
+}
 
 export const App: React.FC = () => {
   const [view, setView] = useState<NavView>("studio");
@@ -46,9 +115,27 @@ export const App: React.FC = () => {
   const [skills, setSkills] = useState<SkillMilestone[]>([]);
   const [docs, setDocs] = useState<KnowledgeDoc[]>([]);
 
-  const [parseProgress, setParseProgress] = useState<ParseProgress | null>(null);
+  const [uploadBatch, setUploadBatch] = useState<UploadBatchState | null>(null);
+  const [uploadSummary, setUploadSummary] = useState<UploadSummaryNotice | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Known uploaded filenames (lowercase) for instant duplicate skipping before parsing 170MB files
+  const knownFilenamesRef = useRef<Set<string>>(new Set());
+  const [knownFilesLoaded, setKnownFilesLoaded] = useState(false);
+  const processingBatchRef = useRef(false);
+  const activeSessionIdRef = useRef<string | null>(null);
+
+  // Local folder auto-sync state (Chromium File System Access API)
+  const folderSyncSupported = isFolderSyncSupported();
+  const [folderHandle, setFolderHandle] = useState<DirectoryHandleLike | null>(null);
+  const [folderPermission, setFolderPermission] = useState<FolderPermissionState | null>(null);
+  const [scanningFolder, setScanningFolder] = useState(false);
+  const [lastFolderScanAt, setLastFolderScanAt] = useState<Date | null>(null);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSession?.id ?? null;
+  }, [activeSession]);
 
   const loadSessionDetail = useCallback(async (id: string) => {
     setLoadingSession(true);
@@ -57,81 +144,258 @@ export const App: React.FC = () => {
       setActiveSession(session);
       const best = session.laps.find((l) => l.is_best) ?? session.laps[0] ?? null;
       setPrimaryLapNum(best ? best.lap_number : null);
-      const second = session.laps.find((l) => l.is_valid && !l.is_partial && l.lap_number !== best?.lap_number);
+      const second = session.laps.find(
+        (l) => l.is_valid && !l.is_partial && l.lap_number !== best?.lap_number
+      );
       setCompareLapNum(second ? second.lap_number : null);
     } finally {
       setLoadingSession(false);
     }
   }, []);
 
+  const refreshKnownFilenames = useCallback(async () => {
+    const { filenames } = await api.listKnownFilenames();
+    knownFilenamesRef.current = new Set(filenames.map((f) => f.toLowerCase()));
+    setKnownFilesLoaded(true);
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    const [sessRes, chatRes, profRes, kbRes] = await Promise.all([
+    const [sessRes, filenamesRes, chatRes, profRes, kbRes] = await Promise.all([
       api.listSessions(),
+      api.listKnownFilenames(),
       api.getChat(),
       api.getProfile(),
       api.listKnowledge(),
     ]);
     setSessions(sessRes.sessions);
+    knownFilenamesRef.current = new Set(filenamesRes.filenames.map((f) => f.toLowerCase()));
+    setKnownFilesLoaded(true);
     setMessages(chatRes.messages);
     setMemorySummaryCount(chatRes.memory_summary_count);
     setProfile(profRes.profile);
     setSkills(profRes.skills);
     setDocs(kbRes.docs);
 
-    if (sessRes.sessions.length > 0 && !activeSession) {
+    if (sessRes.sessions.length > 0 && !activeSessionIdRef.current) {
       await loadSessionDetail(sessRes.sessions[0].id);
     }
-  }, [activeSession, loadSessionDetail]);
+  }, [loadSessionDetail]);
 
   useEffect(() => {
     refreshAll().catch((err) => console.error("Initial load error:", err));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshAll]);
 
-  const handleSrtFile = useCallback(
-    (file: File) => {
-      setUploadError(null);
-      setParseProgress({ bytesRead: 0, totalBytes: file.size, rowsProcessed: 0, stage: "reading" });
+  // Restore saved watched folder handle from IndexedDB on load
+  useEffect(() => {
+    if (!folderSyncSupported) return;
+    loadDirectoryHandle()
+      .then(async (saved) => {
+        if (!saved) return;
+        const perm = await getFolderPermission(saved);
+        setFolderHandle(saved);
+        setFolderPermission(perm);
+      })
+      .catch(() => {});
+  }, [folderSyncSupported]);
 
-      const worker = new Worker(new URL("../telemetry/srtWorker.ts", import.meta.url), {
-        type: "module",
-      });
+  const handleSrtFiles = useCallback(
+    async (incoming: FileList | File[], source: UploadSource = "manual") => {
+      if (processingBatchRef.current) return;
 
-      worker.onmessage = async (ev: MessageEvent<SrtWorkerMessage>) => {
-        const msg = ev.data;
-        if (msg.type === "progress") {
-          setParseProgress(msg.progress);
-        } else if (msg.type === "result") {
-          worker.terminate();
-          try {
-            const { id } = await api.saveSession(msg.payload);
-            const [sessRes, profRes] = await Promise.all([api.listSessions(), api.getProfile()]);
-            setSessions(sessRes.sessions);
-            setProfile(profRes.profile);
-            await loadSessionDetail(id);
-            setView("studio");
-          } catch (err) {
-            setUploadError(err instanceof Error ? err.message : "Failed to save session");
-          } finally {
-            setParseProgress(null);
-          }
-        } else if (msg.type === "error") {
-          worker.terminate();
-          setUploadError(msg.message);
-          setParseProgress(null);
+      const allFiles = Array.from(incoming).filter((f) => VALID_TELEMETRY_EXT_RE.test(f.name));
+      if (allFiles.length === 0) {
+        if (source === "manual") {
+          setUploadError("Please select one or more .csv telemetry files.");
         }
-      };
+        return;
+      }
 
-      worker.onerror = (err) => {
-        worker.terminate();
-        setUploadError(err.message || "Telemetry worker failed");
-        setParseProgress(null);
-      };
+      // Deduplicate within the incoming selection itself
+      const seenInBatch = new Set<string>();
+      const uniqueFiles: File[] = [];
+      let batchInternalDupes = 0;
+      for (const f of allFiles) {
+        const key = f.name.toLowerCase();
+        if (seenInBatch.has(key)) {
+          batchInternalDupes++;
+          continue;
+        }
+        seenInBatch.add(key);
+        uniqueFiles.push(f);
+      }
 
-      worker.postMessage({ file });
+      // Fast client-side check against already uploaded sessions (skips parsing 170MB files)
+      const toProcess: File[] = [];
+      let preSkipped = batchInternalDupes;
+      for (const f of uniqueFiles) {
+        if (knownFilenamesRef.current.has(f.name.toLowerCase())) {
+          preSkipped++;
+        } else {
+          toProcess.push(f);
+        }
+      }
+
+      if (toProcess.length === 0) {
+        if (source === "manual") {
+          setUploadError(null);
+          setUploadSummary({
+            source,
+            uploaded: 0,
+            skipped: preSkipped,
+            failed: [],
+          });
+        }
+        return;
+      }
+
+      processingBatchRef.current = true;
+      setUploadError(null);
+      setUploadSummary(null);
+
+      let uploadedCount = 0;
+      let skippedCount = preSkipped;
+      const failedFiles: Array<{ name: string; error: string }> = [];
+      let lastUploadedId: string | null = null;
+
+      try {
+        for (let i = 0; i < toProcess.length; i++) {
+          const file = toProcess[i];
+          setUploadBatch({
+            source,
+            currentFileName: file.name,
+            currentIndex: i + 1,
+            totalCount: toProcess.length,
+            uploadedCount,
+            skippedCount,
+            failedCount: failedFiles.length,
+            progress: { bytesRead: 0, totalBytes: file.size, rowsProcessed: 0, stage: "reading" },
+          });
+
+          try {
+            const payload = await parseSrtFileInWorker(file, (progress) => {
+              setUploadBatch((prev) => (prev ? { ...prev, progress } : prev));
+            });
+
+            const res = await api.saveSession(payload);
+            knownFilenamesRef.current.add(file.name.toLowerCase());
+
+            if (res.skipped || res.status === "duplicate") {
+              skippedCount++;
+            } else {
+              uploadedCount++;
+              lastUploadedId = res.id;
+              const [sessRes, profRes] = await Promise.all([api.listSessions(), api.getProfile()]);
+              setSessions(sessRes.sessions);
+              setProfile(profRes.profile);
+            }
+          } catch (err) {
+            failedFiles.push({
+              name: file.name,
+              error: err instanceof Error ? err.message : "Failed to parse or save file",
+            });
+          }
+        }
+
+        if (lastUploadedId && (source === "manual" || !activeSessionIdRef.current)) {
+          await loadSessionDetail(lastUploadedId);
+          if (source === "manual") setView("studio");
+        }
+
+        setUploadSummary({
+          source,
+          uploaded: uploadedCount,
+          skipped: skippedCount,
+          failed: failedFiles,
+        });
+      } finally {
+        setUploadBatch(null);
+        processingBatchRef.current = false;
+      }
     },
     [loadSessionDetail]
   );
+
+  const scanWatchedFolder = useCallback(
+    async (handleOverride?: DirectoryHandleLike) => {
+      const target = handleOverride ?? folderHandle;
+      if (!target || processingBatchRef.current) return;
+
+      setScanningFolder(true);
+      try {
+        const perm = await getFolderPermission(target);
+        setFolderPermission(perm);
+        if (perm !== "granted") return;
+
+        const newFiles = await scanFolderForNewTelemetry(target, knownFilenamesRef.current);
+        setLastFolderScanAt(new Date());
+        if (newFiles.length > 0) {
+          await handleSrtFiles(newFiles, "auto-sync");
+        }
+      } catch (err) {
+        console.error("Folder auto-sync scan failed:", err);
+      } finally {
+        setScanningFolder(false);
+      }
+    },
+    [folderHandle, handleSrtFiles]
+  );
+
+  const handleConnectFolder = useCallback(async () => {
+    setUploadError(null);
+    try {
+      const handle = await pickTelemetryFolder();
+      setFolderHandle(handle);
+      setFolderPermission("granted");
+      await scanWatchedFolder(handle);
+    } catch (err) {
+      // User cancelled the directory picker — ignore AbortError
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setUploadError(err instanceof Error ? err.message : "Could not access export folder");
+    }
+  }, [scanWatchedFolder]);
+
+  const handleResumeFolderSync = useCallback(async () => {
+    if (!folderHandle) return;
+    const perm = await requestFolderPermission(folderHandle);
+    setFolderPermission(perm);
+    if (perm === "granted") {
+      await scanWatchedFolder(folderHandle);
+    }
+  }, [folderHandle, scanWatchedFolder]);
+
+  const handleDisconnectFolder = useCallback(async () => {
+    await clearDirectoryHandle();
+    setFolderHandle(null);
+    setFolderPermission(null);
+    setLastFolderScanAt(null);
+  }, []);
+
+  // Automatically check watched folder on interval + whenever the user tabs back into the app
+  useEffect(() => {
+    if (!folderHandle || folderPermission !== "granted" || !knownFilesLoaded) return;
+
+    scanWatchedFolder();
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        scanWatchedFolder();
+      }
+    }, AUTO_SYNC_INTERVAL_MS);
+
+    const onFocus = () => scanWatchedFolder();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") scanWatchedFolder();
+    };
+
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [folderHandle, folderPermission, knownFilesLoaded, scanWatchedFolder]);
 
   const handleSendChat = useCallback(
     async (text: string, attachContext: boolean) => {
@@ -183,8 +447,11 @@ export const App: React.FC = () => {
   );
 
   const pct =
-    parseProgress && parseProgress.totalBytes > 0
-      ? Math.min(100, Math.round((parseProgress.bytesRead / parseProgress.totalBytes) * 100))
+    uploadBatch?.progress && uploadBatch.progress.totalBytes > 0
+      ? Math.min(
+          100,
+          Math.round((uploadBatch.progress.bytesRead / uploadBatch.progress.totalBytes) * 100)
+        )
       : 0;
 
   return (
@@ -193,8 +460,9 @@ export const App: React.FC = () => {
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault();
-        const f = e.dataTransfer.files?.[0];
-        if (f && f.name.toLowerCase().endsWith(".csv")) handleSrtFile(f);
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          handleSrtFiles(e.dataTransfer.files, "manual");
+        }
       }}
     >
       {/* Top Navbar */}
@@ -233,23 +501,90 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="flex items-center gap-2">
+          {/* Local Export Folder Auto-Sync Control */}
+          {folderSyncSupported && !folderHandle && (
+            <button
+              onClick={handleConnectFolder}
+              title="Watch your local SRT export folder and auto-upload new telemetry files"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+            >
+              <FolderSync className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Auto-Sync Folder</span>
+            </button>
+          )}
+
+          {folderSyncSupported && folderHandle && folderPermission !== "granted" && (
+            <div className="inline-flex items-center overflow-hidden rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-300">
+              <button
+                onClick={handleResumeFolderSync}
+                title={`Click to resume auto-syncing "${folderHandle.name}"`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium transition hover:bg-amber-500/20"
+              >
+                <FolderSync className="h-3.5 w-3.5" />
+                <span>Resume Sync ({folderHandle.name})</span>
+              </button>
+              <button
+                onClick={handleDisconnectFolder}
+                title="Disconnect watched folder"
+                className="border-l border-amber-500/30 px-2 py-1.5 hover:bg-amber-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {folderSyncSupported && folderHandle && folderPermission === "granted" && (
+            <div
+              title={
+                lastFolderScanAt
+                  ? `Watching "${folderHandle.name}" · Last checked ${lastFolderScanAt.toLocaleTimeString()}`
+                  : `Watching "${folderHandle.name}" for new SRT exports`
+              }
+              className="inline-flex items-center overflow-hidden rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-300"
+            >
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 font-medium">
+                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                <span className="hidden max-w-[120px] truncate md:inline">
+                  Sync: {folderHandle.name}
+                </span>
+              </span>
+              <button
+                disabled={scanningFolder || Boolean(uploadBatch)}
+                onClick={() => scanWatchedFolder()}
+                title="Check folder for new files now"
+                className="border-l border-emerald-500/25 px-2 py-1.5 transition hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scanningFolder ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                onClick={handleDisconnectFolder}
+                title="Stop watching folder"
+                className="border-l border-emerald-500/25 px-2 py-1.5 transition hover:bg-emerald-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept=".csv,.tsv,.txt"
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleSrtFile(f);
+              if (e.target.files && e.target.files.length > 0) {
+                handleSrtFiles(e.target.files, "manual");
+              }
               e.target.value = "";
             }}
           />
           <button
-            disabled={Boolean(parseProgress)}
+            disabled={Boolean(uploadBatch)}
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
           >
-            {parseProgress ? (
+            {uploadBatch ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Upload className="h-3.5 w-3.5" />
@@ -259,16 +594,27 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Streaming Parse Progress Bar */}
-      {parseProgress && (
+      {/* Streaming Batch Parse Progress Bar */}
+      {uploadBatch && (
         <div className="border-b border-emerald-500/30 bg-emerald-950/40 px-4 py-2 text-xs">
-          <div className="flex items-center justify-between text-emerald-300">
-            <span>
-              {parseProgress.stage === "reading"
-                ? `Streaming raw SRT locally... ${parseProgress.rowsProcessed.toLocaleString()} rows`
+          <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-300">
+            <span className="truncate">
+              {uploadBatch.source === "auto-sync" ? "Auto-syncing " : ""}
+              {uploadBatch.totalCount > 1
+                ? `File ${uploadBatch.currentIndex} of ${uploadBatch.totalCount} · `
+                : ""}
+              <span className="font-mono text-emerald-200">{uploadBatch.currentFileName}</span>
+              {" — "}
+              {uploadBatch.progress?.stage === "reading"
+                ? `Streaming locally (${uploadBatch.progress.rowsProcessed.toLocaleString()} rows)`
                 : "Analyzing corners, setup & adaptive traces..."}
             </span>
-            <span className="font-mono">{pct}%</span>
+            <span className="flex items-center gap-3 font-mono">
+              {uploadBatch.skippedCount > 0 && (
+                <span className="text-zinc-400">{uploadBatch.skippedCount} skipped</span>
+              )}
+              <span>{pct}%</span>
+            </span>
           </div>
           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-zinc-900">
             <div
@@ -276,6 +622,41 @@ export const App: React.FC = () => {
               style={{ width: `${pct}%` }}
             />
           </div>
+        </div>
+      )}
+
+      {/* Batch Upload / Auto-Sync Summary Banner */}
+      {uploadSummary && !uploadBatch && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs ${
+            uploadSummary.failed.length > 0
+              ? "border-amber-500/30 bg-amber-950/30 text-amber-200"
+              : "border-emerald-500/25 bg-emerald-950/30 text-emerald-200"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <span>
+              {uploadSummary.source === "auto-sync" ? "Folder auto-sync: " : ""}
+              {uploadSummary.uploaded > 0
+                ? `Uploaded ${uploadSummary.uploaded} new session${uploadSummary.uploaded === 1 ? "" : "s"}`
+                : "No new sessions uploaded"}
+              {uploadSummary.skipped > 0
+                ? ` · Skipped ${uploadSummary.skipped} duplicate${uploadSummary.skipped === 1 ? "" : "s"} already in system`
+                : ""}
+              {uploadSummary.failed.length > 0
+                ? ` · ${uploadSummary.failed.length} failed (${uploadSummary.failed
+                    .map((f) => `${f.name}: ${f.error}`)
+                    .join("; ")})`
+                : ""}
+            </span>
+          </div>
+          <button
+            onClick={() => setUploadSummary(null)}
+            className="text-zinc-400 underline hover:text-zinc-200"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -326,7 +707,10 @@ export const App: React.FC = () => {
                 onSelectSession={loadSessionDetail}
                 onDeleteSession={async (id) => {
                   await api.deleteSession(id);
-                  const { sessions: next } = await api.listSessions();
+                  const [{ sessions: next }] = await Promise.all([
+                    api.listSessions(),
+                    refreshKnownFilenames(),
+                  ]);
                   setSessions(next);
                   if (next.length > 0) await loadSessionDetail(next[0].id);
                   else setActiveSession(null);
@@ -334,6 +718,7 @@ export const App: React.FC = () => {
                 onSelectPrimaryLap={setPrimaryLapNum}
                 onSelectCompareLap={setCompareLapNum}
                 onUploadClick={() => fileInputRef.current?.click()}
+                onConnectFolder={folderSyncSupported ? handleConnectFolder : undefined}
                 onAskCoach={(prompt) => {
                   setDraftPrompt(prompt);
                   setMobilePane("chat");

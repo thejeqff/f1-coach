@@ -30,9 +30,10 @@ export const api = {
     ),
 
   listSessions: () => apiFetch<{ sessions: SessionListItem[] }>("/api/sessions"),
+  listKnownFilenames: () => apiFetch<{ filenames: string[] }>("/api/sessions/filenames"),
   getSession: (id: string) => apiFetch<{ session: SessionDetail }>(`/api/sessions/${id}`),
   saveSession: (payload: ParsedSessionPayload) =>
-    apiFetch<{ id: string; status: string }>("/api/sessions", {
+    apiFetch<{ id: string; status: string; skipped?: boolean }>("/api/sessions", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

@@ -6,6 +6,7 @@ import type {
   SessionDetail,
   SessionListItem,
 } from "../../shared/types";
+import { getTraceBundle, putTraceBundle } from "../services/traceStorage";
 
 export const telemetryRoutes = new Hono<{ Bindings: Env }>();
 
@@ -17,10 +18,18 @@ telemetryRoutes.get("/", async (c) => {
             valid_lap_count, total_lap_count, created_at
      FROM sessions
      ORDER BY recorded_at DESC, created_at DESC
-     LIMIT 100`
+     LIMIT 1000`
   ).all<SessionListItem>();
 
   return c.json({ sessions: results });
+});
+
+telemetryRoutes.get("/filenames", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    "SELECT filename FROM sessions"
+  ).all<{ filename: string }>();
+
+  return c.json({ filenames: results.map((r) => r.filename) });
 });
 
 telemetryRoutes.get("/:id", async (c) => {
@@ -66,10 +75,7 @@ telemetryRoutes.get("/:id", async (c) => {
   let traces: LapTraceBundle[] = [];
   const r2Key = String(row.r2_trace_key || "");
   if (r2Key) {
-    const obj = await c.env.TELEMETRY_BUCKET.get(r2Key);
-    if (obj) {
-      traces = (await obj.json()) as LapTraceBundle[];
-    }
+    traces = await getTraceBundle(c.env.TELEMETRY_BUCKET, r2Key);
   }
 
   const detail: SessionDetail = {
@@ -112,13 +118,41 @@ telemetryRoutes.post("/", async (c) => {
     return c.json({ error: "Invalid telemetry payload" }, 400);
   }
 
+  // Deduplicate: ignore uploads that are already in the system
+  const existing = await c.env.DB.prepare(
+    `SELECT id, filename FROM sessions
+     WHERE LOWER(filename) = LOWER(?)
+       AND (
+         recorded_at = ?
+         OR (track_city = ? AND total_lap_count = ? AND COALESCE(best_lap_s, -1) = COALESCE(?, -1))
+       )
+     LIMIT 1`
+  )
+    .bind(
+      payload.filename,
+      payload.recorded_at,
+      payload.track_city,
+      payload.total_lap_count,
+      payload.best_lap_s
+    )
+    .first<{ id: string; filename: string }>();
+
+  if (existing) {
+    console.log(
+      JSON.stringify({
+        event: "session_duplicate_skipped",
+        existingId: existing.id,
+        filename: payload.filename,
+      })
+    );
+    return c.json({ id: existing.id, status: "duplicate", skipped: true }, 200);
+  }
+
   const sessionId = crypto.randomUUID();
   const r2Key = `traces/${sessionId}.json`;
 
-  // Store compact downsampled trace arrays in R2
-  await c.env.TELEMETRY_BUCKET.put(r2Key, JSON.stringify(payload.traces ?? []), {
-    httpMetadata: { contentType: "application/json" },
-  });
+  // Store gzip-compressed downsampled trace arrays in R2
+  await putTraceBundle(c.env.TELEMETRY_BUCKET, r2Key, payload.traces ?? []);
 
   // Insert session row into D1
   await c.env.DB.prepare(
