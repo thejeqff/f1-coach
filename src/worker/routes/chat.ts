@@ -71,9 +71,9 @@ chatRoutes.post("/", async (c) => {
     .bind(userMsgId, userText, sessionId, JSON.stringify(lapNumbers))
     .run();
 
-  // Auto-detect if the user introduces their name so it persists in Driver Profile
+  // Auto-detect explicit name introductions, only if display_name is still the default 'Driver'
   const nameMatch = userText.match(
-    /(?:my name is|call me|remember my name(?: is| as)?|i'm|i am)\s+([A-Z][a-zA-Z'-]{1,24})\b/i
+    /(?:my name is|call me|remember my name(?: is| as)?)\s+([a-zA-Z][a-zA-Z'-]{1,24})\b/i
   );
   if (nameMatch?.[1]) {
     const candidateName = nameMatch[1].trim();
@@ -81,7 +81,7 @@ chatRoutes.post("/", async (c) => {
     if (!skipWords.has(candidateName.toLowerCase())) {
       const formattedName = candidateName.charAt(0).toUpperCase() + candidateName.slice(1);
       await c.env.DB.prepare(
-        "UPDATE driver_profile SET display_name = ?, updated_at = datetime('now') WHERE id = 1"
+        "UPDATE driver_profile SET display_name = ?, updated_at = datetime('now') WHERE id = 1 AND display_name = 'Driver'"
       )
         .bind(formattedName)
         .run();
