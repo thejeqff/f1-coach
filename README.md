@@ -49,5 +49,6 @@ A cloud-hosted, mobile-friendly **Telemetry Studio + Continuous AI Race Engineer
    ```bash
    npm run deploy
    ```
-6. **Lock it down with Cloudflare Access (Free up to 50 users):**
-   In the Cloudflare Zero Trust dashboard → **Access → Applications → Add an Application → Self-hosted**, enter your deployed `*.workers.dev` URL, and add an **Allow** policy for your email address (One-Time PIN or Google login).
+6. **Custom Domain & Cloudflare Access (Free up to 50 users):**
+   `wrangler.jsonc` attaches the Worker to `f1-coach.jeffdesurra.com` via a Cloudflare Workers Custom Domain (`custom_domain: true`) and disables `workers_dev` and `preview_urls`.
+   In the Cloudflare Zero Trust dashboard → **Access → Applications → Add an Application → Self-hosted**, set the application domain to `f1-coach.jeffdesurra.com` and add an **Allow** policy for your email address (One-Time PIN or Google login).
