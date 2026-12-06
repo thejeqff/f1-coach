@@ -119,6 +119,7 @@ export const App: React.FC = () => {
   const [uploadSummary, setUploadSummary] = useState<UploadSummaryNotice | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   // Known uploaded filenames (lowercase) for instant duplicate skipping before parsing 170MB files
   const knownFilenamesRef = useRef<Set<string>>(new Set());
@@ -136,6 +137,46 @@ export const App: React.FC = () => {
   useEffect(() => {
     activeSessionIdRef.current = activeSession?.id ?? null;
   }, [activeSession]);
+
+  // Keep mobile root container locked to the visual viewport when the soft keyboard opens
+  useEffect(() => {
+    const vv = window.visualViewport;
+    const el = rootRef.current;
+    if (!vv || !el) return;
+
+    const syncViewport = () => {
+      if (window.innerWidth >= 1024 || vv.scale > 1.01) {
+        el.style.height = "";
+        el.style.top = "";
+        el.style.bottom = "";
+        return;
+      }
+      if (window.innerHeight - vv.height > 80) {
+        el.style.height = `${Math.round(vv.height)}px`;
+        el.style.top = `${Math.round(vv.offsetTop)}px`;
+        el.style.bottom = "auto";
+      } else {
+        el.style.height = "";
+        el.style.top = "";
+        el.style.bottom = "";
+      }
+    };
+
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    window.addEventListener("resize", syncViewport);
+
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+      window.removeEventListener("resize", syncViewport);
+    };
+  }, []);
+
+  const handleDraftConsumed = useCallback(() => {
+    setDraftPrompt("");
+  }, []);
 
   const loadSessionDetail = useCallback(async (id: string) => {
     setLoadingSession(true);
@@ -456,7 +497,8 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
+      ref={rootRef}
+      className="fixed inset-0 flex h-dvh w-full flex-col overflow-hidden bg-zinc-950 text-zinc-100"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault();
@@ -466,7 +508,7 @@ export const App: React.FC = () => {
       }}
     >
       {/* Top Navbar */}
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/90 px-4 py-2.5 backdrop-blur">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/90 px-4 py-2.5 backdrop-blur">
         <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950">
             <Gauge className="h-5 w-5" />
@@ -672,9 +714,9 @@ export const App: React.FC = () => {
       {/* Main Content */}
       <main className="flex-1 overflow-hidden">
         {view === "studio" && (
-          <div className="flex h-full flex-col lg:grid lg:grid-cols-12 lg:gap-4 lg:p-4">
+          <div className="flex h-full flex-col lg:grid lg:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] lg:gap-4 lg:p-4">
             {/* Mobile Pane Switcher */}
-            <div className="flex border-b border-zinc-800 bg-zinc-900/60 p-1.5 text-xs lg:hidden">
+            <div className="flex shrink-0 border-b border-zinc-800 bg-zinc-900/60 p-1.5 text-xs lg:hidden">
               <button
                 onClick={() => setMobilePane("telemetry")}
                 className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium ${
@@ -694,7 +736,7 @@ export const App: React.FC = () => {
             </div>
 
             <div
-              className={`h-full overflow-hidden p-3 lg:col-span-7 lg:block lg:p-0 ${
+              className={`min-h-0 min-w-0 flex-1 overflow-hidden p-3 lg:block lg:h-full lg:p-0 ${
                 mobilePane === "telemetry" ? "block" : "hidden"
               }`}
             >
@@ -735,7 +777,7 @@ export const App: React.FC = () => {
             </div>
 
             <div
-              className={`h-full overflow-hidden p-3 lg:col-span-5 lg:block lg:p-0 ${
+              className={`min-h-0 min-w-0 flex-1 overflow-hidden p-2 sm:p-3 lg:block lg:h-full lg:p-0 ${
                 mobilePane === "chat" ? "block" : "hidden"
               }`}
             >
@@ -753,7 +795,7 @@ export const App: React.FC = () => {
                 primaryLapNum={primaryLapNum}
                 compareLapNum={compareLapNum}
                 draftPrompt={draftPrompt}
-                onDraftChange={setDraftPrompt}
+                onDraftConsumed={handleDraftConsumed}
                 onSend={handleSendChat}
               />
             </div>

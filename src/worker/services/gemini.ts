@@ -1,6 +1,6 @@
 import type { GroundingSource } from "../../shared/types";
 
-export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
+export const DEFAULT_GEMINI_MODEL = "gemini-4-neon";
 
 export type ThinkingLevel = "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
 
@@ -27,6 +27,7 @@ export interface GeminiResult {
 }
 
 const FALLBACK_MODELS = [
+  "gemini-4-neon",
   "gemini-4-hydrogen",
   "gemini-3.8-flash",
   "gemini-3.6-flash",

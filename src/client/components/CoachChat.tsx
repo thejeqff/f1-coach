@@ -24,7 +24,7 @@ interface CoachChatProps {
   primaryLapNum: number | null;
   compareLapNum: number | null;
   draftPrompt: string;
-  onDraftChange: (v: string) => void;
+  onDraftConsumed: () => void;
   onSend: (message: string, attachContext: boolean) => void;
 }
 
@@ -45,37 +45,47 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   primaryLapNum,
   compareLapNum,
   draftPrompt,
-  onDraftChange,
+  onDraftConsumed,
   onSend,
 }) => {
   const [attachContext, setAttachContext] = useState(true);
+  const [input, setInput] = useState("");
   const [nameInput, setNameInput] = useState("");
   const [savingName, setSavingName] = useState(false);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (draftPrompt) {
+      setInput(draftPrompt);
+      onDraftConsumed();
+    }
+  }, [draftPrompt, onDraftConsumed]);
+
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, [messages.length, sending]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = draftPrompt.trim();
+    const trimmed = input.trim();
     if (!trimmed || sending) return;
     onSend(trimmed, attachContext);
-    onDraftChange("");
+    setInput("");
   };
 
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/40">
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/80 px-4 py-3">
+      <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/80 px-4 py-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
             <Sparkles className="h-4 w-4" />
           </div>
           <div>
-            <h2 className="text-sm font-semibold text-zinc-100">Race Engineer & Coach</h2>
-            <p className="text-[11px] text-zinc-400">
+            <h2 className="text-base font-semibold text-zinc-100">Race Engineer & Coach</h2>
+            <p className="text-xs text-zinc-400">
               Continuous memory · Web-grounded · Fun-first upskilling
             </p>
           </div>
@@ -105,7 +115,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               setSavingName(false);
             }
           }}
-          className="flex flex-wrap items-center gap-2 border-b border-emerald-500/20 bg-emerald-950/30 px-4 py-2.5 text-xs"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-emerald-500/20 bg-emerald-950/30 px-4 py-2.5 text-xs"
         >
           <span className="text-emerald-300">What should your race engineer call you?</span>
           <div className="flex flex-1 items-center gap-1.5 min-w-[180px]">
@@ -113,7 +123,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               value={nameInput}
               onChange={(e) => setNameInput(e.target.value)}
               placeholder="Your first name..."
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none sm:text-xs"
             />
             <button
               type="submit"
@@ -127,11 +137,14 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       )}
 
       {/* Messages */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+      <div
+        ref={messagesContainerRef}
+        className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4"
+      >
         {messages.length === 0 && (
-          <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4 text-sm text-zinc-300">
+          <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4 text-base text-zinc-300">
             <p className="font-medium text-emerald-400">Hey! Welcome to the pit wall.</p>
-            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+            <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
               I'm your personal F1 race engineer and coach. This is one continuous conversation—I'll
               remember your driving habits, assists, PBs, and goals as we go. Upload an unmodified
               SRT file on the left, or ask me anything about track technique, 2026 Active Aero, or
@@ -146,14 +159,14 @@ export const CoachChat: React.FC<CoachChatProps> = ({
             className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
           >
             <div
-              className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+              className={`max-w-[92%] rounded-2xl px-4 py-3 text-base leading-relaxed ${
                 m.role === "user"
                   ? "bg-emerald-500/20 text-zinc-100 border border-emerald-500/30"
                   : "bg-zinc-900 border border-zinc-800 text-zinc-200"
               }`}
             >
               {m.role === "assistant" ? (
-                <div className="prose prose-invert prose-sm max-w-none prose-p:my-1.5 prose-ul:my-1.5 prose-li:my-0.5 prose-headings:text-emerald-300 prose-strong:text-zinc-100 prose-code:text-emerald-300">
+                <div className="prose prose-invert prose-base max-w-none prose-p:my-1.5 prose-ul:my-1.5 prose-li:my-0.5 prose-headings:text-emerald-300 prose-strong:text-zinc-100 prose-code:text-emerald-300">
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
                 </div>
               ) : (
@@ -181,7 +194,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                         href={src.url}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/40"
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[11px] text-sky-300 hover:border-sky-500/40"
                       >
                         {icon}
                         <span className="max-w-[160px] truncate">{src.title}</span>
@@ -190,7 +203,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                     ) : (
                       <span
                         key={i}
-                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[10px] text-zinc-400"
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[11px] text-zinc-400"
                       >
                         {icon}
                         <span className="max-w-[190px] truncate">{src.title}</span>
@@ -204,22 +217,21 @@ export const CoachChat: React.FC<CoachChatProps> = ({
         ))}
 
         {sending && (
-          <div className="flex items-center gap-2 text-xs text-zinc-400">
+          <div className="flex items-center gap-2 text-sm text-zinc-400">
             <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
             <span>Analyzing telemetry & checking track references...</span>
           </div>
         )}
-        <div ref={bottomRef} />
       </div>
 
       {/* Quick Prompts */}
-      <div className="flex gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2">
+      <div className="flex shrink-0 gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2">
         {QUICK_PROMPTS.map((q) => (
           <button
             key={q}
             disabled={sending}
             onClick={() => onSend(q, attachContext)}
-            className="shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-[11px] text-zinc-300 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
+            className="shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-300 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
           >
             {q}
           </button>
@@ -227,9 +239,12 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       </div>
 
       {/* Active Telemetry Context Pill + Input */}
-      <form onSubmit={handleSubmit} className="border-t border-zinc-800 bg-zinc-900/80 p-3">
+      <form
+        onSubmit={handleSubmit}
+        className="w-full max-w-full shrink-0 border-t border-zinc-800 bg-zinc-900/80 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+      >
         {activeSession && (
-          <div className="mb-2 flex items-center justify-between text-[11px]">
+          <div className="mb-2 flex items-center justify-between text-xs">
             <label className="flex cursor-pointer items-center gap-2 text-zinc-400">
               <input
                 type="checkbox"
@@ -253,8 +268,8 @@ export const CoachChat: React.FC<CoachChatProps> = ({
         <div className="flex items-end gap-2">
           <textarea
             rows={2}
-            value={draftPrompt}
-            onChange={(e) => onDraftChange(e.target.value)}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
@@ -262,11 +277,12 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               }
             }}
             placeholder="Ask your race engineer anything about your laps, corners, setup, or next skill..."
-            className="flex-1 resize-none rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+            className="min-w-0 flex-1 resize-none rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-base text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
           />
           <button
             type="submit"
-            disabled={sending || !draftPrompt.trim()}
+            aria-label="Send message"
+            disabled={sending || !input.trim()}
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
           >
             <Send className="h-4 w-4" />
