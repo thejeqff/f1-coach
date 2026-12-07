@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Dark badge background -->
+  <rect width="64" height="64" rx="14" fill="#09090b" />
+  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#27272a" stroke-width="3" />
+
+  <defs>
+    <!-- Modena Yellow shell gradient -->
+    <linearGradient id="shell-yellow" x1="12" y1="10" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde047" />
+      <stop offset="60%" stop-color="#facc15" />
+      <stop offset="100%" stop-color="#eab308" />
+    </linearGradient>
+
+    <!-- Red/orange iridium visor gradient -->
+    <linearGradient id="visor-iridium" x1="30" y1="24" x2="54" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7f1d1d" />
+      <stop offset="35%" stop-color="#dc2626" />
+      <stop offset="70%" stop-color="#f97316" />
+      <stop offset="100%" stop-color="#fbbf24" />
+    </linearGradient>
+
+    <!-- Helmet silhouette (facing right, matching reference 1) -->
+    <clipPath id="hamilton-helmet">
+      <path
+        d="M11 39.5
+           C9.5 31 11.5 19.5 19.5 13
+           C25.5 8.5 35 8 42.5 11.5
+           C47.5 14 50.5 17.5 51.5 21.5
+           L53.8 32.5
+           L54.2 39.5
+           C54.2 44 51.5 48 47.5 49
+           C39.5 48.2 23.5 45 11 39.5 Z"
+      />
+    </clipPath>
+  </defs>
+
+  <!-- Main Modena Yellow Helmet Shell -->
+  <g clip-path="url(#hamilton-helmet)">
+    <rect x="8" y="6" width="50" height="48" fill="url(#shell-yellow)" />
+
+    <!-- Upper sweeping Ferrari red pinstripes (from crown/forehead back) -->
+    <path
+      d="M11 23 C20 19 32 16 41 16 L36 13.5 C26 14 17 17 10 21 Z"
+      fill="#b91c1c"
+    />
+    <path
+      d="M12 27.5 C24 25 36 22 48 18.5 L49.5 20 C37 23.8 24 26.8 12 29 Z"
+      fill="#b91c1c"
+    />
+
+    <!-- Three signature cheek/rear speed lines -->
+    <path d="M10.5 32 L32 34.5 L31.5 35.8 L10.5 33.4 Z" fill="#b91c1c" />
+    <path d="M11 35.5 L37 38.5 L44 43 L42.5 44 L36 39.8 L11 37 Z" fill="#b91c1c" />
+    <path d="M12 39.2 L34 42 L41.5 47.5 L39.5 48 L33 43.2 L12 40.5 Z" fill="#b91c1c" />
+
+    <!-- Subtle red chevron on lower chin -->
+    <path
+      d="M45 38.5 L53.5 36.5 L53.8 38.5 L47 40 Z"
+      fill="#b91c1c"
+    />
+  </g>
+
+  <!-- Rear aero spoiler fin (top-left) -->
+  <path
+    d="M15.5 14.5 L23.5 10.5 L27.5 14.5 L19.5 19.5 Z"
+    fill="#facc15"
+    stroke="#b91c1c"
+    stroke-width="1.1"
+    stroke-linejoin="round"
+  />
+
+  <!-- Dark bottom neck trim -->
+  <path
+    d="M11.5 39.8 C23.5 44.8 39 48 47.5 49"
+    stroke="#18181b"
+    stroke-width="2.6"
+    stroke-linecap="round"
+  />
+
+  <!-- Red HANS side anchor -->
+  <circle cx="19.5" cy="39.5" r="2.2" fill="#dc2626" stroke="#7f1d1d" stroke-width="0.8" />
+
+  <!-- Wrap-around Visor (Red/Orange Iridium) -->
+  <path
+    d="M29.5 23.5
+       C36 21 44.5 20.5 51.5 21.8
+       L53.5 32.2
+       C46.5 34.2 38 34.6 31.8 33
+       C29.5 32.3 28.5 29.8 28.6 27
+       C28.7 25 29 23.9 29.5 23.5 Z"
+    fill="url(#visor-iridium)"
+    stroke="#18181b"
+    stroke-width="1.1"
+  />
+
+  <!-- White/yellow top visor strip (matching reference) -->
+  <path
+    d="M34 22.3 C40.5 21.2 46.5 21.1 51.5 22 L52 24.4 C46.8 23.6 40.5 23.7 34.5 24.6 Z"
+    fill="#f8fafc"
+    fill-opacity="0.92"
+  />
+
+  <!-- Glossy vertical visor highlight -->
+  <path
+    d="M45.5 22.5 L48.2 22.8 L49.5 32.5 L46.8 32.8 Z"
+    fill="#ffffff"
+    fill-opacity="0.45"
+  />
+
+  <!-- Red visor pivot mechanism -->
+  <circle cx="31.5" cy="26.5" r="2.1" fill="#dc2626" stroke="#7f1d1d" stroke-width="0.7" />
+  <circle cx="32.2" cy="30.5" r="1.2" fill="#18181b" />
+</svg>
