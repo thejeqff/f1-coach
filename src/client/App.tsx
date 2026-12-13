@@ -64,6 +64,7 @@ interface UploadSummaryNotice {
 
 const VALID_TELEMETRY_EXT_RE = /\.(csv|tsv|txt)$/i;
 const AUTO_SYNC_INTERVAL_MS = 30_000;
+const CHAT_SYNC_INTERVAL_MS = 15_000;
 
 function parseSrtFileInWorker(
   file: File,
@@ -109,6 +110,8 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [memorySummaryCount, setMemorySummaryCount] = useState(0);
   const [sendingChat, setSendingChat] = useState(false);
+  const [syncingChat, setSyncingChat] = useState(false);
+  const [lastChatSyncAt, setLastChatSyncAt] = useState<Date | null>(null);
   const [draftPrompt, setDraftPrompt] = useState("");
 
   const [profile, setProfile] = useState<DriverProfile | null>(null);
@@ -126,6 +129,10 @@ export const App: React.FC = () => {
   const [knownFilesLoaded, setKnownFilesLoaded] = useState(false);
   const processingBatchRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
+  const sendingChatRef = useRef(false);
+  const syncingChatRef = useRef(false);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const memorySummaryCountRef = useRef(0);
 
   // Local folder auto-sync state (Chromium File System Access API)
   const folderSyncSupported = isFolderSyncSupported();
@@ -137,6 +144,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     activeSessionIdRef.current = activeSession?.id ?? null;
   }, [activeSession]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    memorySummaryCountRef.current = memorySummaryCount;
+  }, [memorySummaryCount]);
 
   // Keep mobile root container locked to the visual viewport when the soft keyboard opens
   useEffect(() => {
@@ -213,6 +228,7 @@ export const App: React.FC = () => {
     setKnownFilesLoaded(true);
     setMessages(chatRes.messages);
     setMemorySummaryCount(chatRes.memory_summary_count);
+    setLastChatSyncAt(new Date());
     setProfile(profRes.profile);
     setSkills(profRes.skills);
     setDocs(kbRes.docs);
@@ -438,6 +454,65 @@ export const App: React.FC = () => {
     };
   }, [folderHandle, folderPermission, knownFilesLoaded, scanWatchedFolder]);
 
+  const syncChat = useCallback(async () => {
+    if (sendingChatRef.current || syncingChatRef.current) return;
+    syncingChatRef.current = true;
+    setSyncingChat(true);
+    try {
+      const chatRes = await api.getChat();
+      if (sendingChatRef.current) return;
+
+      const prevMsgs = messagesRef.current;
+      const nextMsgs = chatRes.messages;
+      const prevLastId = prevMsgs[prevMsgs.length - 1]?.id ?? null;
+      const nextLastId = nextMsgs[nextMsgs.length - 1]?.id ?? null;
+      const hasChanges =
+        prevMsgs.length !== nextMsgs.length ||
+        prevLastId !== nextLastId ||
+        memorySummaryCountRef.current !== chatRes.memory_summary_count;
+
+      if (hasChanges) {
+        setMessages(nextMsgs);
+        setMemorySummaryCount(chatRes.memory_summary_count);
+        Promise.all([api.listSessions(), api.getProfile()])
+          .then(([sessRes, profRes]) => {
+            setSessions(sessRes.sessions);
+            setProfile(profRes.profile);
+          })
+          .catch(() => {});
+      }
+      setLastChatSyncAt(new Date());
+    } catch (err) {
+      console.error("Chat sync failed:", err);
+    } finally {
+      syncingChatRef.current = false;
+      setSyncingChat(false);
+    }
+  }, []);
+
+  // Periodically sync chat when visible + immediately on tab focus/visibility return
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        syncChat();
+      }
+    }, CHAT_SYNC_INTERVAL_MS);
+
+    const onFocus = () => syncChat();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") syncChat();
+    };
+
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [syncChat]);
+
   const handleSendChat = useCallback(
     async (text: string, attachContext: boolean) => {
       const lapNums: number[] = [];
@@ -446,8 +521,9 @@ export const App: React.FC = () => {
         if (compareLapNum !== null) lapNums.push(compareLapNum);
       }
 
+      const tempId = `temp-${Date.now()}`;
       const optimisticUser: ChatMessage = {
-        id: `temp-${Date.now()}`,
+        id: tempId,
         role: "user",
         content: text,
         attached_session_id: attachContext ? activeSession?.id ?? null : null,
@@ -456,15 +532,22 @@ export const App: React.FC = () => {
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, optimisticUser]);
+      sendingChatRef.current = true;
       setSendingChat(true);
 
       try {
-        const { message } = await api.sendChat({
+        const { user_message, message } = await api.sendChat({
           message: text,
           session_id: attachContext ? activeSession?.id ?? null : null,
           lap_numbers: lapNums,
         });
-        setMessages((prev) => [...prev, message]);
+        setMessages((prev) => {
+          const replaced = user_message
+            ? prev.map((m) => (m.id === tempId ? user_message : m))
+            : prev;
+          return [...replaced, message];
+        });
+        setLastChatSyncAt(new Date());
         // Refresh profile in case the coach auto-saved the driver's name
         api.getProfile().then((res) => setProfile(res.profile)).catch(() => {});
       } catch (err) {
@@ -481,6 +564,7 @@ export const App: React.FC = () => {
           },
         ]);
       } finally {
+        sendingChatRef.current = false;
         setSendingChat(false);
       }
     },
@@ -785,6 +869,9 @@ export const App: React.FC = () => {
                 messages={messages}
                 memorySummaryCount={memorySummaryCount}
                 sending={sendingChat}
+                syncing={syncingChat}
+                lastSyncedAt={lastChatSyncAt}
+                onSync={syncChat}
                 driverName={profile?.display_name ?? "Driver"}
                 onSetDriverName={async (name) => {
                   await api.updateProfile({ display_name: name });

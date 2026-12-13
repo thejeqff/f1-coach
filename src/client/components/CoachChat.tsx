@@ -9,6 +9,7 @@ import {
   Globe,
   Loader2,
   MapPin,
+  RefreshCw,
   Send,
   Sparkles,
 } from "lucide-react";
@@ -18,6 +19,9 @@ interface CoachChatProps {
   messages: ChatMessage[];
   memorySummaryCount: number;
   sending: boolean;
+  syncing?: boolean;
+  lastSyncedAt?: Date | null;
+  onSync?: () => void;
   driverName: string;
   onSetDriverName: (name: string) => Promise<void>;
   activeSession: SessionDetail | null;
@@ -39,6 +43,9 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   messages,
   memorySummaryCount,
   sending,
+  syncing = false,
+  lastSyncedAt = null,
+  onSync,
   driverName,
   onSetDriverName,
   activeSession,
@@ -91,12 +98,30 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           </div>
         </div>
 
-        <div
-          title="Older messages are automatically summarized into long-term driver memory"
-          className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400"
-        >
-          <Brain className="h-3.5 w-3.5 text-violet-400" />
-          <span>{memorySummaryCount} memory block{memorySummaryCount === 1 ? "" : "s"}</span>
+        <div className="flex items-center gap-1.5">
+          {onSync && (
+            <button
+              type="button"
+              onClick={onSync}
+              disabled={syncing || sending}
+              title={
+                lastSyncedAt
+                  ? `Auto-syncs every 15s & on tab focus · Last synced ${lastSyncedAt.toLocaleTimeString()}`
+                  : "Sync chat across devices"
+              }
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin text-emerald-400" : ""}`} />
+              <span className="hidden sm:inline">{syncing ? "Syncing..." : "Synced"}</span>
+            </button>
+          )}
+          <div
+            title="Older messages are automatically summarized into long-term driver memory"
+            className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400"
+          >
+            <Brain className="h-3.5 w-3.5 text-violet-400" />
+            <span>{memorySummaryCount} memory block{memorySummaryCount === 1 ? "" : "s"}</span>
+          </div>
         </div>
       </div>
 
@@ -220,6 +245,13 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           <div className="flex items-center gap-2 text-sm text-zinc-400">
             <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
             <span>Analyzing telemetry & checking track references...</span>
+          </div>
+        )}
+
+        {!sending && messages.length > 0 && messages[messages.length - 1].role === "user" && (
+          <div className="flex items-center gap-2 text-sm text-zinc-400">
+            <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+            <span>Coach is replying on another device...</span>
           </div>
         )}
       </div>

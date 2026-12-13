@@ -69,7 +69,7 @@ export const api = {
 
   getChat: () => apiFetch<{ messages: ChatMessage[]; memory_summary_count: number }>("/api/chat"),
   sendChat: (body: { message: string; session_id?: string | null; lap_numbers?: number[] }) =>
-    apiFetch<{ message: ChatMessage }>("/api/chat", {
+    apiFetch<{ user_message?: ChatMessage; message: ChatMessage }>("/api/chat", {
       method: "POST",
       body: JSON.stringify(body),
     }),

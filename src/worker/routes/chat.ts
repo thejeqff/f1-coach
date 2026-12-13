@@ -23,9 +23,10 @@ chatRoutes.get("/", async (c) => {
     `SELECT id, role, content, attached_session_id, attached_lap_numbers_json,
             grounding_sources_json, created_at
      FROM chat_messages
-     ORDER BY created_at ASC
+     ORDER BY created_at DESC
      LIMIT 120`
   ).all<Record<string, unknown>>();
+  results.reverse();
 
   const { results: summaries } = await c.env.DB.prepare(
     "SELECT id, summary_text, message_count, created_at FROM memory_summaries ORDER BY created_at ASC"
@@ -62,6 +63,7 @@ chatRoutes.post("/", async (c) => {
   const sessionId = body.session_id || null;
   const lapNumbers = Array.isArray(body.lap_numbers) ? body.lap_numbers.slice(0, 3) : [];
   const userMsgId = crypto.randomUUID();
+  const userCreatedAt = new Date().toISOString();
 
   // Save user message immediately
   await c.env.DB.prepare(
@@ -419,6 +421,16 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
     c.executionCtx.waitUntil(maybeSummarizeOldMessages(c.env.DB, apiKey, model));
   }
 
+  const userMessage: ChatMessage = {
+    id: userMsgId,
+    role: "user",
+    content: userText,
+    attached_session_id: sessionId,
+    attached_lap_numbers: lapNumbers,
+    grounding_sources: [],
+    created_at: userCreatedAt,
+  };
+
   const reply: ChatMessage = {
     id: assistantMsgId,
     role: "assistant",
@@ -429,7 +441,7 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
     created_at: new Date().toISOString(),
   };
 
-  return c.json({ message: reply });
+  return c.json({ user_message: userMessage, message: reply });
 });
 
 async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: string) {
