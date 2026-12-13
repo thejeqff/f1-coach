@@ -30,7 +30,10 @@ interface CoachChatProps {
   draftPrompt: string;
   onDraftConsumed: () => void;
   onSend: (message: string, attachContext: boolean) => void;
+  isVisible?: boolean;
 }
+
+const MAX_TEXTAREA_HEIGHT_PX = 144;
 
 const QUICK_PROMPTS = [
   "Debrief this session — what went well and what are my top 2 focus areas?",
@@ -54,12 +57,17 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   draftPrompt,
   onDraftConsumed,
   onSend,
+  isVisible = true,
 }) => {
   const [attachContext, setAttachContext] = useState(true);
   const [input, setInput] = useState("");
   const [nameInput, setNameInput] = useState("");
   const [savingName, setSavingName] = useState(false);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const hasInitialScrolledRef = useRef(false);
+  const wasNearBottomRef = useRef(true);
+  const prevVisibleRef = useRef(isVisible);
 
   useEffect(() => {
     if (draftPrompt) {
@@ -68,11 +76,63 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     }
   }, [draftPrompt, onDraftConsumed]);
 
+  // Auto-grow textarea up to MAX_TEXTAREA_HEIGHT_PX so multi-line typing doesn't trigger internal scroll bounce
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px`;
+  }, [input]);
+
+  // Jump straight to the bottom on initial load and when mobile pane becomes visible; smooth-scroll for new messages
   useEffect(() => {
     const el = messagesContainerRef.current;
     if (!el) return;
+
+    const justBecameVisible = isVisible && !prevVisibleRef.current;
+    prevVisibleRef.current = isVisible;
+
+    if (el.clientHeight === 0) return;
+
+    if (!hasInitialScrolledRef.current || justBecameVisible) {
+      requestAnimationFrame(() => {
+        el.scrollTop = el.scrollHeight;
+        if (messages.length > 0) {
+          hasInitialScrolledRef.current = true;
+          wasNearBottomRef.current = true;
+        }
+      });
+      return;
+    }
+
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages.length, sending]);
+  }, [messages.length, sending, isVisible]);
+
+  // Keep pinned to bottom when container becomes visible (0 -> >0 height) or shrinks (mobile keyboard)
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+
+    let prevHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = el.clientHeight;
+      if (nextHeight === 0) {
+        prevHeight = 0;
+        return;
+      }
+      if ((prevHeight === 0 && !hasInitialScrolledRef.current) || wasNearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        if (messages.length > 0) {
+          hasInitialScrolledRef.current = true;
+          wasNearBottomRef.current = true;
+        }
+      }
+      prevHeight = nextHeight;
+    });
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [messages.length]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,6 +224,11 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       {/* Messages */}
       <div
         ref={messagesContainerRef}
+        onScroll={() => {
+          const el = messagesContainerRef.current;
+          if (!el || el.clientHeight === 0) return;
+          wasNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
         className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4"
       >
         {messages.length === 0 && (
@@ -299,6 +364,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
 
         <div className="flex items-end gap-2">
           <textarea
+            ref={textareaRef}
             rows={2}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -309,7 +375,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               }
             }}
             placeholder="Ask your race engineer anything about your laps, corners, setup, or next skill..."
-            className="min-w-0 flex-1 resize-none rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-base text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+            className="max-h-36 min-w-0 flex-1 resize-none overflow-y-auto overscroll-contain rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-base text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
           />
           <button
             type="submit"

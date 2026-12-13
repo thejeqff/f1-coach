@@ -159,22 +159,43 @@ export const App: React.FC = () => {
     const el = rootRef.current;
     if (!vv || !el) return;
 
+    let rafId: number | null = null;
+    let lastHeight = "";
+    let lastTop = "";
+    let lastBottom = "";
+
+    const applyStyles = (height: string, top: string, bottom: string) => {
+      if (height !== lastHeight) {
+        el.style.height = height;
+        lastHeight = height;
+      }
+      if (top !== lastTop) {
+        el.style.top = top;
+        lastTop = top;
+      }
+      if (bottom !== lastBottom) {
+        el.style.bottom = bottom;
+        lastBottom = bottom;
+      }
+    };
+
     const syncViewport = () => {
-      if (window.innerWidth >= 1024 || vv.scale > 1.01) {
-        el.style.height = "";
-        el.style.top = "";
-        el.style.bottom = "";
-        return;
-      }
-      if (window.innerHeight - vv.height > 80) {
-        el.style.height = `${Math.round(vv.height)}px`;
-        el.style.top = `${Math.round(vv.offsetTop)}px`;
-        el.style.bottom = "auto";
-      } else {
-        el.style.height = "";
-        el.style.top = "";
-        el.style.bottom = "";
-      }
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (window.innerWidth >= 1024 || vv.scale > 1.01) {
+          applyStyles("", "", "");
+          return;
+        }
+        if (window.scrollY !== 0 || window.scrollX !== 0) {
+          window.scrollTo(0, 0);
+        }
+        if (window.innerHeight - vv.height > 80) {
+          applyStyles(`${Math.round(vv.height)}px`, `${Math.round(vv.offsetTop)}px`, "auto");
+        } else {
+          applyStyles("", "", "");
+        }
+      });
     };
 
     syncViewport();
@@ -183,6 +204,7 @@ export const App: React.FC = () => {
     window.addEventListener("resize", syncViewport);
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       vv.removeEventListener("resize", syncViewport);
       vv.removeEventListener("scroll", syncViewport);
       window.removeEventListener("resize", syncViewport);
@@ -884,6 +906,7 @@ export const App: React.FC = () => {
                 draftPrompt={draftPrompt}
                 onDraftConsumed={handleDraftConsumed}
                 onSend={handleSendChat}
+                isVisible={mobilePane === "chat"}
               />
             </div>
           </div>
