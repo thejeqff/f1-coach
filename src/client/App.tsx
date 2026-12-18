@@ -23,7 +23,7 @@ import type {
 } from "../shared/types";
 import type { ParseProgress } from "../telemetry/adapter";
 import type { SrtWorkerMessage } from "../telemetry/srtWorker";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import {
   clearDirectoryHandle,
   getFolderPermission,
@@ -36,7 +36,7 @@ import {
   type FolderPermissionState,
 } from "./folderSync";
 import { TelemetryStudio } from "./components/TelemetryStudio";
-import { CoachChat } from "./components/CoachChat";
+import { CoachChat, type ChatSendError } from "./components/CoachChat";
 import { DriverHub } from "./components/DriverHub";
 import { KnowledgeLibrary } from "./components/KnowledgeLibrary";
 
@@ -112,6 +112,8 @@ export const App: React.FC = () => {
   const [sendingChat, setSendingChat] = useState(false);
   const [syncingChat, setSyncingChat] = useState(false);
   const [lastChatSyncAt, setLastChatSyncAt] = useState<Date | null>(null);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
+  const [chatError, setChatError] = useState<ChatSendError | null>(null);
   const [draftPrompt, setDraftPrompt] = useState("");
 
   const [profile, setProfile] = useState<DriverProfile | null>(null);
@@ -237,6 +239,14 @@ export const App: React.FC = () => {
     setKnownFilesLoaded(true);
   }, []);
 
+  const updateServerClockOffset = useCallback((serverTime?: string) => {
+    if (!serverTime) return;
+    const parsed = Date.parse(serverTime);
+    if (Number.isFinite(parsed)) {
+      setServerClockOffsetMs(parsed - Date.now());
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const [sessRes, filenamesRes, chatRes, profRes, kbRes] = await Promise.all([
       api.listSessions(),
@@ -250,6 +260,7 @@ export const App: React.FC = () => {
     setKnownFilesLoaded(true);
     setMessages(chatRes.messages);
     setMemorySummaryCount(chatRes.memory_summary_count);
+    updateServerClockOffset(chatRes.server_time);
     setLastChatSyncAt(new Date());
     setProfile(profRes.profile);
     setSkills(profRes.skills);
@@ -258,7 +269,7 @@ export const App: React.FC = () => {
     if (sessRes.sessions.length > 0 && !activeSessionIdRef.current) {
       await loadSessionDetail(sessRes.sessions[0].id);
     }
-  }, [loadSessionDetail]);
+  }, [loadSessionDetail, updateServerClockOffset]);
 
   useEffect(() => {
     refreshAll().catch((err) => console.error("Initial load error:", err));
@@ -484,6 +495,7 @@ export const App: React.FC = () => {
       const chatRes = await api.getChat();
       if (sendingChatRef.current) return;
 
+      updateServerClockOffset(chatRes.server_time);
       const prevMsgs = messagesRef.current;
       const nextMsgs = chatRes.messages;
       const prevLastId = prevMsgs[prevMsgs.length - 1]?.id ?? null;
@@ -510,7 +522,7 @@ export const App: React.FC = () => {
       syncingChatRef.current = false;
       setSyncingChat(false);
     }
-  }, []);
+  }, [updateServerClockOffset]);
 
   // Periodically sync chat when visible + immediately on tab focus/visibility return
   useEffect(() => {
@@ -536,19 +548,29 @@ export const App: React.FC = () => {
   }, [syncChat]);
 
   const handleSendChat = useCallback(
-    async (text: string, attachContext: boolean) => {
-      const lapNums: number[] = [];
-      if (attachContext && activeSession) {
+    async (
+      text: string,
+      attachContext: boolean,
+      contextOverride?: { sessionId: string | null; lapNumbers: number[] }
+    ) => {
+      const sessionId = contextOverride
+        ? contextOverride.sessionId
+        : attachContext
+          ? activeSession?.id ?? null
+          : null;
+      const lapNums: number[] = contextOverride ? [...contextOverride.lapNumbers] : [];
+      if (!contextOverride && attachContext && activeSession) {
         if (primaryLapNum !== null) lapNums.push(primaryLapNum);
         if (compareLapNum !== null) lapNums.push(compareLapNum);
       }
 
+      setChatError(null);
       const tempId = `temp-${Date.now()}`;
       const optimisticUser: ChatMessage = {
         id: tempId,
         role: "user",
         content: text,
-        attached_session_id: attachContext ? activeSession?.id ?? null : null,
+        attached_session_id: sessionId,
         attached_lap_numbers: lapNums,
         grounding_sources: [],
         created_at: new Date().toISOString(),
@@ -560,7 +582,7 @@ export const App: React.FC = () => {
       try {
         const { user_message, message } = await api.sendChat({
           message: text,
-          session_id: attachContext ? activeSession?.id ?? null : null,
+          session_id: sessionId,
           lap_numbers: lapNums,
         });
         setMessages((prev) => {
@@ -573,24 +595,79 @@ export const App: React.FC = () => {
         // Refresh profile in case the coach auto-saved the driver's name
         api.getProfile().then((res) => setProfile(res.profile)).catch(() => {});
       } catch (err) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `err-${Date.now()}`,
-            role: "assistant",
-            content: `⚠️ ${err instanceof Error ? err.message : "Could not reach coach"}`,
-            attached_session_id: null,
-            attached_lap_numbers: [],
-            grounding_sources: [],
-            created_at: new Date().toISOString(),
-          },
-        ]);
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error && err.message
+              ? err.message
+              : "Could not reach coach right now. Please try again.";
+        const code = err instanceof ApiError ? err.code : undefined;
+        const retryable = err instanceof ApiError ? err.retryable : true;
+        setChatError({
+          message,
+          code,
+          retryable,
+          failedText: text,
+          attachContext,
+          sessionId,
+          lapNumbers: lapNums,
+        });
       } finally {
         sendingChatRef.current = false;
         setSendingChat(false);
       }
     },
     [activeSession, primaryLapNum, compareLapNum]
+  );
+
+  const handleRetryChatError = useCallback(() => {
+    if (!chatError || sendingChatRef.current) return;
+    const err = chatError;
+    setChatError(null);
+    void handleSendChat(err.failedText, err.attachContext, {
+      sessionId: err.sessionId,
+      lapNumbers: err.lapNumbers,
+    });
+  }, [chatError, handleSendChat]);
+
+  const handleEditChatError = useCallback(() => {
+    if (!chatError) return;
+    setDraftPrompt(chatError.failedText);
+    setChatError(null);
+  }, [chatError]);
+
+  const handleDismissChatError = useCallback(() => {
+    setChatError(null);
+  }, []);
+
+  const handleRetryStalledMessage = useCallback(
+    async (msg: ChatMessage) => {
+      if (sendingChatRef.current) return;
+      await api.deleteUnansweredMessage(msg.id).catch(() => {});
+      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      await handleSendChat(msg.content, Boolean(msg.attached_session_id), {
+        sessionId: msg.attached_session_id,
+        lapNumbers: msg.attached_lap_numbers,
+      });
+    },
+    [handleSendChat]
+  );
+
+  const handleDismissStalledMessage = useCallback(
+    async (msgId: string) => {
+      try {
+        const res = await api.deleteUnansweredMessage(msgId);
+        if (res.deleted) {
+          setMessages((prev) => prev.filter((m) => m.id !== msgId));
+        } else {
+          await syncChat();
+        }
+      } catch (err) {
+        console.error("Failed to dismiss stalled message:", err);
+      }
+    },
+    [syncChat]
   );
 
   const pct =
@@ -894,6 +971,13 @@ export const App: React.FC = () => {
                 syncing={syncingChat}
                 lastSyncedAt={lastChatSyncAt}
                 onSync={syncChat}
+                serverClockOffsetMs={serverClockOffsetMs}
+                chatError={chatError}
+                onRetryError={handleRetryChatError}
+                onEditError={handleEditChatError}
+                onDismissError={handleDismissChatError}
+                onRetryStalled={handleRetryStalledMessage}
+                onDismissStalled={handleDismissStalledMessage}
                 driverName={profile?.display_name ?? "Driver"}
                 onSetDriverName={async (name) => {
                   await api.updateProfile({ display_name: name });

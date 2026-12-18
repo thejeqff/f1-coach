@@ -40,7 +40,7 @@ app.route("/api/chat", chatRoutes);
 
 app.onError((err, c) => {
   console.error(JSON.stringify({ event: "unhandled_worker_error", message: err.message }));
-  return c.json({ error: "Internal server error" }, 500);
+  return c.json({ error: "Something went wrong on the server. Please try again in a moment." }, 500);
 });
 
 export default app;

@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { normalizeUtcTimestamp } from "../../shared/chatState";
 import {
   F1_2026_CALENDAR,
   getRegulationMechanicsGuide,
@@ -12,18 +13,42 @@ import type {
   GroundingSource,
   RegulationYear,
 } from "../../shared/types";
-import { callGemini, DEFAULT_GEMINI_MODEL, type GeminiMessage } from "../services/gemini";
+import {
+  callGemini,
+  DEFAULT_GEMINI_MODEL,
+  GeminiApiError,
+  type GeminiMessage,
+} from "../services/gemini";
 import { getTraceBundle } from "../services/traceStorage";
 import { searchKnowledgeChunks } from "./knowledge";
 
 export const chatRoutes = new Hono<{ Bindings: Env }>();
+
+export function buildGeminiContents(
+  rows: ReadonlyArray<{ role: string; content: string }>
+): GeminiMessage[] {
+  const contents: GeminiMessage[] = [];
+  for (const row of rows) {
+    const geminiRole: GeminiMessage["role"] = row.role === "assistant" ? "model" : "user";
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === geminiRole) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${row.content}`;
+    } else {
+      contents.push({
+        role: geminiRole,
+        parts: [{ text: row.content }],
+      });
+    }
+  }
+  return contents;
+}
 
 chatRoutes.get("/", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT id, role, content, attached_session_id, attached_lap_numbers_json,
             grounding_sources_json, created_at
      FROM chat_messages
-     ORDER BY created_at DESC
+     ORDER BY created_at DESC, rowid DESC
      LIMIT 120`
   ).all<Record<string, unknown>>();
   results.reverse();
@@ -39,13 +64,28 @@ chatRoutes.get("/", async (c) => {
     attached_session_id: r.attached_session_id ? String(r.attached_session_id) : null,
     attached_lap_numbers: JSON.parse(String(r.attached_lap_numbers_json || "[]")),
     grounding_sources: JSON.parse(String(r.grounding_sources_json || "[]")),
-    created_at: String(r.created_at),
+    created_at: normalizeUtcTimestamp(String(r.created_at)),
   }));
 
   return c.json({
     messages,
     memory_summary_count: summaries.length,
+    server_time: new Date().toISOString(),
   });
+});
+
+chatRoutes.delete("/:id", async (c) => {
+  const id = c.req.param("id");
+  const latest = await c.env.DB.prepare(
+    "SELECT id, role FROM chat_messages ORDER BY created_at DESC, rowid DESC LIMIT 1"
+  ).first<{ id: string; role: string }>();
+
+  if (!latest || String(latest.id) !== id || String(latest.role) !== "user") {
+    return c.json({ deleted: false });
+  }
+
+  await c.env.DB.prepare("DELETE FROM chat_messages WHERE id = ?").bind(id).run();
+  return c.json({ deleted: true });
 });
 
 chatRoutes.post("/", async (c) => {
@@ -65,59 +105,68 @@ chatRoutes.post("/", async (c) => {
   const userMsgId = crypto.randomUUID();
   const userCreatedAt = new Date().toISOString();
 
-  // Save user message immediately
+  // Save user message immediately with explicit UTC ISO timestamp
   await c.env.DB.prepare(
-    `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json)
-     VALUES (?, 'user', ?, ?, ?)`
+    `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json, created_at)
+     VALUES (?, 'user', ?, ?, ?, ?)`
   )
-    .bind(userMsgId, userText, sessionId, JSON.stringify(lapNumbers))
+    .bind(userMsgId, userText, sessionId, JSON.stringify(lapNumbers), userCreatedAt)
     .run();
 
-  // Auto-detect explicit name introductions, only if display_name is still the default 'Driver'
-  const nameMatch = userText.match(
-    /(?:my name is|call me|remember my name(?: is| as)?)\s+([a-zA-Z][a-zA-Z'-]{1,24})\b/i
-  );
-  if (nameMatch?.[1]) {
-    const candidateName = nameMatch[1].trim();
-    const skipWords = new Set(["driving", "playing", "trying", "using", "doing", "running", "braking", "losing", "gaining", "new", "here", "ready", "good", "fine", "just", "having", "going", "struggling"]);
-    if (!skipWords.has(candidateName.toLowerCase())) {
-      const formattedName = candidateName.charAt(0).toUpperCase() + candidateName.slice(1);
-      await c.env.DB.prepare(
-        "UPDATE driver_profile SET display_name = ?, updated_at = datetime('now') WHERE id = 1 AND display_name = 'Driver'"
-      )
-        .bind(formattedName)
-        .run();
+  const apiKey = c.env.GEMINI_API_KEY;
+  const model = c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+
+  let assistantText = "";
+  let allSources: GroundingSource[] = [];
+  let assistantMsgId = "";
+  let assistantCreatedAt = "";
+
+  try {
+    // Auto-detect explicit name introductions, only if display_name is still the default 'Driver'
+    const nameMatch = userText.match(
+      /(?:my name is|call me|remember my name(?: is| as)?)\s+([a-zA-Z][a-zA-Z'-]{1,24})\b/i
+    );
+    if (nameMatch?.[1]) {
+      const candidateName = nameMatch[1].trim();
+      const skipWords = new Set(["driving", "playing", "trying", "using", "doing", "running", "braking", "losing", "gaining", "new", "here", "ready", "good", "fine", "just", "having", "going", "struggling"]);
+      if (!skipWords.has(candidateName.toLowerCase())) {
+        const formattedName = candidateName.charAt(0).toUpperCase() + candidateName.slice(1);
+        await c.env.DB.prepare(
+          "UPDATE driver_profile SET display_name = ?, updated_at = datetime('now') WHERE id = 1 AND display_name = 'Driver'"
+        )
+          .bind(formattedName)
+          .run();
+      }
     }
-  }
 
-  const groundingSources: GroundingSource[] = [];
+    const groundingSources: GroundingSource[] = [];
 
-  // 1. Load Driver Profile + Active/Mastered Skill Milestones
-  const profileRow = await c.env.DB.prepare("SELECT * FROM driver_profile WHERE id = 1").first<
-    Record<string, unknown>
-  >();
-  const { results: skills } = await c.env.DB.prepare(
-    "SELECT title, category, status, target_assist_or_metric, coach_notes FROM skill_milestones ORDER BY sort_order ASC"
-  ).all<Record<string, unknown>>();
+    // 1. Load Driver Profile + Active/Mastered Skill Milestones
+    const profileRow = await c.env.DB.prepare("SELECT * FROM driver_profile WHERE id = 1").first<
+      Record<string, unknown>
+    >();
+    const { results: skills } = await c.env.DB.prepare(
+      "SELECT title, category, status, target_assist_or_metric, coach_notes FROM skill_milestones ORDER BY sort_order ASC"
+    ).all<Record<string, unknown>>();
 
-  // 2. Load Long-Term Rolling Memory Summaries + Recent Unsummarized Conversation
-  const { results: memories } = await c.env.DB.prepare(
-    "SELECT summary_text FROM memory_summaries ORDER BY created_at ASC LIMIT 8"
-  ).all<{ summary_text: string }>();
+    // 2. Load Long-Term Rolling Memory Summaries + Recent Unsummarized Conversation
+    const { results: memories } = await c.env.DB.prepare(
+      "SELECT summary_text FROM memory_summaries ORDER BY created_at ASC LIMIT 8"
+    ).all<{ summary_text: string }>();
 
-  const { results: recentRows } = await c.env.DB.prepare(
-    `SELECT role, content FROM chat_messages
-     WHERE is_summarized = 0
-     ORDER BY created_at DESC
-     LIMIT 20`
-  ).all<{ role: string; content: string }>();
-  recentRows.reverse();
+    const { results: recentRows } = await c.env.DB.prepare(
+      `SELECT role, content FROM chat_messages
+       WHERE is_summarized = 0
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 20`
+    ).all<{ role: string; content: string }>();
+    recentRows.reverse();
 
-  // 3. Load Full Session Catalog + Narrow Down Relevant Sessions for Deep Telemetry
-  let telemetryContext = "";
-  let activeTrackCity = "";
-  let activeRegYear: RegulationYear = "2026";
-  const matchedTrackCities = new Set<string>();
+    // 3. Load Full Session Catalog + Narrow Down Relevant Sessions for Deep Telemetry
+    let telemetryContext = "";
+    let activeTrackCity = "";
+    let activeRegYear: RegulationYear = "2026";
+    const matchedTrackCities = new Set<string>();
 
   const { results: allSessions } = await c.env.DB.prepare(
     `SELECT id, game_display_name, filename, car_id, track_raw, track_city,
@@ -356,30 +405,22 @@ ${kbText}
 
 ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryContext}` : "No telemetry session uploaded yet."}`;
 
-  // Build conversation contents for Gemini
-  const contents: GeminiMessage[] = recentRows.map((m) => ({
-    role: m.role === "assistant" ? "model" : "user",
-    parts: [{ text: m.content }],
-  }));
+    // Build conversation contents for Gemini (merge consecutive same-role messages)
+    const contents = buildGeminiContents(recentRows);
 
-  const apiKey = c.env.GEMINI_API_KEY;
-  const model = c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    let webSources: GroundingSource[] = [];
 
-  let assistantText: string;
-  let webSources: GroundingSource[] = [];
-
-  if (!apiKey || apiKey === "your_gemini_api_key_here") {
-    assistantText = [
-      "I'm connected to your Telemetry Studio and Memory database, and I can already see your driver profile" +
-        (activeTrackCity ? ` and your **${activeTrackCity} (${activeRegYear})** telemetry` : "") +
-        "!",
-      "",
-      "To activate live AI coaching + Google Search grounding, add your free Gemini API key:",
-      "- **Local dev:** Create a `.dev.vars` file in the project root with `GEMINI_API_KEY=your_key` and restart `npm run dev`.",
-      "- **Cloudflare deploy:** Run `npx wrangler secret put GEMINI_API_KEY`.",
-    ].join("\n");
-  } else {
-    try {
+    if (!apiKey || apiKey === "your_gemini_api_key_here") {
+      assistantText = [
+        "I'm connected to your Telemetry Studio and Memory database, and I can already see your driver profile" +
+          (activeTrackCity ? ` and your **${activeTrackCity} (${activeRegYear})** telemetry` : "") +
+          "!",
+        "",
+        "To activate live AI coaching + Google Search grounding, add your free Gemini API key:",
+        "- **Local dev:** Create a `.dev.vars` file in the project root with `GEMINI_API_KEY=your_key` and restart `npm run dev`.",
+        "- **Cloudflare deploy:** Run `npx wrangler secret put GEMINI_API_KEY`.",
+      ].join("\n");
+    } else {
       const result = await callGemini({
         apiKey,
         model,
@@ -391,34 +432,69 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
       });
       assistantText = result.text;
       webSources = result.webSources;
-    } catch (err) {
-      console.error(JSON.stringify({ event: "gemini_error", error: String(err) }));
+    }
+
+    allSources = [...groundingSources, ...webSources];
+    assistantMsgId = crypto.randomUUID();
+    assistantCreatedAt = new Date(Math.max(Date.now(), Date.parse(userCreatedAt) + 1)).toISOString();
+
+    await c.env.DB.prepare(
+      `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json, grounding_sources_json, created_at)
+       VALUES (?, 'assistant', ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        assistantMsgId,
+        assistantText,
+        sessionId,
+        JSON.stringify(lapNumbers),
+        JSON.stringify(allSources),
+        assistantCreatedAt
+      )
+      .run();
+  } catch (err) {
+    // Clean up the orphaned user message so other devices don't get stuck showing "replying on another device"
+    await c.env.DB.prepare("DELETE FROM chat_messages WHERE id = ?")
+      .bind(userMsgId)
+      .run()
+      .catch((delErr) => {
+        console.error(
+          JSON.stringify({ event: "chat_cleanup_error", userMsgId, error: String(delErr) })
+        );
+      });
+
+    if (err instanceof GeminiApiError) {
+      console.error(
+        JSON.stringify({
+          event: "gemini_error",
+          code: err.code,
+          status: err.httpStatus,
+          raw: err.rawMessage,
+        })
+      );
       return c.json(
-        { error: err instanceof Error ? err.message : "Failed to reach Gemini API" },
-        502
+        { error: err.userMessage, code: err.code, retryable: err.retryable },
+        err.httpStatus
       );
     }
+
+    console.error(JSON.stringify({ event: "chat_post_error", error: String(err) }));
+    return c.json(
+      {
+        error: "Something went wrong while generating your coaching reply. Please try again.",
+        code: "unknown",
+        retryable: true,
+      },
+      500
+    );
   }
-
-  const allSources = [...groundingSources, ...webSources];
-  const assistantMsgId = crypto.randomUUID();
-
-  await c.env.DB.prepare(
-    `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json, grounding_sources_json)
-     VALUES (?, 'assistant', ?, ?, ?, ?)`
-  )
-    .bind(
-      assistantMsgId,
-      assistantText,
-      sessionId,
-      JSON.stringify(lapNumbers),
-      JSON.stringify(allSources)
-    )
-    .run();
 
   // Trigger background rolling summarization when unsummarized messages > 26
   if (apiKey && apiKey !== "your_gemini_api_key_here") {
-    c.executionCtx.waitUntil(maybeSummarizeOldMessages(c.env.DB, apiKey, model));
+    try {
+      c.executionCtx.waitUntil(maybeSummarizeOldMessages(c.env.DB, apiKey, model));
+    } catch {
+      // Outside Worker runtime (e.g. unit tests without ExecutionContext)
+    }
   }
 
   const userMessage: ChatMessage = {
@@ -438,7 +514,7 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
     attached_session_id: sessionId,
     attached_lap_numbers: lapNumbers,
     grounding_sources: allSources,
-    created_at: new Date().toISOString(),
+    created_at: assistantCreatedAt,
   };
 
   return c.json({ user_message: userMessage, message: reply });
@@ -455,7 +531,7 @@ async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: 
       .prepare(
         `SELECT id, role, content, created_at FROM chat_messages
          WHERE is_summarized = 0
-         ORDER BY created_at ASC
+         ORDER BY created_at ASC, rowid ASC
          LIMIT 12`
       )
       .all<{ id: string; role: string; content: string; created_at: string }>();

@@ -3,17 +3,32 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
   Brain,
   ExternalLink,
   Globe,
   Loader2,
   MapPin,
+  Pencil,
   RefreshCw,
+  RotateCcw,
   Send,
   Sparkles,
+  X,
 } from "lucide-react";
+import { getPendingReplyStatus } from "../../shared/chatState";
 import type { ChatMessage, SessionDetail } from "../../shared/types";
+
+export interface ChatSendError {
+  message: string;
+  code?: string;
+  retryable: boolean;
+  failedText: string;
+  attachContext: boolean;
+  sessionId: string | null;
+  lapNumbers: number[];
+}
 
 interface CoachChatProps {
   messages: ChatMessage[];
@@ -22,6 +37,13 @@ interface CoachChatProps {
   syncing?: boolean;
   lastSyncedAt?: Date | null;
   onSync?: () => void;
+  serverClockOffsetMs?: number;
+  chatError?: ChatSendError | null;
+  onRetryError?: () => void;
+  onEditError?: () => void;
+  onDismissError?: () => void;
+  onRetryStalled?: (msg: ChatMessage) => Promise<void> | void;
+  onDismissStalled?: (msgId: string) => Promise<void> | void;
   driverName: string;
   onSetDriverName: (name: string) => Promise<void>;
   activeSession: SessionDetail | null;
@@ -49,6 +71,13 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   syncing = false,
   lastSyncedAt = null,
   onSync,
+  serverClockOffsetMs = 0,
+  chatError = null,
+  onRetryError,
+  onEditError,
+  onDismissError,
+  onRetryStalled,
+  onDismissStalled,
   driverName,
   onSetDriverName,
   activeSession,
@@ -63,11 +92,28 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   const [input, setInput] = useState("");
   const [nameInput, setNameInput] = useState("");
   const [savingName, setSavingName] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [stalledBusy, setStalledBusy] = useState(false);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const hasInitialScrolledRef = useRef(false);
   const wasNearBottomRef = useRef(true);
   const prevVisibleRef = useRef(isVisible);
+
+  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+  const pendingStatus = getPendingReplyStatus(messages, sending, nowMs + serverClockOffsetMs);
+
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [messages]);
+
+  useEffect(() => {
+    if (pendingStatus !== "replying_other_device") return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [pendingStatus]);
 
   useEffect(() => {
     if (draftPrompt) {
@@ -106,7 +152,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     }
 
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages.length, sending, isVisible]);
+  }, [messages.length, sending, isVisible, pendingStatus]);
 
   // Keep pinned to bottom when container becomes visible (0 -> >0 height) or shrinks (mobile keyboard)
   useEffect(() => {
@@ -313,10 +359,57 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           </div>
         )}
 
-        {!sending && messages.length > 0 && messages[messages.length - 1].role === "user" && (
+        {pendingStatus === "replying_other_device" && (
           <div className="flex items-center gap-2 text-sm text-zinc-400">
             <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
             <span>Coach is replying on another device...</span>
+          </div>
+        )}
+
+        {pendingStatus === "stalled" && lastMsg && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span>Coach didn&apos;t finish replying to your last message.</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {onRetryStalled && (
+                <button
+                  type="button"
+                  disabled={stalledBusy || sending}
+                  onClick={async () => {
+                    setStalledBusy(true);
+                    try {
+                      await onRetryStalled(lastMsg);
+                    } finally {
+                      setStalledBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1 font-medium text-amber-100 transition hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              )}
+              {onDismissStalled && (
+                <button
+                  type="button"
+                  disabled={stalledBusy || sending}
+                  onClick={async () => {
+                    setStalledBusy(true);
+                    try {
+                      await onDismissStalled(lastMsg.id);
+                    } finally {
+                      setStalledBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 px-2.5 py-1 font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                >
+                  <X className="h-3 w-3" />
+                  <span>Dismiss</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -334,6 +427,53 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           </button>
         ))}
       </div>
+
+      {/* Persistent Send Error Banner */}
+      {chatError && (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-rose-500/30 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <span className="leading-relaxed">{chatError.message}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onRetryError && (
+              <button
+                type="button"
+                disabled={sending}
+                onClick={onRetryError}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-500/20 px-2.5 py-1 font-medium text-rose-100 transition hover:bg-rose-500/30 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Retry</span>
+              </button>
+            )}
+            {onEditError && (
+              <button
+                type="button"
+                disabled={sending}
+                onClick={onEditError}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1 font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <Pencil className="h-3 w-3" />
+                <span>Edit</span>
+              </button>
+            )}
+            {onDismissError && (
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={onDismissError}
+                className="rounded-lg p-1 text-rose-300 transition hover:bg-rose-500/20 hover:text-rose-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Active Telemetry Context Pill + Input */}
       <form

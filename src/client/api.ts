@@ -9,17 +9,97 @@ import type {
   SkillMilestone,
 } from "../shared/types";
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryable: boolean;
+
+  constructor(message: string, status: number, code?: string, retryable = false) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+export function friendlyHttpError(
+  status: number,
+  serverMessage?: string,
+  serverRetryable?: boolean
+): { message: string; retryable: boolean } {
+  const cleaned = typeof serverMessage === "string" ? serverMessage.trim() : "";
+  if (cleaned && !/^\s*</.test(cleaned)) {
+    return {
+      message: cleaned,
+      retryable: serverRetryable ?? (status >= 500 || status === 429 || status === 408),
+    };
+  }
+
+  if (status === 401) {
+    return {
+      message: "Your session has expired. Refresh the page to sign back in.",
+      retryable: false,
+    };
+  }
+  if (status === 403) {
+    return {
+      message: "You don't have permission for this action. Try refreshing the page.",
+      retryable: false,
+    };
+  }
+  if (status === 429) {
+    return {
+      message:
+        "API usage or rate limit reached. Check your Gemini quota/spend cap or try again shortly.",
+      retryable: false,
+    };
+  }
+  if (status === 408 || status === 504 || status === 524) {
+    return {
+      message: "The coach took too long to respond. Please try sending your message again.",
+      retryable: true,
+    };
+  }
+  if (status === 502 || status === 503) {
+    return {
+      message: "The coach service is temporarily unavailable. Please try again in a moment.",
+      retryable: true,
+    };
+  }
+  return {
+    message: "Something went wrong talking to the server. Please try again in a moment.",
+    retryable: true,
+  };
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new ApiError(
+      "Couldn't reach F1 Coach — check your internet connection and try again.",
+      0,
+      "network_error",
+      true
+    );
+  }
+
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({ error: res.statusText }))) as { error?: string };
-    throw new Error(err.error || `Request failed (${res.status})`);
+    const parsed = (await res.json().catch(() => null)) as {
+      error?: string;
+      code?: string;
+      retryable?: boolean;
+    } | null;
+    const { message, retryable } = friendlyHttpError(res.status, parsed?.error, parsed?.retryable);
+    throw new ApiError(message, res.status, parsed?.code, retryable);
   }
   return res.json() as Promise<T>;
 }
@@ -67,11 +147,18 @@ export const api = {
   deleteKnowledge: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/knowledge/${id}`, { method: "DELETE" }),
 
-  getChat: () => apiFetch<{ messages: ChatMessage[]; memory_summary_count: number }>("/api/chat"),
+  getChat: () =>
+    apiFetch<{ messages: ChatMessage[]; memory_summary_count: number; server_time?: string }>(
+      "/api/chat"
+    ),
   sendChat: (body: { message: string; session_id?: string | null; lap_numbers?: number[] }) =>
     apiFetch<{ user_message?: ChatMessage; message: ChatMessage }>("/api/chat", {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+  deleteUnansweredMessage: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/chat/${encodeURIComponent(id)}`, {
+      method: "DELETE",
     }),
 };
 
