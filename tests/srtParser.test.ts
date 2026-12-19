@@ -2,17 +2,260 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { parseSrtStream } from "../src/telemetry/srtParser";
+import { parseSrtStream, parseSrtStreamWithFullTraces } from "../src/telemetry/srtParser";
 
 function fileToWebStream(filePath: string): ReadableStream<Uint8Array> {
   const nodeStream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
   return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
 }
 
+function stringToWebStream(text: string): ReadableStream<Uint8Array> {
+  const bytes = new TextEncoder().encode(text);
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
 const SAMPLE_DIR = "E:\\SRT Telemetry";
 const hasRealSamples = fs.existsSync(SAMPLE_DIR);
 
 describe("F1SrtAdapter streaming parser", () => {
+  it("retains lossless 60Hz frames with 0.1% pedals and computes overlap, brake drag, coast, trail braking, and wheel slip/kerbs", async () => {
+    const cols = [
+      "validBin",
+      "carId",
+      "trackId",
+      "trackLength",
+      "regulations_2026",
+      "gameMode",
+      "ruleSet",
+      "sessionLength",
+      "lap_number",
+      "lap_distance",
+      "lap_time",
+      "lap_time_invalid",
+      "velocity_X",
+      "velocity_Y",
+      "velocity_Z",
+      "throttle",
+      "brake",
+      "steering",
+      "gear",
+      "rpm",
+      "ers_store",
+      "ers_deployMode",
+      "activeAero_mode",
+      "drs",
+      "overtake",
+      "gforce_X",
+      "gforce_Y",
+      "world_position_X",
+      "world_position_Y",
+      "wheel_slip_ratio_0",
+      "wheel_slip_ratio_1",
+      "wheel_slip_ratio_2",
+      "wheel_slip_ratio_3",
+      "tyre_compound_0",
+      "tyres_age",
+      "tyre_wear_0",
+      "tyre_wear_1",
+      "tyre_wear_2",
+      "tyre_wear_3",
+      "tyre_temp_0",
+      "tyre_temp_1",
+      "tyre_temp_2",
+      "tyre_temp_3",
+      "terrain_0",
+      "terrain_1",
+      "terrain_2",
+      "terrain_3",
+      "fuel",
+      "race_position",
+      "startGridPosition",
+    ];
+
+    const lines: string[] = [cols.join("\t")];
+    const dt = 1 / 60;
+    let d = 0;
+    let t = 0;
+    let validSampleCount = 0;
+
+    // Generate 1 full 1000m lap with straight (brake drag + aero + overtake), T1 heavy braking
+    // (entry overlap, trail braking, FL lockup, coasting, exit overlap, RL wheelspin, kerb), and exit straight (>90% coverage)
+    const totalSamples = 800;
+    for (let i = 0; i < totalSamples; i++) {
+      let spdKph = 290;
+      let thr = 1.0;
+      let brk = 0.0;
+      let str = 0.0;
+      let gear = 8;
+      let aero = 1;
+      let ot = 0;
+      let ersMode = 1;
+      let slip = [0, 0, 0, 0];
+      let ter = [0, 0, 0, 0];
+
+      if (i < 150) {
+        // Straight: resting foot brake drag (2.5% brake at 95% throttle), X-Mode + Overtake
+        spdKph = 290;
+        thr = 0.95;
+        brk = i >= 60 && i < 120 ? 0.025 : 0.0;
+        aero = 1;
+        ot = i >= 30 && i < 90 ? 1 : 0;
+        ersMode = ot ? 3 : 1;
+      } else if (i < 240) {
+        // Braking entry into Turn 1: active entry overlap (i=150..165), FL lockup, heavy braking + steering (trail brake)
+        const p = (i - 150) / 90;
+        spdKph = 290 - p * 180;
+        thr = i < 165 ? 0.18 : 0.0;
+        brk = i < 205 ? 0.92 : 0.4 - (i - 205) * 0.01;
+        str = i >= 185 ? 0.25 : 0.02;
+        gear = Math.max(3, 8 - Math.floor(p * 5));
+        aero = 0;
+        slip = i >= 170 && i < 185 ? [-0.26, -0.05, 0, 0] : [0, 0, 0, 0];
+        ter = i >= 220 ? [1, 0, 0, 0] : [0, 0, 0, 0];
+      } else if (i < 260) {
+        // Mid-corner coasting near apex
+        spdKph = 95 + (i - 240) * 0.2;
+        thr = 0.02;
+        brk = 0.01;
+        str = 0.35;
+        gear = 3;
+        aero = 0;
+        ter = [1, 0, 1, 0];
+      } else if (i < 340) {
+        // Corner exit: brief exit overlap (i=260..272) then RL wheelspin on power
+        const p = (i - 260) / 80;
+        spdKph = 99 + p * 130;
+        thr = i < 272 ? 0.35 : 0.88;
+        brk = i < 272 ? 0.12 : 0.0;
+        str = 0.25 * (1 - p);
+        gear = Math.min(6, 3 + Math.floor(p * 3));
+        aero = 0;
+        slip = i >= 285 && i < 305 ? [0, 0, 0.27, 0.06] : [0, 0, 0, 0];
+      } else {
+        // Final straight acceleration to complete >90% lap distance coverage
+        spdKph = 270;
+        thr = 1.0;
+        brk = 0.0;
+        str = 0.0;
+        gear = 7;
+        aero = 1;
+      }
+
+      const spdMs = spdKph / 3.6;
+      const row = [
+        1,
+        "Haas '26",
+        "zandvoort",
+        1000,
+        1,
+        4,
+        1,
+        4,
+        0,
+        d.toFixed(3),
+        t.toFixed(4),
+        0,
+        spdMs.toFixed(3),
+        0,
+        0,
+        thr.toFixed(4),
+        brk.toFixed(4),
+        str.toFixed(4),
+        gear,
+        11500,
+        3200000,
+        ersMode,
+        aero,
+        0,
+        ot,
+        0.5,
+        str > 0.1 ? 2.8 : 0.1,
+        d,
+        0,
+        slip[0],
+        slip[1],
+        slip[2],
+        slip[3],
+        16,
+        1,
+        0.02,
+        0.01,
+        0.03,
+        0.02,
+        98,
+        94,
+        101,
+        96,
+        ter[0],
+        ter[1],
+        ter[2],
+        ter[3],
+        18.5,
+        5,
+        7,
+      ];
+      lines.push(row.join("\t"));
+      d += spdMs * dt;
+      t += dt;
+      validSampleCount++;
+    }
+
+    const csv = lines.join("\n");
+    const { payload, fullLaps60Hz } = await parseSrtStreamWithFullTraces(
+      stringToWebStream(csv),
+      "F12026-1797000000000.csv",
+      csv.length
+    );
+
+    expect(payload.track_city).toBe("Zandvoort");
+    expect(payload.regulation_year).toBe("2026");
+    expect(payload.source_file_size).toBe(csv.length);
+    expect(payload.trace_resolution).toBe("adaptive_650");
+    expect(payload.constant_groups["Session & Rules"]["Start Grid Position"]).toBe("P8");
+
+    // Verify lossless 60 Hz retention & 0.1% pedal precision
+    expect(fullLaps60Hz).toHaveLength(1);
+    const full = fullLaps60Hz[0];
+    expect(full.sample_count).toBe(validSampleCount);
+    expect(full.d).toHaveLength(validSampleCount);
+    expect(full.brk[70]).toBe(2.5);
+    expect(full.thr[70]).toBe(95);
+    expect(full.slip[0][175]).toBe(-0.26);
+    expect(full.slip[2][295]).toBe(0.27);
+    expect(full.terrain[0][225]).toBe(1);
+    expect(full.ers_mode[50]).toBe(3);
+    expect(full.tyre_t[0][0]).toBe(98);
+
+    // Verify lap-level 60 Hz input metrics
+    const lap = payload.laps[0];
+    expect(lap.input_metrics).toBeDefined();
+    expect(lap.input_metrics!.pedal_overlap_ms).toBeGreaterThan(350);
+    expect(lap.input_metrics!.pedal_overlap_events).toBe(2);
+    expect(lap.input_metrics!.peak_overlap_pct).toBe(18);
+    expect(lap.input_metrics!.brake_drag_ms).toBeGreaterThan(900);
+    expect(lap.input_metrics!.brake_drag_max_pct).toBe(2.5);
+    expect(lap.input_metrics!.coast_ms).toBeGreaterThan(250);
+    expect(lap.input_metrics!.aero_open_pct).toBeGreaterThan(30);
+    expect(lap.input_metrics!.overtake_used_ms).toBeGreaterThan(900);
+
+    // Verify corner-level 60 Hz pedal/trail/slip/kerb metrics
+    expect(lap.corner_metrics.length).toBeGreaterThanOrEqual(1);
+    const c = lap.corner_metrics[0];
+    expect(c.entry_overlap_ms).toBeGreaterThan(150);
+    expect(c.exit_overlap_ms).toBeGreaterThan(100);
+    expect(c.peak_overlap_pct).toBe(18);
+    expect(c.coast_ms).toBeGreaterThan(200);
+    expect(c.trail_brake_dist_m).toBeGreaterThan(10);
+    expect(c.lockup_wheels).toContain("FL");
+    expect(c.wheelspin_wheels).toContain("RL");
+    expect(c.kerb_used).toBe(true);
+  });
+
   it("parses 2026 regulation Haas Zandvoort file", async () => {
     const filePath = path.join(SAMPLE_DIR, "F12026-1796246724669.csv");
     if (!hasRealSamples || !fs.existsSync(filePath)) return;

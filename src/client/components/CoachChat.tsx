@@ -339,10 +339,11 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                     ) : (
                       <span
                         key={i}
+                        title={src.title}
                         className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[11px] text-zinc-400"
                       >
                         {icon}
-                        <span className="max-w-[190px] truncate">{src.title}</span>
+                        <span className="max-w-[280px] truncate">{src.title}</span>
                       </span>
                     );
                   })}

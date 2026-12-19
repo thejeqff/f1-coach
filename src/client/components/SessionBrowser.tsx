@@ -209,6 +209,11 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                     <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-400">
                       {s.regulation_year}
                     </span>
+                    {s.trace_resolution === "60hz" && (
+                      <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                        60 Hz
+                      </span>
+                    )}
                     {s.user_notes && (
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
                         {s.user_notes}

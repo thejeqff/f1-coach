@@ -1,5 +1,7 @@
 import type {
   CornerMetric,
+  FullLapTrace60Hz,
+  LapInputMetrics,
   LapSummary,
   LapTraceBundle,
   ParsedSessionPayload,
@@ -398,6 +400,34 @@ interface RawLapAcc {
   lastLockupRow: number;
   lastSpinRow: number;
   rawPoints: TracePoint[];
+  full60: FullLapTrace60Hz;
+}
+
+function createEmptyFullLap60Hz(lapNumber: number): FullLapTrace60Hz {
+  return {
+    version: 1,
+    lap_number: lapNumber,
+    sample_count: 0,
+    d: [],
+    t: [],
+    spd: [],
+    thr: [],
+    brk: [],
+    str: [],
+    g: [],
+    rpm: [],
+    ers: [],
+    ers_mode: [],
+    aero: [],
+    ot: [],
+    gx: [],
+    gy: [],
+    x: [],
+    y: [],
+    slip: [[], [], [], []],
+    tyre_t: [[], [], [], []],
+    terrain: [[], [], [], []],
+  };
 }
 
 function round1(n: number): number {
@@ -408,6 +438,130 @@ function round2(n: number): number {
 }
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
+}
+
+export function computeLapInputMetricsFrom60Hz(full: FullLapTrace60Hz): LapInputMetrics {
+  const n = full.d.length;
+  let overlapMs = 0;
+  let overlapM = 0;
+  let overlapEvents = 0;
+  let currentOverlapMs = 0;
+  let peakOverlapPct = 0;
+
+  let brakeDragMs = 0;
+  let brakeDragMaxPct = 0;
+
+  let coastMs = 0;
+  let coastM = 0;
+
+  let totalDist = 0;
+  let aeroOpenDist = 0;
+  let overtakeUsedMs = 0;
+
+  for (let i = 1; i < n; i++) {
+    const dt = Math.max(0, Math.min(0.2, full.t[i] - full.t[i - 1]));
+    const dtMs = dt * 1000;
+    const dd = Math.max(0, Math.min(50, full.d[i] - full.d[i - 1]));
+    const thr = full.thr[i];
+    const brk = full.brk[i];
+    const spd = full.spd[i];
+
+    totalDist += dd;
+    if (full.aero[i] > 0) aeroOpenDist += dd;
+    if (full.ot[i] > 0) overtakeUsedMs += dtMs;
+
+    if (thr >= 5 && brk >= 5) {
+      overlapMs += dtMs;
+      overlapM += dd;
+      currentOverlapMs += dtMs;
+      const ov = Math.min(thr, brk);
+      if (ov > peakOverlapPct) peakOverlapPct = ov;
+    } else if (currentOverlapMs > 0) {
+      if (currentOverlapMs >= 50) overlapEvents++;
+      currentOverlapMs = 0;
+    }
+
+    if (thr >= 80 && brk >= 0.5 && brk < 5) {
+      brakeDragMs += dtMs;
+      if (brk > brakeDragMaxPct) brakeDragMaxPct = brk;
+    }
+
+    if (thr < 5 && brk < 5 && spd > 30) {
+      coastMs += dtMs;
+      coastM += dd;
+    }
+  }
+  if (currentOverlapMs >= 50) overlapEvents++;
+
+  return {
+    pedal_overlap_ms: Math.round(overlapMs),
+    pedal_overlap_m: round1(overlapM),
+    pedal_overlap_events: overlapEvents,
+    peak_overlap_pct: round1(peakOverlapPct),
+    brake_drag_ms: Math.round(brakeDragMs),
+    brake_drag_max_pct: round1(brakeDragMaxPct),
+    coast_ms: Math.round(coastMs),
+    coast_m: round1(coastM),
+    aero_open_pct: totalDist > 0 ? round1((aeroOpenDist / totalDist) * 100) : 0,
+    overtake_used_ms: Math.round(overtakeUsedMs),
+  };
+}
+
+export function computeInputMetricsFromTracePoints(points: TracePoint[]): LapInputMetrics {
+  const n = points.length;
+  let overlapMs = 0;
+  let overlapM = 0;
+  let overlapEvents = 0;
+  let currentOverlapMs = 0;
+  let peakOverlapPct = 0;
+  let coastMs = 0;
+  let coastM = 0;
+  let totalDist = 0;
+  let aeroOpenDist = 0;
+  let overtakeUsedMs = 0;
+
+  for (let i = 1; i < n; i++) {
+    const dt = Math.max(0, Math.min(0.5, points[i].t - points[i - 1].t));
+    const dtMs = dt * 1000;
+    const dd = Math.max(0, Math.min(80, points[i].d - points[i - 1].d));
+    const thr = points[i].thr;
+    const brk = points[i].brk;
+    const spd = points[i].spd;
+
+    totalDist += dd;
+    if (points[i].aero > 0) aeroOpenDist += dd;
+    if (points[i].ot > 0) overtakeUsedMs += dtMs;
+
+    if (thr >= 5 && brk >= 5) {
+      overlapMs += dtMs;
+      overlapM += dd;
+      currentOverlapMs += dtMs;
+      const ov = Math.min(thr, brk);
+      if (ov > peakOverlapPct) peakOverlapPct = ov;
+    } else if (currentOverlapMs > 0) {
+      if (currentOverlapMs >= 50) overlapEvents++;
+      currentOverlapMs = 0;
+    }
+
+    if (thr < 5 && brk < 5 && spd > 30) {
+      coastMs += dtMs;
+      coastM += dd;
+    }
+  }
+  if (currentOverlapMs >= 50) overlapEvents++;
+
+  return {
+    pedal_overlap_ms: Math.round(overlapMs),
+    pedal_overlap_m: round1(overlapM),
+    pedal_overlap_events: overlapEvents,
+    peak_overlap_pct: round1(peakOverlapPct),
+    brake_drag_ms: 0,
+    brake_drag_max_pct: 0,
+    coast_ms: Math.round(coastMs),
+    coast_m: round1(coastM),
+    aero_open_pct: totalDist > 0 ? round1((aeroOpenDist / totalDist) * 100) : 0,
+    overtake_used_ms: Math.round(overtakeUsedMs),
+  };
 }
 
 /**
@@ -464,99 +618,217 @@ function downsampleLapTrace(points: TracePoint[], maxPoints = 650): TracePoint[]
   return picked.map((idx) => points[idx]);
 }
 
-/**
- * Detect corners deterministically from speed minima + braking/steering zones
- * and match against verified TrackReference corner names when available.
- */
-function detectLapCorners(points: TracePoint[], trackLengthM: number, trackCity: string): CornerMetric[] {
-  if (points.length < 25 || trackLengthM <= 0) return [];
-
-  // Smooth speed with a 5-point moving average to avoid kerb jitter
-  const speeds = points.map((p) => p.spd);
-  const smooth = speeds.map((_, i) => {
-    let sum = 0;
-    let cnt = 0;
-    for (let k = Math.max(0, i - 2); k <= Math.min(speeds.length - 1, i + 2); k++) {
-      sum += speeds[k];
-      cnt++;
+function matchCornerRefName(
+  distM: number,
+  trackLengthM: number,
+  ref: ReturnType<typeof getTrackReference>,
+  fallbackIndex: number
+): string {
+  let cornerName = `Corner ${fallbackIndex}`;
+  if (ref) {
+    const pct = distM / trackLengthM;
+    let bestRef = null;
+    let bestDiff = 0.085;
+    for (const c of ref.corners) {
+      const diff = Math.abs(c.approx_dist_pct - pct);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestRef = c;
+      }
     }
-    return sum / cnt;
-  });
+    if (bestRef) {
+      cornerName = bestRef.name ? `${bestRef.turn} (${bestRef.name})` : bestRef.turn;
+    }
+  }
+  return cornerName;
+}
 
+/**
+ * Smooth speed with a physical distance-based sliding window (~25m total width) so corner
+ * detection behaves identically at 60 Hz (~5,000 samples/lap) and sparser rates (~650 pts/lap).
+ */
+function smoothSpeedByDistance(dists: number[], speeds: number[], halfWindowM = 12.5): number[] {
+  const n = speeds.length;
+  const smooth = new Array<number>(n);
+  let left = 0;
+  let right = 0;
+  let sum = 0;
+
+  for (let i = 0; i < n; i++) {
+    const center = dists[i];
+    while (right < n && dists[right] - center <= halfWindowM) {
+      sum += speeds[right];
+      right++;
+    }
+    while (left < i && center - dists[left] > halfWindowM) {
+      sum -= speeds[left];
+      left++;
+    }
+    const count = Math.max(1, right - left);
+    smooth[i] = sum / count;
+  }
+
+  return smooth;
+}
+
+/**
+ * Detect corners deterministically from un-downsampled 60 Hz arrays and compute
+ * trail braking, entry/exit pedal overlap, coasting, heavy-brake steering,
+ * per-wheel lockups/wheelspin, kerb contact, and off-track flags.
+ */
+function detectLapCorners60Hz(
+  full: FullLapTrace60Hz,
+  trackLengthM: number,
+  trackCity: string
+): CornerMetric[] {
+  const n = full.d.length;
+  if (n < 25 || trackLengthM <= 0) return [];
+
+  const smooth = smoothSpeedByDistance(full.d, full.spd, 12.5);
   const corners: CornerMetric[] = [];
   const ref = getTrackReference(trackCity);
   let lastApexDist = -999;
+  let leftRef = 0;
+  let rightRef = 0;
 
-  for (let i = 3; i < smooth.length - 3; i++) {
+  for (let i = 3; i < n - 3; i++) {
+    const dist = full.d[i];
+    while (leftRef < i - 2 && dist - full.d[leftRef + 1] >= 15) leftRef++;
+    while (rightRef < n - 1 && (rightRef < i + 2 || full.d[rightRef] - dist < 15)) rightRef++;
+    const safeLeft = Math.min(i - 2, Math.max(0, leftRef));
+    const safeRight = Math.max(i + 2, Math.min(n - 1, rightRef));
+
     const v = smooth[i];
     if (
       v <= smooth[i - 1] &&
       v <= smooth[i + 1] &&
-      v < smooth[i - 2] &&
-      v < smooth[i + 2]
+      v < smooth[safeLeft] &&
+      v < smooth[safeRight]
     ) {
-      const p = points[i];
-      if (p.d - lastApexDist < 140) continue;
+      if (dist - lastApexDist < 140) continue;
 
-      // Look back up to 220m for entry speed & brake point
+      // Look back up to 220m for entry speed, brake start, and braking-zone bounds
       let entrySpeed = v;
       let brakeStart: number | null = null;
+      let brakeStartIdx: number | null = null;
       let maxBrake = 0;
-      let minGear = p.g;
-      let startDist = Math.max(0, p.d - 150);
+      let minGear = full.g[i];
+      let startDist = Math.max(0, dist - 150);
+      let backIdx = i;
 
-      for (let j = i; j >= 0 && p.d - points[j].d <= 220; j--) {
-        if (points[j].spd > entrySpeed) entrySpeed = points[j].spd;
-        if (points[j].brk > maxBrake) maxBrake = points[j].brk;
-        if (points[j].brk >= 8) {
-          brakeStart = points[j].d;
-          startDist = points[j].d;
+      for (let j = i; j >= 0 && dist - full.d[j] <= 220; j--) {
+        backIdx = j;
+        if (full.spd[j] > entrySpeed) entrySpeed = full.spd[j];
+        if (full.brk[j] > maxBrake) maxBrake = full.brk[j];
+        if (full.brk[j] >= 8) {
+          brakeStart = full.d[j];
+          brakeStartIdx = j;
+          startDist = full.d[j];
         }
-        if (points[j].g > 0 && points[j].g < minGear) minGear = points[j].g;
+        if (full.g[j] > 0 && full.g[j] < minGear) minGear = full.g[j];
       }
 
-      // Require meaningful deceleration (> 22 kph drop) or significant lateral G + steering
       const speedDrop = entrySpeed - v;
-      const isCorner = speedDrop >= 22 || (Math.abs(p.gy) >= 1.8 && Math.abs(p.str) >= 0.08);
+      const isCorner = speedDrop >= 22 || (Math.abs(full.gy[i]) >= 1.8 && Math.abs(full.str[i]) >= 0.08);
       if (!isCorner) continue;
 
       // Look ahead up to 160m for exit speed & full/strong throttle-on point
       let exitSpeed = v;
       let throttleOn: number | null = null;
-      let exitDist = Math.min(trackLengthM, p.d + 140);
-      for (let j = i; j < points.length && points[j].d - p.d <= 160; j++) {
-        if (points[j].spd > exitSpeed) exitSpeed = points[j].spd;
-        if (throttleOn === null && points[j].thr >= 80) {
-          throttleOn = points[j].d;
+      let exitDist = Math.min(trackLengthM, dist + 140);
+      let fwdIdx = i;
+      for (let j = i; j < n && full.d[j] - dist <= 160; j++) {
+        fwdIdx = j;
+        if (full.spd[j] > exitSpeed) exitSpeed = full.spd[j];
+        if (throttleOn === null && full.thr[j] >= 80) {
+          throttleOn = full.d[j];
         }
-        exitDist = points[j].d;
+        exitDist = full.d[j];
       }
 
-      lastApexDist = p.d;
+      // Compute 60 Hz corner pedal/trail-brake/slip/kerb diagnostics across [backIdx..fwdIdx]
+      let entryOverlapMs = 0;
+      let exitOverlapMs = 0;
+      let peakOverlapPct = 0;
+      let coastMs = 0;
+      let coastM = 0;
+      let steeringAtHeavyBrake = 0;
+      let trailFirstM: number | null = null;
+      let trailEndM: number | null = null;
+      let kerbUsed = false;
+      let offTrack = false;
+      const lockupSet = new Set<"FL" | "FR">();
+      const spinSet = new Set<"RL" | "RR">();
 
-      // Match closest named corner from TrackReference if within 8% lap distance
-      let cornerName = `Corner ${corners.length + 1}`;
-      if (ref) {
-        const pct = p.d / trackLengthM;
-        let bestRef = null;
-        let bestDiff = 0.085;
-        for (const c of ref.corners) {
-          const diff = Math.abs(c.approx_dist_pct - pct);
-          if (diff < bestDiff) {
-            bestDiff = diff;
-            bestRef = c;
-          }
+      const trailSearchStart = brakeStartIdx ?? backIdx;
+      for (let j = backIdx; j <= fwdIdx; j++) {
+        const dt = j > 0 ? Math.max(0, Math.min(0.2, full.t[j] - full.t[j - 1])) : 0;
+        const dtMs = dt * 1000;
+        const dd = j > 0 ? Math.max(0, Math.min(50, full.d[j] - full.d[j - 1])) : 0;
+        const thr = full.thr[j];
+        const brk = full.brk[j];
+        const strAbs = Math.abs(full.str[j]);
+
+        if (thr >= 5 && brk >= 5) {
+          if (j <= i) entryOverlapMs += dtMs;
+          else exitOverlapMs += dtMs;
+          const ov = Math.min(thr, brk);
+          if (ov > peakOverlapPct) peakOverlapPct = ov;
         }
-        if (bestRef) {
-          cornerName = bestRef.name ? `${bestRef.turn} (${bestRef.name})` : bestRef.turn;
+
+        if (thr < 5 && brk < 5 && full.spd[j] > 30) {
+          coastMs += dtMs;
+          coastM += dd;
+        }
+
+        if (brk >= 80 && strAbs > steeringAtHeavyBrake) {
+          steeringAtHeavyBrake = strAbs;
+        }
+
+        if (
+          brakeStart !== null &&
+          j >= trailSearchStart &&
+          full.d[j] <= dist + 60 &&
+          brk >= 2 &&
+          strAbs >= 0.06
+        ) {
+          if (trailFirstM === null) trailFirstM = full.d[j];
+          trailEndM = full.d[j];
+        }
+
+        if (brk >= 40) {
+          if (full.slip[0][j] < -0.18) lockupSet.add("FL");
+          if (full.slip[1][j] < -0.18) lockupSet.add("FR");
+        }
+        if (thr >= 50) {
+          if (full.slip[2][j] > 0.18) spinSet.add("RL");
+          if (full.slip[3][j] > 0.18) spinSet.add("RR");
+        }
+
+        const ter0 = full.terrain[0][j];
+        const ter1 = full.terrain[1][j];
+        const ter2 = full.terrain[2][j];
+        const ter3 = full.terrain[3][j];
+        if (ter0 === 1 || ter1 === 1 || ter2 === 1 || ter3 === 1) {
+          kerbUsed = true;
+        }
+        const offCount = (ter0 >= 2 ? 1 : 0) + (ter1 >= 2 ? 1 : 0) + (ter2 >= 2 ? 1 : 0) + (ter3 >= 2 ? 1 : 0);
+        if (offCount >= 2) {
+          offTrack = true;
         }
       }
+
+      lastApexDist = dist;
+      const trailDist =
+        trailFirstM !== null && trailEndM !== null && trailEndM >= trailFirstM
+          ? Math.round(trailEndM - trailFirstM)
+          : null;
 
       corners.push({
         corner_index: corners.length + 1,
-        name: cornerName,
+        name: matchCornerRefName(dist, trackLengthM, ref, corners.length + 1),
         start_dist_m: Math.round(startDist),
-        apex_dist_m: Math.round(p.d),
+        apex_dist_m: Math.round(dist),
         exit_dist_m: Math.round(exitDist),
         entry_speed_kph: round1(entrySpeed),
         min_speed_kph: round1(v),
@@ -565,11 +837,63 @@ function detectLapCorners(points: TracePoint[], trackLengthM: number, trackCity:
         max_brake_pct: Math.round(maxBrake),
         min_gear: minGear,
         throttle_on_m: throttleOn !== null ? Math.round(throttleOn) : null,
+        trail_brake_end_m: trailEndM !== null ? Math.round(trailEndM) : null,
+        trail_brake_dist_m: trailDist,
+        entry_overlap_ms: Math.round(entryOverlapMs),
+        exit_overlap_ms: Math.round(exitOverlapMs),
+        peak_overlap_pct: round1(peakOverlapPct),
+        coast_ms: Math.round(coastMs),
+        coast_m: round1(coastM),
+        steering_at_heavy_brake: round3(steeringAtHeavyBrake),
+        lockup_wheels: [...lockupSet],
+        wheelspin_wheels: [...spinSet],
+        kerb_used: kerbUsed,
+        off_track: offTrack,
       });
     }
   }
 
   return corners;
+}
+
+/**
+ * Fallback corner detector for legacy 650-point TracePoint bundles.
+ */
+export function detectLapCorners(points: TracePoint[], trackLengthM: number, trackCity: string): CornerMetric[] {
+  if (points.length < 25 || trackLengthM <= 0) return [];
+  const full = createEmptyFullLap60Hz(0);
+  full.sample_count = points.length;
+  for (const p of points) {
+    full.d.push(p.d);
+    full.t.push(p.t);
+    full.spd.push(p.spd);
+    full.thr.push(p.thr);
+    full.brk.push(p.brk);
+    full.str.push(p.str);
+    full.g.push(p.g);
+    full.rpm.push(p.rpm);
+    full.ers.push(p.ers);
+    full.ers_mode.push(0);
+    full.aero.push(p.aero);
+    full.ot.push(p.ot);
+    full.gx.push(p.gx);
+    full.gy.push(p.gy);
+    full.x.push(p.x);
+    full.y.push(p.y);
+    full.slip[0].push(0);
+    full.slip[1].push(0);
+    full.slip[2].push(0);
+    full.slip[3].push(0);
+    full.tyre_t[0].push(0);
+    full.tyre_t[1].push(0);
+    full.tyre_t[2].push(0);
+    full.tyre_t[3].push(0);
+    full.terrain[0].push(0);
+    full.terrain[1].push(0);
+    full.terrain[2].push(0);
+    full.terrain[3].push(0);
+  }
+  return detectLapCorners60Hz(full, trackLengthM, trackCity);
 }
 
 export class F1SrtAdapter implements TelemetryAdapter {
@@ -768,6 +1092,11 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const avgRowTemp = (t0 + t1 + t2 + t3) / 4;
       const maxRowTemp = Math.max(t0, t1, t2, t3);
 
+      const ter0 = Math.round(getNum(parts, "terrain_0", 0));
+      const ter1 = Math.round(getNum(parts, "terrain_1", 0));
+      const ter2 = Math.round(getNum(parts, "terrain_2", 0));
+      const ter3 = Math.round(getNum(parts, "terrain_3", 0));
+
       const racePos = Math.round(getNum(parts, "race_position", 0));
       const aeroSignal = activeAero > 0 ? activeAero : drs;
 
@@ -807,6 +1136,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
           lastLockupRow: -100,
           lastSpinRow: -100,
           rawPoints: [],
+          full60: createEmptyFullLap60Hz(lapNum),
         };
         lapsMap.set(lapNum, acc);
       }
@@ -828,18 +1158,50 @@ export class F1SrtAdapter implements TelemetryAdapter {
       acc.ersEndPct = ersStorePct;
       if (racePos > 0) acc.posEnd = racePos;
 
-      // Lockup detection: heavy braking + front wheel slip < -0.18 (debounced 40m)
+      // Lockup detection: heavy braking + front wheel slip < -0.18 (debounced 40 rows)
       if (brake > 0.4 && (slip0 < -0.18 || slip1 < -0.18) && validRows - acc.lastLockupRow > 40) {
         acc.lockupEvents++;
         acc.lastLockupRow = validRows;
       }
-      // Wheelspin detection: strong throttle + rear wheel slip > 0.18 (debounced 40m)
+      // Wheelspin detection: strong throttle + rear wheel slip > 0.18 (debounced 40 rows)
       if (throttle > 0.5 && (slip2 > 0.18 || slip3 > 0.18) && validRows - acc.lastSpinRow > 40) {
         acc.wheelspinEvents++;
         acc.lastSpinRow = validRows;
       }
 
-      // Pre-stride raw points to ~3m spacing (always keeping high-interest transitions) so RAM stays tiny even on 50-lap races
+      // Retain every single valid 60 Hz sample in compact columnar arrays for R2 per-lap storage
+      const f60 = acc.full60;
+      f60.d.push(round1(lapDist));
+      f60.t.push(round3(lapTime));
+      f60.spd.push(round1(speedKph));
+      f60.thr.push(round1(throttle * 100));
+      f60.brk.push(round1(brake * 100));
+      f60.str.push(round3(steering));
+      f60.g.push(gear);
+      f60.rpm.push(rpm);
+      f60.ers.push(round1(ersStorePct));
+      f60.ers_mode.push(ersMode);
+      f60.aero.push(aeroSignal);
+      f60.ot.push(overtake);
+      f60.gx.push(round2(gx));
+      f60.gy.push(round2(gy));
+      f60.x.push(round1(posX));
+      f60.y.push(round1(posY));
+      f60.slip[0].push(round3(slip0));
+      f60.slip[1].push(round3(slip1));
+      f60.slip[2].push(round3(slip2));
+      f60.slip[3].push(round3(slip3));
+      f60.tyre_t[0].push(round1(t0));
+      f60.tyre_t[1].push(round1(t1));
+      f60.tyre_t[2].push(round1(t2));
+      f60.tyre_t[3].push(round1(t3));
+      f60.terrain[0].push(ter0);
+      f60.terrain[1].push(ter1);
+      f60.terrain[2].push(ter2);
+      f60.terrain[3].push(ter3);
+      f60.sample_count++;
+
+      // Pre-stride raw points to ~3m/8m spacing for the fast Studio UI chart bundle
       const lastPt = acc.rawPoints[acc.rawPoints.length - 1];
       const distStep = lastPt ? lapDist - lastPt.d : 999;
       if (!lastPt || distStep >= (isHighInterest ? 3 : 8)) {
@@ -865,7 +1227,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       // --- State-change Event Scanner (ported from analyzer.py) ---
       const pushEvent = (category: TelemetryEvent["category"], message: string) => {
-        if (events.length < 300) {
+        if (events.length < 1000) {
           events.push({
             lap: lapNum,
             distance_m: Math.round(lapDist),
@@ -953,7 +1315,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       if (prevErsMode !== null && ersMode !== prevErsMode) {
         ersModeChanges++;
-        if (ersModeChanges <= 40) {
+        if (ersModeChanges <= 60) {
           pushEvent(
             "ERS",
             `ERS Deploy Mode: ${ERS_DEPLOY_MODE_MAP[prevErsMode] ?? prevErsMode} -> ${ERS_DEPLOY_MODE_MAP[ersMode] ?? ersMode}`
@@ -1017,10 +1379,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       // Off-track excursions (>=2 wheels on terrain >= 2, debounced by 150 rows)
       const offCount =
-        (getNum(parts, "terrain_0", 0) >= 2 ? 1 : 0) +
-        (getNum(parts, "terrain_1", 0) >= 2 ? 1 : 0) +
-        (getNum(parts, "terrain_2", 0) >= 2 ? 1 : 0) +
-        (getNum(parts, "terrain_3", 0) >= 2 ? 1 : 0);
+        (ter0 >= 2 ? 1 : 0) +
+        (ter1 >= 2 ? 1 : 0) +
+        (ter2 >= 2 ? 1 : 0) +
+        (ter3 >= 2 ? 1 : 0);
       const isOff = offCount >= 2;
       if (isOff && !prevOffTrack && validRows - lastOffTrackRow >= 150) {
         pushEvent("OFF_TRACK", `Off-track excursion (${offCount} wheels off tarmac/kerb)`);
@@ -1034,7 +1396,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
       return counter?.dominant(ignore) ?? allCounters.get(col)?.dominant(ignore) ?? null;
     };
 
-    const finalize = (): ParsedSessionPayload => {
+    const finalizeWithFullTraces = (): {
+      payload: ParsedSessionPayload;
+      fullLaps60Hz: FullLapTrace60Hz[];
+    } => {
       if (onProgress) {
         onProgress({ bytesRead, totalBytes, rowsProcessed, stage: "analyzing" });
       }
@@ -1135,9 +1500,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
         "Session & Rules": sessionRules,
       };
 
-      // Build Laps & Adaptive Traces
+      // Build Laps, 60 Hz Input/Corner Diagnostics, Adaptive UI Traces, and Full 60 Hz Bundles
       const laps: LapSummary[] = [];
       const traces: LapTraceBundle[] = [];
+      const fullLaps60Hz: FullLapTrace60Hz[] = [];
       let bestLapS: number | null = null;
       let bestLapNum = -1;
 
@@ -1155,7 +1521,8 @@ export class F1SrtAdapter implements TelemetryAdapter {
         }
 
         const downsampled = downsampleLapTrace(acc.rawPoints, 650);
-        const corners = isPartial ? [] : detectLapCorners(downsampled, denomLen, trackCity);
+        const inputMetrics = computeLapInputMetricsFrom60Hz(acc.full60);
+        const corners = isPartial ? [] : detectLapCorners60Hz(acc.full60, denomLen, trackCity);
 
         laps.push({
           lap_number: acc.lapNum,
@@ -1180,12 +1547,15 @@ export class F1SrtAdapter implements TelemetryAdapter {
           lockup_events: acc.lockupEvents,
           wheelspin_events: acc.wheelspinEvents,
           corner_metrics: corners,
+          input_metrics: inputMetrics,
         });
 
         traces.push({
           lap_number: acc.lapNum,
           points: downsampled,
         });
+
+        fullLaps60Hz.push(acc.full60);
       }
 
       for (const lap of laps) {
@@ -1210,17 +1580,17 @@ export class F1SrtAdapter implements TelemetryAdapter {
         ...Object.entries(assists).map(([k, v]) => `  ${k}: ${v}`),
         "",
         "[LAP-BY-LAP SUMMARY]",
-        "lap,lap_time,status,compound,fuel_end_lbs,wear_FL/FR/RL/RR,max_mph,avg_temp_F,ers_end,lockups,wheelspin",
+        "lap,lap_time,status,pos,compound,fuel_end_lbs,wear_FL/FR/RL/RR,max_mph,avg_temp_F,ers_end,lockups,wheelspin,overlap_ms,coast_ms",
         ...laps.map((l) => {
           const st = l.is_partial ? "PARTIAL" : l.is_valid ? (l.is_best ? "BEST" : "VALID") : "INVALID";
-          return `${l.lap_number},${formatLapTime(l.lap_time_s)},${st},${l.compound},${kgToLbs(l.fuel_end_kg)}lbs,${l.wear_fl_pct}/${l.wear_fr_pct}/${l.wear_rl_pct}/${l.wear_rr_pct}%,${kphToMph(l.max_speed_kph)}mph,${cToF(l.avg_tyre_temp_c)}F,${l.ers_end_pct}%,${l.lockup_events},${l.wheelspin_events}`;
+          return `${l.lap_number},${formatLapTime(l.lap_time_s)},${st},${l.pos_end > 0 ? `P${l.pos_end}` : "-"},${l.compound},${kgToLbs(l.fuel_end_kg)}lbs,${l.wear_fl_pct}/${l.wear_fr_pct}/${l.wear_rl_pct}/${l.wear_rr_pct}%,${kphToMph(l.max_speed_kph)}mph,${cToF(l.avg_tyre_temp_c)}F,${l.ers_end_pct}%,${l.lockup_events},${l.wheelspin_events},${l.input_metrics?.pedal_overlap_ms ?? 0}ms,${l.input_metrics?.coast_ms ?? 0}ms`;
         }),
         "",
         "[KEY SESSION EVENTS]",
         ...(filteredEvents.length === 0
           ? ["  No discrete pit stops, penalties, weather shifts, damage, or off-track excursions."]
           : filteredEvents
-              .slice(0, 80)
+              .slice(0, 120)
               .map((ev) => `  [Lap ${ev.lap} | ${ev.distance_m}m] [${ev.category}] ${ev.message}`)),
       ];
 
@@ -1228,7 +1598,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
         onProgress({ bytesRead: totalBytes, totalBytes, rowsProcessed, stage: "done" });
       }
 
-      return {
+      const payload: ParsedSessionPayload = {
         sim: "ea_f1",
         game_display_name: this.displayName,
         filename,
@@ -1255,19 +1625,25 @@ export class F1SrtAdapter implements TelemetryAdapter {
         preamble_text: preambleLines.join("\n"),
         laps,
         traces,
+        trace_resolution: "adaptive_650",
+        source_file_size: totalBytes,
       };
+
+      return { payload, fullLaps60Hz };
     };
 
-    return { feedLine, finalize };
+    const finalize = (): ParsedSessionPayload => finalizeWithFullTraces().payload;
+
+    return { feedLine, finalize, finalizeWithFullTraces };
   }
 }
 
-export async function parseSrtStream(
+export async function parseSrtStreamWithFullTraces(
   stream: ReadableStream<Uint8Array>,
   filename: string,
   totalBytes: number,
   onProgress?: (p: ParseProgress) => void
-): Promise<ParsedSessionPayload> {
+): Promise<{ payload: ParsedSessionPayload; fullLaps60Hz: FullLapTrace60Hz[] }> {
   const adapter = new F1SrtAdapter();
   const parser = adapter.parseLines(filename, totalBytes, onProgress);
 
@@ -1290,5 +1666,15 @@ export async function parseSrtStream(
     parser.feedLine(tail, tail.length);
   }
 
-  return parser.finalize();
+  return parser.finalizeWithFullTraces();
+}
+
+export async function parseSrtStream(
+  stream: ReadableStream<Uint8Array>,
+  filename: string,
+  totalBytes: number,
+  onProgress?: (p: ParseProgress) => void
+): Promise<ParsedSessionPayload> {
+  const { payload } = await parseSrtStreamWithFullTraces(stream, filename, totalBytes, onProgress);
+  return payload;
 }

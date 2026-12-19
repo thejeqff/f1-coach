@@ -1,4 +1,5 @@
 export type RegulationYear = "2024" | "2025" | "2026";
+export type TraceResolution = "adaptive_650" | "60hz";
 
 export interface TelemetryEvent {
   lap: number;
@@ -20,6 +21,19 @@ export interface TelemetryEvent {
   message: string;
 }
 
+export interface LapInputMetrics {
+  pedal_overlap_ms: number; // active two-foot overlap (thr >= 5% && brk >= 5%)
+  pedal_overlap_m: number;
+  pedal_overlap_events: number; // distinct episodes >= 50ms
+  peak_overlap_pct: number; // max min(thr, brk), 0.1% precision
+  brake_drag_ms: number; // resting-foot brake drag (thr >= 80% && 0.5% <= brk < 5%)
+  brake_drag_max_pct: number;
+  coast_ms: number; // neither pedal pressed (thr < 5% && brk < 5% while spd > 30 kph)
+  coast_m: number;
+  aero_open_pct: number; // % of lap distance with Active Aero X-Mode or DRS active
+  overtake_used_ms: number; // duration of 2026 Overtake mode deployment
+}
+
 export interface CornerMetric {
   corner_index: number;
   name: string;
@@ -33,6 +47,19 @@ export interface CornerMetric {
   max_brake_pct: number;
   min_gear: number;
   throttle_on_m: number | null;
+  // Extended 60 Hz diagnostic fields (optional for legacy JSON compatibility)
+  trail_brake_end_m?: number | null;
+  trail_brake_dist_m?: number | null;
+  entry_overlap_ms?: number;
+  exit_overlap_ms?: number;
+  peak_overlap_pct?: number;
+  coast_ms?: number;
+  coast_m?: number;
+  steering_at_heavy_brake?: number;
+  lockup_wheels?: Array<"FL" | "FR">;
+  wheelspin_wheels?: Array<"RL" | "RR">;
+  kerb_used?: boolean;
+  off_track?: boolean;
 }
 
 export interface LapSummary {
@@ -60,9 +87,10 @@ export interface LapSummary {
   lockup_events: number;
   wheelspin_events: number;
   corner_metrics: CornerMetric[];
+  input_metrics?: LapInputMetrics;
 }
 
-/** Compact trace sample stored in R2 for interactive charts + AI corner-focused inspection */
+/** Compact trace sample stored in R2 for interactive charts + legacy fallback */
 export interface TracePoint {
   d: number; // lap_distance (m)
   t: number; // lap_time (s)
@@ -85,6 +113,40 @@ export interface TracePoint {
 export interface LapTraceBundle {
   lap_number: number;
   points: TracePoint[];
+}
+
+/** Columnar un-downsampled 60 Hz lap trace stored gzipped per-lap in R2 */
+export interface FullLapTrace60Hz {
+  version: 1;
+  lap_number: number;
+  sample_count: number;
+  d: number[];
+  t: number[];
+  spd: number[];
+  thr: number[]; // 0..100 with 0.1% precision
+  brk: number[]; // 0..100 with 0.1% precision
+  str: number[]; // -1..1
+  g: number[];
+  rpm: number[];
+  ers: number[]; // 0..100%
+  ers_mode: number[]; // 0=None, 1=Medium, 2=Hotlap, 3=Overtake
+  aero: number[];
+  ot: number[];
+  gx: number[];
+  gy: number[];
+  x: number[];
+  y: number[];
+  slip: [number[], number[], number[], number[]]; // FL, FR, RL, RR
+  tyre_t: [number[], number[], number[], number[]]; // FL, FR, RL, RR (°C)
+  terrain: [number[], number[], number[], number[]]; // FL, FR, RL, RR
+}
+
+export interface KnownTelemetryFile {
+  id: string;
+  filename: string;
+  trace_resolution: TraceResolution;
+  source_file_size: number;
+  total_lap_count: number;
 }
 
 export interface ParsedSessionPayload {
@@ -114,6 +176,8 @@ export interface ParsedSessionPayload {
   preamble_text: string;
   laps: LapSummary[];
   traces: LapTraceBundle[];
+  trace_resolution?: TraceResolution;
+  source_file_size?: number;
 }
 
 export interface SessionListItem {
@@ -136,6 +200,8 @@ export interface SessionListItem {
   valid_lap_count: number;
   total_lap_count: number;
   user_notes?: string;
+  trace_resolution?: TraceResolution;
+  source_file_size?: number;
   created_at: string;
 }
 

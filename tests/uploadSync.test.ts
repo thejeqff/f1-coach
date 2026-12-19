@@ -1,11 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { getTraceBundle, putTraceBundle } from "../src/worker/services/traceStorage";
+import {
+  deleteAllSessionTraces,
+  fullLapTraceKey,
+  getFullLapTrace60Hz,
+  getTraceBundle,
+  putRawGzippedFullLapTrace,
+  putTraceBundle,
+} from "../src/worker/services/traceStorage";
+import { telemetryRoutes } from "../src/worker/routes/telemetry";
 import {
   scanFolderForNewTelemetry,
   type DirectoryHandleLike,
   type FileHandleLike,
 } from "../src/client/folderSync";
-import type { LapTraceBundle } from "../src/shared/types";
+import type {
+  FullLapTrace60Hz,
+  KnownTelemetryFile,
+  LapTraceBundle,
+  ParsedSessionPayload,
+} from "../src/shared/types";
 
 function createMockBucket() {
   const store = new Map<
@@ -36,8 +49,325 @@ function createMockBucket() {
           },
         };
       },
+      async delete(keys: string | string[]) {
+        for (const k of Array.isArray(keys) ? keys : [keys]) {
+          store.delete(k);
+        }
+      },
+      async list(opts?: { prefix?: string; cursor?: string }) {
+        const prefix = opts?.prefix ?? "";
+        const all = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = opts?.cursor ? Number(opts.cursor) : 0;
+        const page = all.slice(start, start + 2);
+        const nextCursor = start + 2 < all.length ? String(start + 2) : undefined;
+        return {
+          objects: page.map((key) => ({ key })),
+          truncated: Boolean(nextCursor),
+          cursor: nextCursor,
+        };
+      },
     } as unknown as R2Bucket,
   };
+}
+
+function createMockTelemetryD1() {
+  const sessions = new Map<string, Record<string, unknown>>();
+  const laps: Array<Record<string, unknown>> = [];
+  let profile = {
+    latest_assists_json: "{}",
+    track_pbs_json: "{}",
+  };
+
+  const db = {
+    sessions,
+    laps,
+    prepare(sql: string) {
+      let params: unknown[] = [];
+      const stmt = {
+        bind(...args: unknown[]) {
+          params = args;
+          return stmt;
+        },
+        async first<T = Record<string, unknown>>() {
+          if (sql.includes("FROM sessions") && sql.includes("LOWER(filename) = LOWER(?)")) {
+            const [filename, recordedAt, trackCity] = params as [string, string, string];
+            for (const s of sessions.values()) {
+              if (
+                String(s.filename).toLowerCase() === filename.toLowerCase() &&
+                (s.recorded_at === recordedAt || s.track_city === trackCity)
+              ) {
+                return { ...s } as T;
+              }
+            }
+            return null;
+          }
+          if (sql.includes("FROM sessions WHERE id = ?")) {
+            const [id] = params as [string];
+            const s = sessions.get(id);
+            return (s ? { ...s } : null) as T | null;
+          }
+          if (sql.includes("FROM driver_profile")) {
+            return { ...profile } as T;
+          }
+          return null;
+        },
+        async all<T = Record<string, unknown>>() {
+          if (sql.includes("FROM sessions")) {
+            return { results: [...sessions.values()] as T[] };
+          }
+          if (sql.includes("FROM laps WHERE session_id = ?")) {
+            const [sid] = params as [string];
+            return { results: laps.filter((l) => l.session_id === sid) as T[] };
+          }
+          return { results: [] as T[] };
+        },
+        async run() {
+          if (sql.startsWith("INSERT INTO sessions")) {
+            const [
+              id,
+              sim,
+              game_display_name,
+              filename,
+              car_id,
+              track_raw,
+              track_city,
+              track_length_m,
+              regulation_year,
+              session_type,
+              session_confidence,
+              session_reason,
+              game_mode_label,
+              recorded_at,
+              weather,
+              track_temp_c,
+              air_temp_c,
+              best_lap_s,
+              valid_lap_count,
+              total_lap_count,
+              constant_groups_json,
+              assists_json,
+              setup_json,
+              events_json,
+              preamble_text,
+              r2_trace_key,
+              trace_resolution,
+              source_file_size,
+            ] = params;
+            sessions.set(String(id), {
+              id,
+              sim,
+              game_display_name,
+              filename,
+              car_id,
+              track_raw,
+              track_city,
+              track_length_m,
+              regulation_year,
+              session_type,
+              session_confidence,
+              session_reason,
+              game_mode_label,
+              recorded_at,
+              weather,
+              track_temp_c,
+              air_temp_c,
+              best_lap_s,
+              valid_lap_count,
+              total_lap_count,
+              constant_groups_json,
+              assists_json,
+              setup_json,
+              events_json,
+              preamble_text,
+              r2_trace_key,
+              trace_resolution,
+              source_file_size,
+              user_notes: "",
+              created_at: new Date().toISOString(),
+            });
+          } else if (sql.includes("UPDATE sessions") && sql.includes("SET trace_resolution = '60hz'")) {
+            const [id] = params as [string];
+            const s = sessions.get(id);
+            if (s) s.trace_resolution = "60hz";
+          } else if (sql.startsWith("UPDATE sessions") && sql.includes("SET car_id = ?")) {
+            const [
+              car_id,
+              track_raw,
+              track_city,
+              track_length_m,
+              regulation_year,
+              session_type,
+              session_confidence,
+              session_reason,
+              game_mode_label,
+              weather,
+              track_temp_c,
+              air_temp_c,
+              best_lap_s,
+              valid_lap_count,
+              total_lap_count,
+              constant_groups_json,
+              assists_json,
+              setup_json,
+              events_json,
+              preamble_text,
+              r2_trace_key,
+              source_file_size,
+              id,
+            ] = params;
+            const s = sessions.get(String(id));
+            if (s) {
+              Object.assign(s, {
+                car_id,
+                track_raw,
+                track_city,
+                track_length_m,
+                regulation_year,
+                session_type,
+                session_confidence,
+                session_reason,
+                game_mode_label,
+                weather,
+                track_temp_c,
+                air_temp_c,
+                best_lap_s,
+                valid_lap_count,
+                total_lap_count,
+                constant_groups_json,
+                assists_json,
+                setup_json,
+                events_json,
+                preamble_text,
+                r2_trace_key,
+                trace_resolution: "adaptive_650",
+                source_file_size,
+              });
+            }
+          } else if (sql.startsWith("UPDATE sessions")) {
+            const id = String(params[params.length - 1]);
+            const s = sessions.get(id);
+            if (s) {
+              const setClause = sql.slice(sql.indexOf("SET ") + 4, sql.indexOf(" WHERE"));
+              const cols = setClause.split(",").map((part) => part.split("=")[0].trim());
+              cols.forEach((col, i) => {
+                s[col] = params[i];
+              });
+            }
+          } else if (sql.startsWith("INSERT INTO laps")) {
+            const [
+              id,
+              session_id,
+              lap_number,
+              lap_time_s,
+              is_valid,
+              is_partial,
+              is_best,
+              coverage_pct,
+              compound,
+              tyre_age,
+              fuel_start_kg,
+              fuel_end_kg,
+              wear_fl_pct,
+              wear_fr_pct,
+              wear_rl_pct,
+              wear_rr_pct,
+              max_speed_kph,
+              avg_tyre_temp_c,
+              max_tyre_temp_c,
+              ers_end_pct,
+              pos_end,
+              lockup_events,
+              wheelspin_events,
+              corner_metrics_json,
+              input_metrics_json,
+            ] = params;
+            laps.push({
+              id,
+              session_id,
+              lap_number,
+              lap_time_s,
+              is_valid,
+              is_partial,
+              is_best,
+              coverage_pct,
+              compound,
+              tyre_age,
+              fuel_start_kg,
+              fuel_end_kg,
+              wear_fl_pct,
+              wear_fr_pct,
+              wear_rl_pct,
+              wear_rr_pct,
+              max_speed_kph,
+              avg_tyre_temp_c,
+              max_tyre_temp_c,
+              ers_end_pct,
+              pos_end,
+              lockup_events,
+              wheelspin_events,
+              corner_metrics_json,
+              input_metrics_json,
+            });
+          } else if (sql.startsWith("DELETE FROM laps WHERE session_id = ?")) {
+            const [sid] = params as [string];
+            for (let i = laps.length - 1; i >= 0; i--) {
+              if (laps[i].session_id === sid) laps.splice(i, 1);
+            }
+          } else if (sql.startsWith("DELETE FROM sessions WHERE id = ?")) {
+            sessions.delete(String(params[0]));
+          } else if (sql.startsWith("UPDATE driver_profile")) {
+            profile = {
+              latest_assists_json: String(params[0]),
+              track_pbs_json: String(params[1]),
+            };
+          }
+          return { success: true };
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+      for (const s of stmts) await s.run();
+    },
+  };
+
+  return db as unknown as D1Database & {
+    sessions: Map<string, Record<string, unknown>>;
+    laps: Array<Record<string, unknown>>;
+  };
+}
+
+function makeSampleFullLap(lapNumber: number): FullLapTrace60Hz {
+  return {
+    version: 1,
+    lap_number: lapNumber,
+    sample_count: 3,
+    d: [0, 5, 10],
+    t: [0, 0.016, 0.033],
+    spd: [250, 240, 230],
+    thr: [100, 15.5, 0],
+    brk: [0, 25.5, 95.2],
+    str: [0, 0.05, 0.2],
+    g: [7, 6, 5],
+    rpm: [11500, 10800, 9900],
+    ers: [80, 79.8, 80.1],
+    ers_mode: [1, 1, 1],
+    aero: [1, 0, 0],
+    ot: [0, 0, 0],
+    gx: [0.2, -1.5, -3.2],
+    gy: [0, 0.3, 1.8],
+    x: [0, 5, 10],
+    y: [0, 0, 1],
+    slip: [[0, -0.02, -0.22], [0, -0.01, -0.05], [0, 0, 0], [0, 0, 0]],
+    tyre_t: [[95, 96, 99], [95, 95, 96], [98, 98, 98], [97, 97, 97]],
+    terrain: [[0, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+  };
+}
+
+async function gzipJson(obj: unknown): Promise<ArrayBuffer> {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Response(stream).arrayBuffer();
 }
 
 function makeFakeFileHandle(name: string, size: number, lastModified: number): FileHandleLike {
@@ -121,6 +451,25 @@ describe("traceStorage gzip compression", () => {
     const decoded = await getTraceBundle(bucket, "traces/legacy.json");
     expect(decoded).toEqual(legacy);
   });
+
+  it("stores, reads, and paginates cleanup for per-lap 60Hz R2 objects", async () => {
+    const { bucket, store } = createMockBucket();
+    await putTraceBundle(bucket, "traces/s1.json", []);
+    for (const ln of [1, 2, 3]) {
+      const gz = await gzipJson(makeSampleFullLap(ln));
+      const key = await putRawGzippedFullLapTrace(bucket, "s1", ln, gz);
+      expect(key).toBe(fullLapTraceKey("s1", ln));
+    }
+
+    const lap2 = await getFullLapTrace60Hz(bucket, "s1", 2);
+    expect(lap2).toEqual(makeSampleFullLap(2));
+    expect(await getFullLapTrace60Hz(bucket, "s1", 99)).toBeNull();
+
+    // Unrelated session stays untouched
+    await putTraceBundle(bucket, "traces/s2.json", []);
+    await deleteAllSessionTraces(bucket, "s1", "traces/s1.json");
+    expect([...store.keys()]).toEqual(["traces/s2.json"]);
+  });
 });
 
 describe("scanFolderForNewTelemetry", () => {
@@ -146,5 +495,211 @@ describe("scanFolderForNewTelemetry", () => {
       "F12026-1000000000000.csv",
       "F12026-1000000000002.csv",
     ]);
+  });
+
+  it("queues new files, grown partial files, and legacy non-60Hz files in priority order", async () => {
+    const oldTime = Date.now() - 60_000;
+
+    const dir = makeFakeDir("SRT Telemetry", [
+      makeFakeFileHandle("done60.csv", 5000, oldTime),
+      makeFakeFileHandle("legacy-old.csv", 5000, oldTime - 5000),
+      makeFakeFileHandle("legacy-new.csv", 5000, oldTime + 5000),
+      makeFakeFileHandle("partial-grew.csv", 9000, oldTime + 2000),
+      makeFakeFileHandle("brand-new.csv", 4000, oldTime + 3000),
+    ]);
+
+    const known = new Map<string, KnownTelemetryFile>([
+      [
+        "done60.csv",
+        { id: "1", filename: "done60.csv", trace_resolution: "60hz", source_file_size: 5000, total_lap_count: 5 },
+      ],
+      [
+        "legacy-old.csv",
+        { id: "2", filename: "legacy-old.csv", trace_resolution: "adaptive_650", source_file_size: 5000, total_lap_count: 5 },
+      ],
+      [
+        "legacy-new.csv",
+        { id: "3", filename: "legacy-new.csv", trace_resolution: "adaptive_650", source_file_size: 5000, total_lap_count: 5 },
+      ],
+      [
+        "partial-grew.csv",
+        { id: "4", filename: "partial-grew.csv", trace_resolution: "60hz", source_file_size: 4000, total_lap_count: 2 },
+      ],
+    ]);
+
+    const found = await scanFolderForNewTelemetry(dir, known, { minAgeMs: 5000 });
+    expect(found.map((f) => f.name)).toEqual([
+      "brand-new.csv", // priority 0 (new)
+      "partial-grew.csv", // priority 1 (grew on disk)
+      "legacy-new.csv", // priority 2 (newest legacy backfill first)
+      "legacy-old.csv", // priority 2 (older legacy backfill second)
+    ]);
+  });
+});
+
+describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
+  it("upgrades partial/legacy sessions in place preserving id/notes/manual edits, commits 60Hz blobs, skips unchanged 60Hz dupes, and cleans up R2 on delete", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket, store } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    const basePayload: ParsedSessionPayload = {
+      sim: "ea_f1",
+      game_display_name: "EA Sports F1 25",
+      filename: "F12026-1797000000000.csv",
+      car_id: "Haas '26",
+      track_raw: "zandvoort",
+      track_city: "Zandvoort",
+      track_length_m: 4259,
+      regulation_year: "2026",
+      session_type: "GP",
+      session_confidence: "medium",
+      session_reason: "auto",
+      game_mode_label: "Career",
+      recorded_at: "2026-12-19T10:00:00.000Z",
+      weather: "Clear",
+      track_temp_c: 32,
+      air_temp_c: 22,
+      best_lap_s: 74.5,
+      valid_lap_count: 1,
+      total_lap_count: 1,
+      constant_groups: {},
+      assists: {},
+      setup: {},
+      events: [],
+      preamble_text: "",
+      laps: [
+        {
+          lap_number: 1,
+          lap_time_s: 74.5,
+          is_valid: true,
+          is_partial: false,
+          is_best: true,
+          coverage_pct: 100,
+          compound: "C5 (Soft)",
+          tyre_age: 1,
+          fuel_start_kg: 12,
+          fuel_end_kg: 10,
+          wear_fl_pct: 2,
+          wear_fr_pct: 1,
+          wear_rl_pct: 2,
+          wear_rr_pct: 1,
+          max_speed_kph: 320,
+          avg_tyre_temp_c: 98,
+          max_tyre_temp_c: 105,
+          ers_end_pct: 40,
+          pos_end: 4,
+          lockup_events: 0,
+          wheelspin_events: 0,
+          corner_metrics: [],
+          input_metrics: {
+            pedal_overlap_ms: 210,
+            pedal_overlap_m: 12,
+            pedal_overlap_events: 1,
+            peak_overlap_pct: 14.5,
+            brake_drag_ms: 0,
+            brake_drag_max_pct: 0,
+            coast_ms: 400,
+            coast_m: 20,
+            aero_open_pct: 38,
+            overtake_used_ms: 1200,
+          },
+        },
+      ],
+      traces: [{ lap_number: 1, points: [] }],
+      source_file_size: 2000,
+    };
+
+    // 1. Initial save
+    const createRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(basePayload) },
+      env
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { id: string; status: string };
+    expect(created.status).toBe("saved");
+
+    // 2. Manual edit on session metadata + user_notes
+    const patchRes = await telemetryRoutes.request(
+      `/${created.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_type: "SPRINT", user_notes: "Had great pace" }),
+      },
+      env
+    );
+    expect(patchRes.status).toBe(200);
+
+    // 3. Re-upload completed file with 2 laps and bigger source_file_size -> upgrades in place
+    const upgradedPayload: ParsedSessionPayload = {
+      ...basePayload,
+      total_lap_count: 2,
+      valid_lap_count: 2,
+      source_file_size: 4500,
+      laps: [
+        basePayload.laps[0],
+        { ...basePayload.laps[0], lap_number: 2, lap_time_s: 73.9, is_best: true },
+      ],
+      traces: [{ lap_number: 1, points: [] }, { lap_number: 2, points: [] }],
+    };
+    const upRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(upgradedPayload) },
+      env
+    );
+    expect(upRes.status).toBe(200);
+    const upBody = (await upRes.json()) as { id: string; status: string; upgraded: boolean; gained_laps: boolean };
+    expect(upBody).toEqual({
+      id: created.id,
+      status: "upgraded",
+      upgraded: true,
+      gained_laps: true,
+    });
+
+    // Preserves manual session_type & user_notes
+    const detailRes = await telemetryRoutes.request(`/${created.id}`, { method: "GET" }, env);
+    const detail = ((await detailRes.json()) as { session: Record<string, unknown> }).session;
+    expect(detail.session_type).toBe("SPRINT");
+    expect(detail.user_notes).toBe("Had great pace");
+    expect(detail.total_lap_count).toBe(2);
+    expect(detail.trace_resolution).toBe("adaptive_650");
+
+    // 4. Upload gzipped 60 Hz laps & commit
+    const fd = new FormData();
+    fd.append("lap_1", new Blob([await gzipJson(makeSampleFullLap(1))], { type: "application/gzip" }), "lap-1.json.gz");
+    fd.append("lap_2", new Blob([await gzipJson(makeSampleFullLap(2))], { type: "application/gzip" }), "lap-2.json.gz");
+    fd.append("commit", "true");
+    const trRes = await telemetryRoutes.request(
+      `/${created.id}/traces-60hz`,
+      { method: "POST", body: fd },
+      env
+    );
+    expect(trRes.status).toBe(200);
+    expect(await trRes.json()).toEqual({ ok: true, stored_laps: 2, committed: true });
+
+    // /filenames reports 60hz
+    const fnRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const fnBody = (await fnRes.json()) as { filenames: string[]; files: KnownTelemetryFile[] };
+    expect(fnBody.files[0]).toMatchObject({
+      id: created.id,
+      trace_resolution: "60hz",
+      source_file_size: 4500,
+      total_lap_count: 2,
+    });
+
+    // 5. Re-uploading unchanged 60 Hz file skips duplicate
+    const dupRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(upgradedPayload) },
+      env
+    );
+    expect(await dupRes.json()).toEqual({ id: created.id, status: "duplicate", skipped: true });
+
+    // 6. Delete removes chart bundle + all per-lap 60Hz R2 blobs
+    const delRes = await telemetryRoutes.request(`/${created.id}`, { method: "DELETE" }, env);
+    expect(await delRes.json()).toEqual({ deleted: true });
+    expect(store.size).toBe(0);
   });
 });

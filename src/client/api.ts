@@ -2,12 +2,14 @@ import type {
   ChatMessage,
   DriverProfile,
   KnowledgeDoc,
+  KnownTelemetryFile,
   ParsedSessionPayload,
   SessionDetail,
   SessionListItem,
   SessionPatch,
   SkillMilestone,
 } from "../shared/types";
+import type { GzippedFullLap } from "../telemetry/srtWorker";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -116,13 +118,79 @@ export const api = {
     }>("/api/health"),
 
   listSessions: () => apiFetch<{ sessions: SessionListItem[] }>("/api/sessions"),
-  listKnownFilenames: () => apiFetch<{ filenames: string[] }>("/api/sessions/filenames"),
+  listKnownFilenames: () =>
+    apiFetch<{ filenames: string[]; files?: KnownTelemetryFile[] }>("/api/sessions/filenames"),
   getSession: (id: string) => apiFetch<{ session: SessionDetail }>(`/api/sessions/${id}`),
   saveSession: (payload: ParsedSessionPayload) =>
-    apiFetch<{ id: string; status: string; skipped?: boolean }>("/api/sessions", {
+    apiFetch<{
+      id: string;
+      status: string;
+      skipped?: boolean;
+      upgraded?: boolean;
+      gained_laps?: boolean;
+    }>("/api/sessions", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  uploadSession60HzTraces: async (
+    sessionId: string,
+    laps: GzippedFullLap[],
+    onBatchProgress?: (uploadedLaps: number, totalLaps: number) => void
+  ): Promise<{ storedLaps: number; committed: boolean }> => {
+    const BATCH_SIZE = 6;
+    let storedLaps = 0;
+    let committed = false;
+
+    for (let i = 0; i < laps.length; i += BATCH_SIZE) {
+      const batch = laps.slice(i, i + BATCH_SIZE);
+      const isLast = i + BATCH_SIZE >= laps.length;
+      const formData = new FormData();
+      for (const lap of batch) {
+        formData.append(
+          `lap_${lap.lap_number}`,
+          new Blob([lap.gz], { type: "application/gzip" }),
+          `lap-${lap.lap_number}.json.gz`
+        );
+      }
+      if (isLast) {
+        formData.append("commit", "true");
+      }
+
+      let res: Response;
+      try {
+        res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/traces-60hz`, {
+          method: "POST",
+          body: formData,
+        });
+      } catch {
+        throw new ApiError(
+          "Couldn't finish uploading 60 Hz telemetry traces — check your internet connection.",
+          0,
+          "network_error",
+          true
+        );
+      }
+
+      if (!res.ok) {
+        const parsed = (await res.json().catch(() => null)) as {
+          error?: string;
+          code?: string;
+          retryable?: boolean;
+        } | null;
+        const { message, retryable } = friendlyHttpError(res.status, parsed?.error, parsed?.retryable);
+        throw new ApiError(message, res.status, parsed?.code, retryable);
+      }
+
+      const data = (await res.json()) as { stored_laps?: number; committed?: boolean };
+      storedLaps += Number(data.stored_laps ?? batch.length);
+      committed = Boolean(data.committed);
+      if (onBatchProgress) {
+        onBatchProgress(Math.min(laps.length, i + batch.length), laps.length);
+      }
+    }
+
+    return { storedLaps, committed };
+  },
   updateSession: (id: string, patch: SessionPatch) =>
     apiFetch<{ updated: boolean }>(`/api/sessions/${id}`, {
       method: "PATCH",

@@ -4,7 +4,7 @@ export interface ParseProgress {
   bytesRead: number;
   totalBytes: number;
   rowsProcessed: number;
-  stage: "reading" | "analyzing" | "done";
+  stage: "reading" | "analyzing" | "compressing" | "uploading-60hz" | "done";
 }
 
 export interface TelemetryAdapter {

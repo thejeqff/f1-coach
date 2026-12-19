@@ -16,13 +16,14 @@ import type {
   ChatMessage,
   DriverProfile,
   KnowledgeDoc,
+  KnownTelemetryFile,
   ParsedSessionPayload,
   SessionDetail,
   SessionListItem,
   SkillMilestone,
 } from "../shared/types";
 import type { ParseProgress } from "../telemetry/adapter";
-import type { SrtWorkerMessage } from "../telemetry/srtWorker";
+import type { GzippedFullLap, SrtWorkerMessage } from "../telemetry/srtWorker";
 import { api, ApiError } from "./api";
 import {
   clearDirectoryHandle,
@@ -50,6 +51,7 @@ interface UploadBatchState {
   currentIndex: number;
   totalCount: number;
   uploadedCount: number;
+  upgradedCount: number;
   skippedCount: number;
   failedCount: number;
   progress: ParseProgress | null;
@@ -58,6 +60,7 @@ interface UploadBatchState {
 interface UploadSummaryNotice {
   source: UploadSource;
   uploaded: number;
+  upgraded: number;
   skipped: number;
   failed: Array<{ name: string; error: string }>;
 }
@@ -69,7 +72,7 @@ const CHAT_SYNC_INTERVAL_MS = 15_000;
 function parseSrtFileInWorker(
   file: File,
   onProgress: (progress: ParseProgress) => void
-): Promise<ParsedSessionPayload> {
+): Promise<{ payload: ParsedSessionPayload; gzippedFullLaps: GzippedFullLap[] }> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("../telemetry/srtWorker.ts", import.meta.url), {
       type: "module",
@@ -81,7 +84,7 @@ function parseSrtFileInWorker(
         onProgress(msg.progress);
       } else if (msg.type === "result") {
         worker.terminate();
-        resolve(msg.payload);
+        resolve({ payload: msg.payload, gzippedFullLaps: msg.gzippedFullLaps });
       } else if (msg.type === "error") {
         worker.terminate();
         reject(new Error(msg.message));
@@ -126,8 +129,8 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
-  // Known uploaded filenames (lowercase) for instant duplicate skipping before parsing 170MB files
-  const knownFilenamesRef = useRef<Set<string>>(new Set());
+  // Known uploaded files metadata (lowercase filename -> KnownTelemetryFile) for instant skip / backfill / partial-heal checks
+  const knownFilesMapRef = useRef<Map<string, KnownTelemetryFile>>(new Map());
   const [knownFilesLoaded, setKnownFilesLoaded] = useState(false);
   const processingBatchRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
@@ -233,11 +236,31 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshKnownFilenames = useCallback(async () => {
-    const { filenames } = await api.listKnownFilenames();
-    knownFilenamesRef.current = new Set(filenames.map((f) => f.toLowerCase()));
+  const hydrateKnownFiles = useCallback((res: { filenames: string[]; files?: KnownTelemetryFile[] }) => {
+    const map = new Map<string, KnownTelemetryFile>();
+    if (Array.isArray(res.files) && res.files.length > 0) {
+      for (const f of res.files) {
+        map.set(f.filename.toLowerCase(), f);
+      }
+    } else {
+      for (const fn of res.filenames) {
+        map.set(fn.toLowerCase(), {
+          id: "",
+          filename: fn,
+          trace_resolution: "adaptive_650",
+          source_file_size: 0,
+          total_lap_count: 0,
+        });
+      }
+    }
+    knownFilesMapRef.current = map;
     setKnownFilesLoaded(true);
   }, []);
+
+  const refreshKnownFilenames = useCallback(async () => {
+    const res = await api.listKnownFilenames();
+    hydrateKnownFiles(res);
+  }, [hydrateKnownFiles]);
 
   const updateServerClockOffset = useCallback((serverTime?: string) => {
     if (!serverTime) return;
@@ -256,8 +279,7 @@ export const App: React.FC = () => {
       api.listKnowledge(),
     ]);
     setSessions(sessRes.sessions);
-    knownFilenamesRef.current = new Set(filenamesRes.filenames.map((f) => f.toLowerCase()));
-    setKnownFilesLoaded(true);
+    hydrateKnownFiles(filenamesRes);
     setMessages(chatRes.messages);
     setMemorySummaryCount(chatRes.memory_summary_count);
     updateServerClockOffset(chatRes.server_time);
@@ -269,7 +291,7 @@ export const App: React.FC = () => {
     if (sessRes.sessions.length > 0 && !activeSessionIdRef.current) {
       await loadSessionDetail(sessRes.sessions[0].id);
     }
-  }, [loadSessionDetail, updateServerClockOffset]);
+  }, [hydrateKnownFiles, loadSessionDetail, updateServerClockOffset]);
 
   useEffect(() => {
     refreshAll().catch((err) => console.error("Initial load error:", err));
@@ -314,14 +336,17 @@ export const App: React.FC = () => {
         uniqueFiles.push(f);
       }
 
-      // Fast client-side check against already uploaded sessions (skips parsing 170MB files)
+      // Fast client-side check: skip only already-upgraded 60 Hz sessions whose file size hasn't grown
       const toProcess: File[] = [];
       let preSkipped = batchInternalDupes;
       for (const f of uniqueFiles) {
-        if (knownFilenamesRef.current.has(f.name.toLowerCase())) {
-          preSkipped++;
-        } else {
+        const known = knownFilesMapRef.current.get(f.name.toLowerCase());
+        const fileGrew = Boolean(known && known.source_file_size > 0 && f.size > known.source_file_size);
+        const needs60Hz = !known || known.trace_resolution !== "60hz";
+        if (!known || fileGrew || needs60Hz) {
           toProcess.push(f);
+        } else {
+          preSkipped++;
         }
       }
 
@@ -331,6 +356,7 @@ export const App: React.FC = () => {
           setUploadSummary({
             source,
             uploaded: 0,
+            upgraded: 0,
             skipped: preSkipped,
             failed: [],
           });
@@ -343,9 +369,11 @@ export const App: React.FC = () => {
       setUploadSummary(null);
 
       let uploadedCount = 0;
+      let upgradedCount = 0;
       let skippedCount = preSkipped;
       const failedFiles: Array<{ name: string; error: string }> = [];
-      let lastUploadedId: string | null = null;
+      let lastNewOrHealedId: string | null = null;
+      let needsActiveReload = false;
 
       try {
         for (let i = 0; i < toProcess.length; i++) {
@@ -356,24 +384,87 @@ export const App: React.FC = () => {
             currentIndex: i + 1,
             totalCount: toProcess.length,
             uploadedCount,
+            upgradedCount,
             skippedCount,
             failedCount: failedFiles.length,
             progress: { bytesRead: 0, totalBytes: file.size, rowsProcessed: 0, stage: "reading" },
           });
 
           try {
-            const payload = await parseSrtFileInWorker(file, (progress) => {
+            const { payload, gzippedFullLaps } = await parseSrtFileInWorker(file, (progress) => {
               setUploadBatch((prev) => (prev ? { ...prev, progress } : prev));
             });
+            payload.source_file_size = file.size;
 
             const res = await api.saveSession(payload);
-            knownFilenamesRef.current.add(file.name.toLowerCase());
 
             if (res.skipped || res.status === "duplicate") {
               skippedCount++;
+              knownFilesMapRef.current.set(file.name.toLowerCase(), {
+                id: res.id,
+                filename: file.name,
+                trace_resolution: "60hz",
+                source_file_size: file.size,
+                total_lap_count: payload.total_lap_count,
+              });
             } else {
-              uploadedCount++;
-              lastUploadedId = res.id;
+              let committed60Hz = false;
+              if (gzippedFullLaps.length > 0) {
+                setUploadBatch((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        progress: {
+                          bytesRead: 0,
+                          totalBytes: gzippedFullLaps.length,
+                          rowsProcessed: gzippedFullLaps.length,
+                          stage: "uploading-60hz",
+                        },
+                      }
+                    : prev
+                );
+                const uploadRes = await api.uploadSession60HzTraces(
+                  res.id,
+                  gzippedFullLaps,
+                  (doneLaps, totalLaps) => {
+                    setUploadBatch((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            progress: {
+                              bytesRead: doneLaps,
+                              totalBytes: totalLaps,
+                              rowsProcessed: totalLaps,
+                              stage: "uploading-60hz",
+                            },
+                          }
+                        : prev
+                    );
+                  }
+                );
+                committed60Hz = uploadRes.committed;
+              }
+
+              knownFilesMapRef.current.set(file.name.toLowerCase(), {
+                id: res.id,
+                filename: file.name,
+                trace_resolution: committed60Hz ? "60hz" : "adaptive_650",
+                source_file_size: file.size,
+                total_lap_count: payload.total_lap_count,
+              });
+
+              if (res.upgraded) {
+                upgradedCount++;
+                if (res.gained_laps) {
+                  lastNewOrHealedId = res.id;
+                } else if (res.id === activeSessionIdRef.current) {
+                  needsActiveReload = true;
+                }
+              } else {
+                uploadedCount++;
+                lastNewOrHealedId = res.id;
+              }
+
               const [sessRes, profRes] = await Promise.all([api.listSessions(), api.getProfile()]);
               setSessions(sessRes.sessions);
               setProfile(profRes.profile);
@@ -386,14 +477,18 @@ export const App: React.FC = () => {
           }
         }
 
-        if (lastUploadedId && (source === "manual" || !activeSessionIdRef.current)) {
-          await loadSessionDetail(lastUploadedId);
+        // Auto-switch Studio to newly uploaded or partial-healed sessions for BOTH manual and auto-sync
+        if (lastNewOrHealedId) {
+          await loadSessionDetail(lastNewOrHealedId);
           if (source === "manual") setView("studio");
+        } else if (needsActiveReload && activeSessionIdRef.current) {
+          await loadSessionDetail(activeSessionIdRef.current);
         }
 
         setUploadSummary({
           source,
           uploaded: uploadedCount,
+          upgraded: upgradedCount,
           skipped: skippedCount,
           failed: failedFiles,
         });
@@ -416,7 +511,7 @@ export const App: React.FC = () => {
         setFolderPermission(perm);
         if (perm !== "granted") return;
 
-        const newFiles = await scanFolderForNewTelemetry(target, knownFilenamesRef.current);
+        const newFiles = await scanFolderForNewTelemetry(target, knownFilesMapRef.current);
         setLastFolderScanAt(new Date());
         if (newFiles.length > 0) {
           await handleSrtFiles(newFiles, "auto-sync");
@@ -832,7 +927,11 @@ export const App: React.FC = () => {
               {" — "}
               {uploadBatch.progress?.stage === "reading"
                 ? `Streaming locally (${uploadBatch.progress.rowsProcessed.toLocaleString()} rows)`
-                : "Analyzing corners, setup & adaptive traces..."}
+                : uploadBatch.progress?.stage === "compressing"
+                  ? "Compressing full 60 Hz lap traces locally..."
+                  : uploadBatch.progress?.stage === "uploading-60hz"
+                    ? `Uploading 60 Hz laps (${uploadBatch.progress.bytesRead}/${uploadBatch.progress.totalBytes})...`
+                    : "Analyzing corners, pedal overlap & setup..."}
             </span>
             <span className="flex items-center gap-3 font-mono">
               {uploadBatch.skippedCount > 0 && (
@@ -865,9 +964,14 @@ export const App: React.FC = () => {
               {uploadSummary.source === "auto-sync" ? "Folder auto-sync: " : ""}
               {uploadSummary.uploaded > 0
                 ? `Uploaded ${uploadSummary.uploaded} new session${uploadSummary.uploaded === 1 ? "" : "s"}`
-                : "No new sessions uploaded"}
+                : uploadSummary.upgraded > 0
+                  ? `Upgraded ${uploadSummary.upgraded} session${uploadSummary.upgraded === 1 ? "" : "s"} to 60 Hz`
+                  : "No new sessions uploaded"}
+              {uploadSummary.uploaded > 0 && uploadSummary.upgraded > 0
+                ? ` · Upgraded ${uploadSummary.upgraded} to 60 Hz`
+                : ""}
               {uploadSummary.skipped > 0
-                ? ` · Skipped ${uploadSummary.skipped} duplicate${uploadSummary.skipped === 1 ? "" : "s"} already in system`
+                ? ` · Skipped ${uploadSummary.skipped} up-to-date duplicate${uploadSummary.skipped === 1 ? "" : "s"}`
                 : ""}
               {uploadSummary.failed.length > 0
                 ? ` · ${uploadSummary.failed.length} failed (${uploadSummary.failed

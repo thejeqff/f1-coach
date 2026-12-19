@@ -11,6 +11,7 @@ import type {
   ChatMessage,
   CornerMetric,
   GroundingSource,
+  LapInputMetrics,
   RegulationYear,
 } from "../../shared/types";
 import {
@@ -21,7 +22,10 @@ import {
   normalizeThinkingLevel,
   parseFallbackModels,
 } from "../services/gemini";
-import { getTraceBundle } from "../services/traceStorage";
+import {
+  createTelemetryToolExecutor,
+  TELEMETRY_FUNCTION_DECLARATIONS,
+} from "../services/telemetryTools";
 import { searchKnowledgeChunks } from "./knowledge";
 
 export const chatRoutes = new Hono<{ Bindings: Env }>();
@@ -177,7 +181,8 @@ chatRoutes.post("/", async (c) => {
     `SELECT id, game_display_name, filename, car_id, track_raw, track_city,
             track_length_m, regulation_year, session_type, recorded_at, weather,
             track_temp_c, air_temp_c, best_lap_s, valid_lap_count, total_lap_count,
-            user_notes, setup_json, assists_json, r2_trace_key
+            user_notes, setup_json, assists_json, constant_groups_json, events_json,
+            trace_resolution, r2_trace_key
      FROM sessions
      ORDER BY recorded_at DESC, created_at DESC
      LIMIT 500`
@@ -186,16 +191,18 @@ chatRoutes.post("/", async (c) => {
   if (allSessions.length > 0) {
     const indexLines = allSessions.map((s) => {
       const note = String(s.user_notes || "").trim();
-      return `- [${s.id === sessionId ? "OPEN IN STUDIO | " : ""}${String(s.recorded_at).slice(0, 10)}] ${s.track_city} · ${s.regulation_year} ${s.session_type} · ${s.car_id} | Best ${formatLapTime(s.best_lap_s !== null ? Number(s.best_lap_s) : null)} | ${s.valid_lap_count}/${s.total_lap_count} valid laps | ${s.weather}${note ? ` | Note: ${note}` : ""} (${s.filename})`;
+      const resTag = String(s.trace_resolution || "") === "60hz" ? "60Hz" : "650pt";
+      return `- [id=${s.id} | ${resTag}${s.id === sessionId ? " | OPEN IN STUDIO" : ""} | ${String(s.recorded_at).slice(0, 10)}] ${s.track_city} · ${s.regulation_year} ${s.session_type} · ${s.car_id} | Best ${formatLapTime(s.best_lap_s !== null ? Number(s.best_lap_s) : null)} | ${s.valid_lap_count}/${s.total_lap_count} valid laps | ${s.weather}${note ? ` | Note: ${note}` : ""} (${s.filename})`;
     });
 
-    const selectedSessions = selectRelevantSessions(allSessions, sessionId, userText, 6);
+    const selectedSessions = selectRelevantSessions(allSessions, sessionId, userText, 3);
     const detailBlocks: string[] = [];
 
     for (const sess of selectedSessions) {
       const sid = String(sess.id);
       const trackCity = String(sess.track_city || "");
       const regYear = (String(sess.regulation_year || "2026") as RegulationYear) || "2026";
+      const resTag = String(sess.trace_resolution || "") === "60hz" ? "60Hz" : "650pt";
       if (!activeTrackCity) {
         activeTrackCity = trackCity;
         activeRegYear = regYear;
@@ -208,10 +215,30 @@ chatRoutes.post("/", async (c) => {
       });
 
       const note = String(sess.user_notes || "").trim();
+      let sessionRules: Record<string, string> = {};
+      try {
+        const cg = JSON.parse(String(sess.constant_groups_json || "{}")) as Record<
+          string,
+          Record<string, string>
+        >;
+        sessionRules = cg["Session & Rules"] ?? {};
+      } catch {
+        sessionRules = {};
+      }
+      const rulesSummary = [
+        sessionRules["Start Grid Position"] ? `Grid ${sessionRules["Start Grid Position"]}` : "",
+        sessionRules["Session Length"] ? `Length ${sessionRules["Session Length"]}` : "",
+        sessionRules["Starting Compound"] ? `Start Tyre ${sessionRules["Starting Compound"]}` : "",
+        sessionRules["ERS Lap Harvest Limit"] ? `ERS Harvest Limit ${sessionRules["ERS Lap Harvest Limit"]}` : "",
+      ]
+        .filter(Boolean)
+        .join(" | ");
+
       const parts: string[] = [
-        `=== SESSION: ${sess.game_display_name} | ${sess.regulation_year} Regs | ${sess.car_id} @ ${trackCity} (${sess.track_length_m}m) | ${sess.session_type}${sid === sessionId ? " [CURRENTLY OPEN]" : ""} ===`,
+        `=== SESSION [id=${sid} | ${resTag}]: ${sess.game_display_name} | ${sess.regulation_year} Regs | ${sess.car_id} @ ${trackCity} (${sess.track_length_m}m) | ${sess.session_type}${sid === sessionId ? " [CURRENTLY OPEN]" : ""} ===`,
         `Date: ${sess.recorded_at} | File: ${sess.filename}${note ? ` | User Note: ${note}` : ""}`,
         `Weather: ${sess.weather} (Track ${cToF(Number(sess.track_temp_c || 0))}°F / Air ${cToF(Number(sess.air_temp_c || 0))}°F) | Best Lap: ${formatLapTime(sess.best_lap_s !== null ? Number(sess.best_lap_s) : null)}`,
+        ...(rulesSummary ? [`Session & Rules: ${rulesSummary}`] : []),
         `Setup: ${sess.setup_json}`,
         `Assists: ${sess.assists_json}`,
       ];
@@ -223,7 +250,7 @@ chatRoutes.post("/", async (c) => {
         .all<Record<string, unknown>>();
 
       if (lapRows.length > 0) {
-        parts.push("[LAP-BY-LAP SUMMARY (mm:ss.xxx, mph, °F, lbs)]");
+        parts.push("[LAP-BY-LAP SUMMARY (mm:ss.xxx, mph, °F, lbs, FL/FR/RL/RR wear)]");
         for (const l of lapRows) {
           const st =
             Number(l.is_partial) === 1
@@ -233,55 +260,86 @@ chatRoutes.post("/", async (c) => {
                 : Number(l.is_valid) === 1
                   ? "VALID"
                   : "INVALID";
+          let imSuffix = "";
+          if (l.input_metrics_json) {
+            try {
+              const im = JSON.parse(String(l.input_metrics_json)) as Partial<LapInputMetrics>;
+              const imParts: string[] = [];
+              if ((im.pedal_overlap_ms ?? 0) > 0) {
+                imParts.push(`Overlap:${im.pedal_overlap_ms}ms(pk ${im.peak_overlap_pct ?? 0}%)`);
+              }
+              if ((im.brake_drag_ms ?? 0) > 0) {
+                imParts.push(`BrakeDrag:${im.brake_drag_ms}ms(max ${im.brake_drag_max_pct ?? 0}%)`);
+              }
+              if ((im.coast_ms ?? 0) > 0) {
+                imParts.push(`Coast:${im.coast_ms}ms`);
+              }
+              if ((im.aero_open_pct ?? 0) > 0) {
+                imParts.push(`Aero:${im.aero_open_pct}%`);
+              }
+              if (imParts.length > 0) imSuffix = ` | ${imParts.join(" ")}`;
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+          const posStr = Number(l.pos_end || 0) > 0 ? `P${Number(l.pos_end)}` : "-";
+          const ageStr = Number(l.tyre_age || 0) > 0 ? ` (age ${Number(l.tyre_age)})` : "";
           parts.push(
-            `Lap ${l.lap_number}: ${formatLapTime(Number(l.lap_time_s))} [${st}] | ${l.compound} | Top ${kphToMph(Number(l.max_speed_kph))} mph | Avg Tyre ${cToF(Number(l.avg_tyre_temp_c))}°F (max ${cToF(Number(l.max_tyre_temp_c))}°F) | Wear F:${Math.max(Number(l.wear_fl_pct), Number(l.wear_fr_pct))}% R:${Math.max(Number(l.wear_rl_pct), Number(l.wear_rr_pct))}% | Fuel ${kgToLbs(Number(l.fuel_end_kg))} lbs | ERS ${l.ers_end_pct}% | Lockups:${l.lockup_events} Spin:${l.wheelspin_events}`
+            `Lap ${l.lap_number}: ${formatLapTime(Number(l.lap_time_s))} [${st}] ${posStr} | ${l.compound}${ageStr} | Top ${kphToMph(Number(l.max_speed_kph))} mph | Avg Tyre ${cToF(Number(l.avg_tyre_temp_c))}°F (max ${cToF(Number(l.max_tyre_temp_c))}°F) | Wear ${l.wear_fl_pct}/${l.wear_fr_pct}/${l.wear_rl_pct}/${l.wear_rr_pct}% | Fuel ${kgToLbs(Number(l.fuel_start_kg))}→${kgToLbs(Number(l.fuel_end_kg))} lbs | ERS ${l.ers_end_pct}% | Lockups:${l.lockup_events} Spin:${l.wheelspin_events}${imSuffix}`
           );
         }
       }
 
-      const useExplicitLaps = sid === sessionId && lapNumbers.length > 0;
-      const chosenLaps = useExplicitLaps
-        ? lapRows.filter((l) => lapNumbers.includes(Number(l.lap_number)))
-        : lapRows.filter((l) => Number(l.is_best) === 1).slice(0, 1);
-      const fallbackLaps = chosenLaps.length > 0 ? chosenLaps : lapRows.slice(0, 1);
+      let events: Array<{ lap: number; distance_m: number; category: string; message: string }> = [];
+      try {
+        events = JSON.parse(String(sess.events_json || "[]"));
+      } catch {
+        events = [];
+      }
+      if (events.length > 0) {
+        parts.push(`[CHRONOLOGICAL RACE EVENTS (${events.length} total)]`);
+        for (const ev of events.slice(0, 80)) {
+          parts.push(`  [L${ev.lap} | ${ev.distance_m}m] [${ev.category}] ${ev.message}`);
+        }
+        if (events.length > 80) {
+          parts.push(`  ... (${events.length - 80} more events available via get_session_overview)`);
+        }
+      }
 
-      if (fallbackLaps.length > 0) {
-        parts.push("[CORNER-BY-CORNER DETERMINISTIC METRICS]");
+      // Include deterministic corner metrics inline only for the currently open session's selected/best lap(s)
+      if (sid === sessionId && lapRows.length > 0) {
+        const chosenLaps =
+          lapNumbers.length > 0
+            ? lapRows.filter((l) => lapNumbers.includes(Number(l.lap_number)))
+            : lapRows.filter((l) => Number(l.is_best) === 1).slice(0, 1);
+        const fallbackLaps = chosenLaps.length > 0 ? chosenLaps : lapRows.slice(0, 1);
+
+        parts.push("[SELECTED / BEST LAP CORNER SUMMARY]");
         for (const l of fallbackLaps) {
           const corners = JSON.parse(String(l.corner_metrics_json || "[]")) as CornerMetric[];
           parts.push(`Lap ${l.lap_number} (${formatLapTime(Number(l.lap_time_s))}, ${l.compound}):`);
           for (const cm of corners) {
+            const extra: string[] = [];
+            if ((cm.entry_overlap_ms ?? 0) > 0 || (cm.exit_overlap_ms ?? 0) > 0) {
+              extra.push(`ovlp ${cm.entry_overlap_ms ?? 0}/${cm.exit_overlap_ms ?? 0}ms`);
+            }
+            if ((cm.coast_ms ?? 0) > 0) extra.push(`coast ${cm.coast_ms}ms`);
+            if (cm.trail_brake_dist_m !== null && cm.trail_brake_dist_m !== undefined) {
+              extra.push(`trail ${cm.trail_brake_dist_m}m`);
+            }
+            if (cm.lockup_wheels && cm.lockup_wheels.length > 0) {
+              extra.push(`lock:${cm.lockup_wheels.join("/")}`);
+            }
+            if (cm.wheelspin_wheels && cm.wheelspin_wheels.length > 0) {
+              extra.push(`spin:${cm.wheelspin_wheels.join("/")}`);
+            }
             parts.push(
               `  - ${cm.name} (track marker ${cm.apex_dist_m}m): entry ${kphToMph(cm.entry_speed_kph)} mph | brake @ ${
                 cm.brake_start_m !== null ? `${cm.brake_start_m}m` : "no-brake"
               } (max ${cm.max_brake_pct}%) | apex ${kphToMph(cm.min_speed_kph)} mph (G${cm.min_gear}) | full-thr @ ${
                 cm.throttle_on_m !== null ? `${cm.throttle_on_m}m` : "n/a"
-              } | exit ${kphToMph(cm.exit_speed_kph)} mph`
+              } | exit ${kphToMph(cm.exit_speed_kph)} mph${extra.length ? ` | ${extra.join(", ")}` : ""}`
             );
-          }
-        }
-
-        const r2Key = String(sess.r2_trace_key || "");
-        if (r2Key && useExplicitLaps) {
-          const bundles = await getTraceBundle(c.env.TELEMETRY_BUCKET, r2Key);
-          if (bundles.length > 0) {
-            for (const ln of lapNumbers.slice(0, 2)) {
-              const b = bundles.find((x) => x.lap_number === ln);
-              if (b && b.points.length > 0) {
-                const hiPts = b.points.filter((p) => p.hi === 1);
-                const src = hiPts.length >= 40 ? hiPts : b.points;
-                const stride = Math.max(1, Math.floor(src.length / 70));
-                const compact = src
-                  .filter((_, idx) => idx % stride === 0)
-                  .slice(0, 70)
-                  .map(
-                    (p) =>
-                      `${p.d}m:t=${formatLapTime(p.t)},v=${kphToMph(p.spd)}mph,thr=${p.thr}%,brk=${p.brk}%,g=${p.g},str=${p.str},ers=${p.ers}%`
-                  )
-                  .join(" | ");
-                parts.push(`[ADAPTIVE CORNER TRACE — LAP ${ln}]\n${compact}`);
-              }
-            }
           }
         }
       }
@@ -293,7 +351,7 @@ chatRoutes.post("/", async (c) => {
       `[ALL UPLOADED TELEMETRY SESSIONS INDEX (${allSessions.length} total)]`,
       ...indexLines,
       "",
-      `[DETAILED TELEMETRY FOR ${selectedSessions.length} MATCHED SESSION(S)]`,
+      `[PRE-EXPANDED TIER-1 CONTEXT FOR ${selectedSessions.length} MATCHED SESSION(S)]`,
       ...detailBlocks,
     ].join("\n");
   }
@@ -372,11 +430,18 @@ UNITS & TIME FORMATTING (STRICT):
 - Keep **physical on-track distance markers & brake boards in meters (m)** (e.g., "at the 100m board", "around the 850m mark") because the in-game track boards are in meters.
 - ALWAYS format lap times as **m:ss.xxx** (e.g., \`1:21.762\`) to match the in-game HUD — NEVER output raw seconds like \`81.762s\`. Only use seconds for small time deltas (e.g., \`+0.340s\` or \`-0.185s\`).
 
+TIERED 60 HZ TELEMETRY TOOLS (USE ANY SESSION IN HISTORY — NOT JUST [CURRENTLY OPEN]):
+You have full access to ALL uploaded sessions listed in the Session Index via their exact \`id=<session_id>\`. The session marked \`[CURRENTLY OPEN]\` is ONLY a default hint when ${driverName} says "this session" or "this lap"—never claim you can't see another uploaded race!
+Follow this token-efficient 3-tier funnel:
+1. **Tier 1 (already loaded below):** Check the full Session Index and pre-expanded lap summaries/events first. If the user asks about a different session not pre-expanded, call \`get_session_overview({ session_id })\`.
+2. **Tier 2 (whole-race / corner scan):** For pedal overlap, resting brake drag, coasting, trail braking, lockups, wheelspin, braking consistency, or stint degradation across ANY laps or corners, call \`analyze_session_corners({ session_id, lap_numbers?, corner_query? })\`.
+3. **Tier 3 (raw 60 Hz frame-by-frame trace):** When diagnosing *exactly* how pedals, steering, slip, tyre temps, kerbs, or ERS/Active Aero behaved inside a specific corner/lap (e.g., "were my feet overlapping on braking and exit?"), call \`get_telemetry_trace_slice({ session_id, lap_numbers, corner_query })\` (or \`start_dist_m\`/\`end_dist_m\` ~250–450m) for exact 1:1 60 Hz frames. Be honest if a session is tagged \`650pt\` (legacy fallback awaiting auto-upgrade).
+
 STANDING ANTI-HALLUCINATION & VERIFICATION PROTOCOL (MANDATORY BEFORE DRAFTING ANY FACTUAL CLAIM):
-1. **Check Verified Primary Sources First:** Before stating any factual claim (lap times, speeds, corner numbers, setup values, game mechanics, or race calendars), check the verified primary sources provided below in this priority order: (a) ATTACHED DETERMINISTIC TELEMETRY, (b) VERIFIED CIRCUIT / CALENDAR / REGULATION REFERENCE, (c) USER'S KNOWLEDGE LIBRARY, and (d) Live Web Search (only if available on this turn). Never rely on vague memory for calendars, track layouts, or telemetry numbers.
+1. **Check Verified Primary Sources First:** Before stating any factual claim (lap times, speeds, corner numbers, setup values, game mechanics, or race calendars), check the verified primary sources provided below (and query your telemetry tools when needed) in this priority order: (a) DETERMINISTIC TELEMETRY & 60 HZ TOOLS, (b) VERIFIED CIRCUIT / CALENDAR / REGULATION REFERENCE, (c) USER'S KNOWLEDGE LIBRARY, and (d) Live Web Search (only if available on this turn). Never rely on vague memory for calendars, track layouts, or telemetry numbers.
 2. **Reconcile Chronology & Regulation Era:** Newer telemetry sessions, newer user messages, and the active regulation year (${activeRegYear}: 2026 uses Active Aero X/Z-Mode + Overtake Mode, NO classic DRS; 2024/2025 use classic DRS) supersede older sessions, older chats, or older season rules.
 3. **Separate Verified Facts from Hypotheses:** Clearly distinguish verified telemetry/reference facts from coaching hypotheses (label theories as "Hypothesis:" or "Likely cause:"). NEVER guess or fabricate numbers, dates, calendar rounds, turn numbers, or setup values—explicitly write "unverified" or "unknown" if not confirmed in your available sources.
-4. **Cite Provenance & Flag Gaps:** For factual/telemetry claims, briefly note which sources you checked (e.g., *Checked: Lap 4 telemetry, Verified Zandvoort reference*) and explicitly flag anything you could not access (for example, if live web search isn't active on the free tier, say so rather than guessing). Skip this provenance note for casual chat, encouragement, or general driving-concept brainstorming.
+4. **Cite Provenance & Flag Gaps:** For factual/telemetry claims, briefly note which sources you checked (e.g., *Checked: 60Hz Lap 4 T1 trace, Verified Zandvoort reference*) and explicitly flag anything you could not access (for example, if a legacy session is still \`650pt\` or live web search isn't active, say so rather than guessing). Skip this provenance note for casual chat, encouragement, or general driving-concept brainstorming.
 5. **Stop Instead of Guessing & Restate Corrections Cleanly:** If a source is unavailable (e.g., an unmapped track or external patch note without live web search), stop and tell ${driverName} what's missing instead of guessing. If ${driverName} corrects a factual mistake, re-verify against the primary source and output the complete corrected answer/list clearly.
 
 DRIVER PROFILE:
@@ -414,6 +479,7 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
     const contents = buildGeminiContents(recentRows);
 
     let webSources: GroundingSource[] = [];
+    let toolSources: GroundingSource[] = [];
 
     if (!apiKey || apiKey === "your_gemini_api_key_here") {
       assistantText = [
@@ -433,22 +499,36 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
         systemInstruction,
         contents,
         enableGoogleSearch: true,
+        functionDeclarations: TELEMETRY_FUNCTION_DECLARATIONS,
+        toolExecutor: createTelemetryToolExecutor(c.env),
+        maxToolRounds: 4,
         thinkingLevel,
         maxOutputTokens: 8192,
       });
       assistantText = result.text;
       webSources = result.webSources;
+      toolSources = result.toolSources ?? [];
       console.log(
         JSON.stringify({
           event: "gemini_chat_complete",
           model: result.modelUsed,
           thinkingLevel,
           usage: result.usage,
+          toolCallsUsed: toolSources.length,
         })
       );
     }
 
-    allSources = [...groundingSources, ...webSources];
+    const dedupedSources: GroundingSource[] = [];
+    const seenSourceTitles = new Set<string>();
+    for (const src of [...groundingSources, ...toolSources, ...webSources]) {
+      const key = `${src.type}:${src.title}:${src.url ?? ""}`;
+      if (!seenSourceTitles.has(key)) {
+        seenSourceTitles.add(key);
+        dedupedSources.push(src);
+      }
+    }
+    allSources = dedupedSources;
     assistantMsgId = crypto.randomUUID();
     assistantCreatedAt = new Date(Math.max(Date.now(), Date.parse(userCreatedAt) + 1)).toISOString();
 

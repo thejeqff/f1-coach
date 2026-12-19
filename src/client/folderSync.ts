@@ -1,3 +1,5 @@
+import type { KnownTelemetryFile } from "../shared/types";
+
 /**
  * Local folder auto-sync using the browser File System Access API + IndexedDB.
  * Allows Chrome/Edge users to pick their SRT export folder once and automatically
@@ -147,32 +149,53 @@ export async function requestFolderPermission(
 
 /**
  * Scans the watched folder (and up to `maxDepth` nested subfolders) for `.csv`
- * files whose names are not yet in `knownFilenames`.
+ * files that are:
+ *  1. Brand-new (not yet uploaded),
+ *  2. Larger on disk than their saved `source_file_size` (self-heals mid-race partial syncs), or
+ *  3. Still stored at legacy `adaptive_650` resolution (auto-backfills to full 60 Hz).
  * Skips empty files and files modified within `minAgeMs` to avoid reading a
  * telemetry export while SRT is still writing it to disk.
+ * New and grown files are ordered ahead of legacy backfills so freshly finished
+ * sessions upload and become active first.
  */
 export async function scanFolderForNewTelemetry(
   handle: DirectoryHandleLike,
-  knownFilenames: Set<string>,
+  knownFiles: Set<string> | Map<string, KnownTelemetryFile>,
   options?: { maxDepth?: number; minAgeMs?: number }
 ): Promise<File[]> {
   const maxDepth = options?.maxDepth ?? 3;
   const minAgeMs = options?.minAgeMs ?? 5000;
   const now = Date.now();
-  const discovered: File[] = [];
+  const discovered: Array<{ file: File; priority: number }> = [];
 
   async function walk(dir: DirectoryHandleLike, depth: number) {
     for await (const entry of dir.values()) {
       if (entry.kind === "file") {
         if (!TELEMETRY_EXT_RE.test(entry.name)) continue;
-        if (knownFilenames.has(entry.name.toLowerCase())) continue;
+        const lower = entry.name.toLowerCase();
 
+        if (knownFiles instanceof Set) {
+          if (knownFiles.has(lower)) continue;
+          const file = await entry.getFile();
+          if (file.size === 0) continue;
+          if (now - file.lastModified < minAgeMs) continue;
+          discovered.push({ file, priority: 0 });
+          continue;
+        }
+
+        const existing = knownFiles.get(lower);
         const file = await entry.getFile();
         if (file.size === 0) continue;
         // Skip files still being actively written to disk
         if (now - file.lastModified < minAgeMs) continue;
 
-        discovered.push(file);
+        if (!existing) {
+          discovered.push({ file, priority: 0 });
+        } else if (existing.source_file_size > 0 && file.size > existing.source_file_size) {
+          discovered.push({ file, priority: 1 });
+        } else if (existing.trace_resolution !== "60hz") {
+          discovered.push({ file, priority: 2 });
+        }
       } else if (entry.kind === "directory" && depth < maxDepth) {
         await walk(entry, depth + 1);
       }
@@ -180,7 +203,11 @@ export async function scanFolderForNewTelemetry(
   }
 
   await walk(handle, 0);
-  // Process oldest-first so the newest session ends up active at the end
-  discovered.sort((a, b) => a.lastModified - b.lastModified);
-  return discovered;
+  // New/healed oldest-first so the newest race ends up active last; legacy backfills newest-first
+  discovered.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.priority === 2) return b.file.lastModified - a.file.lastModified;
+    return a.file.lastModified - b.file.lastModified;
+  });
+  return discovered.map((d) => d.file);
 }

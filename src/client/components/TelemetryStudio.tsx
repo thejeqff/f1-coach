@@ -161,6 +161,11 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
             <span className="rounded-md bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300">
               {activeSession.regulation_year} Regs
             </span>
+            {activeSession.trace_resolution === "60hz" && (
+              <span className="rounded-md bg-sky-500/15 px-2 py-1 text-[11px] font-semibold text-sky-300">
+                60 Hz
+              </span>
+            )}
             <span className="rounded-md bg-zinc-800 px-2 py-1 text-[11px] text-zinc-300">
               {activeSession.weather} · {cToF(activeSession.track_temp_c)}°F
             </span>
@@ -251,7 +256,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
             </div>
 
             {primaryLap && (
-              <div className="col-span-full mt-1 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-5">
+              <div className="col-span-full mt-1 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4 lg:grid-cols-7">
                 <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
                   <div className="text-zinc-500">Top Speed</div>
                   <div className="font-mono font-semibold text-zinc-100">{kphToMph(primaryLap.max_speed_kph)} mph</div>
@@ -278,6 +283,38 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                 <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
                   <div className="text-zinc-500">ERS End</div>
                   <div className="font-mono font-semibold text-violet-300">{primaryLap.ers_end_pct}%</div>
+                </div>
+                <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+                  <div className="text-zinc-500">Pedal Overlap</div>
+                  {primaryLap.input_metrics ? (
+                    <div
+                      className={`font-mono font-semibold ${
+                        primaryLap.input_metrics.pedal_overlap_ms > 0
+                          ? "text-amber-300"
+                          : "text-emerald-300"
+                      }`}
+                    >
+                      {primaryLap.input_metrics.pedal_overlap_ms}ms{" "}
+                      <span className="text-zinc-500">
+                        (pk {primaryLap.input_metrics.peak_overlap_pct}%)
+                      </span>
+                      {primaryLap.input_metrics.brake_drag_ms > 0 && (
+                        <div className="text-[10px] font-normal text-amber-400">
+                          drag {primaryLap.input_metrics.brake_drag_ms}ms ({primaryLap.input_metrics.brake_drag_max_pct}%)
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="font-mono text-zinc-500">—</div>
+                  )}
+                </div>
+                <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+                  <div className="text-zinc-500">Coast Time</div>
+                  <div className="font-mono font-semibold text-zinc-100">
+                    {primaryLap.input_metrics
+                      ? `${(primaryLap.input_metrics.coast_ms / 1000).toFixed(2)}s`
+                      : "—"}
+                  </div>
                 </div>
               </div>
             )}
@@ -347,6 +384,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                       <th className="px-2 py-2">Apex (mph)</th>
                       <th className="px-2 py-2">Exit (mph)</th>
                       <th className="px-2 py-2">Gear</th>
+                      <th className="px-2 py-2">Pedals &amp; Grip</th>
                       <th className="px-2 py-2 text-right">Coach</th>
                     </tr>
                   </thead>
@@ -357,6 +395,16 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                       );
                       const apexMph = kphToMph(c.min_speed_kph);
                       const apexDiff = cmp ? apexMph - kphToMph(cmp.min_speed_kph) : null;
+                      const entryOv = c.entry_overlap_ms ?? 0;
+                      const exitOv = c.exit_overlap_ms ?? 0;
+                      const coastMs = c.coast_ms ?? 0;
+                      const hasPedalDiag =
+                        entryOv > 0 ||
+                        exitOv > 0 ||
+                        coastMs > 0 ||
+                        (c.trail_brake_dist_m !== null && c.trail_brake_dist_m !== undefined) ||
+                        (c.lockup_wheels?.length ?? 0) > 0 ||
+                        (c.wheelspin_wheels?.length ?? 0) > 0;
                       return (
                         <tr key={c.corner_index} className="hover:bg-zinc-800/40">
                           <td className="px-3 py-2 font-sans font-medium text-zinc-200">
@@ -382,11 +430,49 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                           </td>
                           <td className="px-2 py-2 text-zinc-300">{kphToMph(c.exit_speed_kph)}</td>
                           <td className="px-2 py-2 text-sky-400">G{c.min_gear}</td>
+                          <td className="px-2 py-2 font-sans">
+                            {hasPedalDiag ? (
+                              <div className="flex flex-wrap gap-1 text-[10px]">
+                                {(entryOv > 0 || exitOv > 0) && (
+                                  <span
+                                    title={`Peak overlap ${c.peak_overlap_pct ?? 0}%`}
+                                    className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-300"
+                                  >
+                                    Ovlp {entryOv}/{exitOv}ms
+                                  </span>
+                                )}
+                                {coastMs > 0 && (
+                                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-300">
+                                    Coast {coastMs}ms
+                                  </span>
+                                )}
+                                {c.trail_brake_dist_m !== null &&
+                                  c.trail_brake_dist_m !== undefined &&
+                                  c.trail_brake_dist_m > 0 && (
+                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-sky-300">
+                                      Trail {c.trail_brake_dist_m}m
+                                    </span>
+                                  )}
+                                {c.lockup_wheels && c.lockup_wheels.length > 0 && (
+                                  <span className="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono font-semibold text-rose-300">
+                                    Lock {c.lockup_wheels.join("/")}
+                                  </span>
+                                )}
+                                {c.wheelspin_wheels && c.wheelspin_wheels.length > 0 && (
+                                  <span className="rounded bg-orange-500/20 px-1.5 py-0.5 font-mono font-semibold text-orange-300">
+                                    Spin {c.wheelspin_wheels.join("/")}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-zinc-600">Clean</span>
+                            )}
+                          </td>
                           <td className="px-2 py-2 text-right">
                             <button
                               onClick={() =>
                                 onAskCoach(
-                                  `Can you analyze my line, braking, and exit at ${c.name} (~${c.apex_dist_m}m) on Lap ${primaryLap.lap_number}?`
+                                  `Can you pull the 60 Hz pedal, steering, and slip trace for ${c.name} (~${c.apex_dist_m}m) on Lap ${primaryLap.lap_number} and check my foot overlap, trail braking, and exit?`
                                 )
                               }
                               className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 font-sans text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
