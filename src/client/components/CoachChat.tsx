@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { getPendingReplyStatus } from "../../shared/chatState";
 import type { ChatMessage, SessionDetail } from "../../shared/types";
+import { formatTextareaMirrorValue } from "../mobileViewport";
 
 export interface ChatSendError {
   message: string;
@@ -53,9 +54,8 @@ interface CoachChatProps {
   onDraftConsumed: () => void;
   onSend: (message: string, attachContext: boolean) => void;
   isVisible?: boolean;
+  isMobileKeyboardOpen?: boolean;
 }
-
-const MAX_TEXTAREA_HEIGHT_PX = 144;
 
 const QUICK_PROMPTS = [
   "Debrief this session — what went well and what are my top 2 focus areas?",
@@ -87,6 +87,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   onDraftConsumed,
   onSend,
   isVisible = true,
+  isMobileKeyboardOpen = false,
 }) => {
   const [attachContext, setAttachContext] = useState(true);
   const [input, setInput] = useState("");
@@ -121,14 +122,6 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       onDraftConsumed();
     }
   }, [draftPrompt, onDraftConsumed]);
-
-  // Auto-grow textarea up to MAX_TEXTAREA_HEIGHT_PX so multi-line typing doesn't trigger internal scroll bounce
-  useEffect(() => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px`;
-  }, [input]);
 
   // Jump straight to the bottom on initial load and when mobile pane becomes visible; smooth-scroll for new messages
   useEffect(() => {
@@ -189,44 +182,90 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/40">
+    <div className="flex h-full flex-col overflow-hidden bg-zinc-900/40 lg:rounded-2xl lg:border lg:border-zinc-800">
       {/* Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/80 px-4 py-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-            <Sparkles className="h-4 w-4" />
+      <div
+        className={`flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/80 ${
+          isMobileKeyboardOpen ? "px-3 py-1.5 lg:px-4 lg:py-3" : "px-3 py-2 sm:px-4 sm:py-3"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+          <div
+            className={`flex shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ${
+              isMobileKeyboardOpen ? "h-6 w-6 lg:h-8 lg:w-8" : "h-8 w-8"
+            }`}
+          >
+            <Sparkles
+              className={isMobileKeyboardOpen ? "h-3.5 w-3.5 lg:h-4 lg:w-4" : "h-4 w-4"}
+            />
           </div>
-          <div>
-            <h2 className="text-base font-semibold text-zinc-100">Race Engineer & Coach</h2>
-            <p className="text-xs text-zinc-400">
+          <div className="min-w-0">
+            <h2
+              className={`truncate font-semibold text-zinc-100 ${
+                isMobileKeyboardOpen ? "text-sm lg:text-base" : "text-sm sm:text-base"
+              }`}
+            >
+              Race Engineer & Coach
+            </h2>
+            <p
+              className={`text-xs text-zinc-400 ${
+                isMobileKeyboardOpen ? "hidden lg:block" : "hidden sm:block"
+              }`}
+            >
               Continuous memory · Web-grounded · Fun-first upskilling
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {onSync && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isMobileKeyboardOpen && (
             <button
               type="button"
-              onClick={onSync}
-              disabled={syncing || sending}
-              title={
-                lastSyncedAt
-                  ? `Auto-syncs every 15s & on tab focus · Last synced ${lastSyncedAt.toLocaleTimeString()}`
-                  : "Sync chat across devices"
-              }
-              className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-50"
+              onClick={() => {
+                textareaRef.current?.blur();
+                if (
+                  document.activeElement instanceof HTMLElement &&
+                  document.activeElement !== document.body
+                ) {
+                  document.activeElement.blur();
+                }
+              }}
+              className="rounded-lg border border-zinc-700 bg-zinc-800/80 px-2.5 py-1 text-xs font-medium text-emerald-400 transition hover:bg-zinc-800 lg:hidden"
             >
-              <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin text-emerald-400" : ""}`} />
-              <span className="hidden sm:inline">{syncing ? "Syncing..." : "Synced"}</span>
+              Done
             </button>
           )}
           <div
-            title="Older messages are automatically summarized into long-term driver memory"
-            className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400"
+            className={`items-center gap-1.5 ${
+              isMobileKeyboardOpen ? "hidden lg:flex" : "flex"
+            }`}
           >
-            <Brain className="h-3.5 w-3.5 text-violet-400" />
-            <span>{memorySummaryCount} memory block{memorySummaryCount === 1 ? "" : "s"}</span>
+            {onSync && (
+              <button
+                type="button"
+                onClick={onSync}
+                disabled={syncing || sending}
+                title={
+                  lastSyncedAt
+                    ? `Auto-syncs every 15s & on tab focus · Last synced ${lastSyncedAt.toLocaleTimeString()}`
+                    : "Sync chat across devices"
+                }
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin text-emerald-400" : ""}`} />
+                <span className="hidden sm:inline">{syncing ? "Syncing..." : "Synced"}</span>
+              </button>
+            )}
+            <div
+              title="Older messages are automatically summarized into long-term driver memory"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-[11px] text-zinc-400"
+            >
+              <Brain className="h-3.5 w-3.5 text-violet-400" />
+              <span className="sm:hidden">{memorySummaryCount} mem</span>
+              <span className="hidden sm:inline">
+                {memorySummaryCount} memory block{memorySummaryCount === 1 ? "" : "s"}
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -416,7 +455,11 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       </div>
 
       {/* Quick Prompts */}
-      <div className="flex shrink-0 gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2">
+      <div
+        className={`${
+          isMobileKeyboardOpen ? "hidden lg:flex" : "flex"
+        } shrink-0 gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2`}
+      >
         {QUICK_PROMPTS.map((q) => (
           <button
             key={q}
@@ -479,18 +522,24 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       {/* Active Telemetry Context Pill + Input */}
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-full shrink-0 border-t border-zinc-800 bg-zinc-900/80 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+        className={`w-full max-w-full shrink-0 border-t border-zinc-800 bg-zinc-900/80 px-3 ${
+          isMobileKeyboardOpen ? "py-2" : "pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+        } lg:p-3`}
       >
         {activeSession && (
-          <div className="mb-2 flex items-center justify-between text-xs">
-            <label className="flex cursor-pointer items-center gap-2 text-zinc-400">
+          <div
+            className={`${
+              isMobileKeyboardOpen ? "mb-1.5" : "mb-2"
+            } flex min-w-0 items-center justify-between text-xs`}
+          >
+            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-zinc-400">
               <input
                 type="checkbox"
                 checked={attachContext}
                 onChange={(e) => setAttachContext(e.target.checked)}
-                className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500"
+                className="shrink-0 rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500"
               />
-              <span>
+              <span className="truncate">
                 Prioritize{" "}
                 <strong className="text-emerald-400">
                   {activeSession.track_city} ({activeSession.regulation_year})
@@ -504,25 +553,33 @@ export const CoachChat: React.FC<CoachChatProps> = ({
         )}
 
         <div className="flex items-end gap-2">
-          <textarea
-            ref={textareaRef}
-            rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSubmit(e);
-              }
-            }}
-            placeholder="Ask your race engineer anything about your laps, corners, setup, or next skill..."
-            className="max-h-36 min-w-0 flex-1 resize-none overflow-y-auto overscroll-contain rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-base text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-          />
+          <div className="grid min-w-0 flex-1">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-h-[76px] overflow-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border border-transparent px-3.5 py-3 text-base leading-6 sm:max-h-36"
+            >
+              {formatTextareaMirrorValue(input)}
+            </div>
+            <textarea
+              ref={textareaRef}
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleSubmit(e);
+                }
+              }}
+              placeholder="Ask your race engineer about your laps, corners, setup, or next skill..."
+              className="col-start-1 row-start-1 h-full max-h-32 min-h-[76px] w-full resize-none overflow-y-auto overscroll-contain break-words [overflow-wrap:anywhere] rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-3 text-base leading-6 text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none sm:max-h-36"
+            />
+          </div>
           <button
             type="submit"
             aria-label="Send message"
             disabled={sending || !input.trim()}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
+            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
           >
             <Send className="h-4 w-4" />
           </button>

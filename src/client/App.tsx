@@ -40,6 +40,12 @@ import { TelemetryStudio } from "./components/TelemetryStudio";
 import { CoachChat, type ChatSendError } from "./components/CoachChat";
 import { DriverHub } from "./components/DriverHub";
 import { KnowledgeLibrary } from "./components/KnowledgeLibrary";
+import {
+  computeMobileViewport,
+  INITIAL_MOBILE_VIEWPORT_STATE,
+  isEditableElement,
+  type MobileViewportTrackerState,
+} from "./mobileViewport";
 
 type NavView = "studio" | "driver" | "knowledge";
 type MobilePane = "telemetry" | "chat";
@@ -103,6 +109,7 @@ function parseSrtFileInWorker(
 export const App: React.FC = () => {
   const [view, setView] = useState<NavView>("studio");
   const [mobilePane, setMobilePane] = useState<MobilePane>("telemetry");
+  const [isMobileKeyboardOpen, setIsMobileKeyboardOpen] = useState(false);
 
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
@@ -158,18 +165,28 @@ export const App: React.FC = () => {
     memorySummaryCountRef.current = memorySummaryCount;
   }, [memorySummaryCount]);
 
-  // Keep mobile root container locked to the visual viewport when the soft keyboard opens
+  // Keep mobile root container locked to the visual viewport without rAF lag or mid-typing layout bounce
   useEffect(() => {
     const vv = window.visualViewport;
     const el = rootRef.current;
     if (!vv || !el) return;
 
-    let rafId: number | null = null;
+    let trackerState: MobileViewportTrackerState = INITIAL_MOBILE_VIEWPORT_STATE;
     let lastHeight = "";
     let lastTop = "";
     let lastBottom = "";
+    let lastTransform = "";
+    let lastKeyboardOpen = false;
+    let settleTimers: number[] = [];
 
-    const applyStyles = (height: string, top: string, bottom: string) => {
+    const clearSettleTimers = () => {
+      for (const id of settleTimers) {
+        window.clearTimeout(id);
+      }
+      settleTimers = [];
+    };
+
+    const applyStyles = (height: string, top: string, bottom: string, transform: string) => {
       if (height !== lastHeight) {
         el.style.height = height;
         lastHeight = height;
@@ -182,37 +199,67 @@ export const App: React.FC = () => {
         el.style.bottom = bottom;
         lastBottom = bottom;
       }
+      if (transform !== lastTransform) {
+        el.style.transform = transform;
+        lastTransform = transform;
+      }
     };
 
     const syncViewport = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        if (window.innerWidth >= 1024 || vv.scale > 1.01) {
-          applyStyles("", "", "");
-          return;
-        }
-        if (window.scrollY !== 0 || window.scrollX !== 0) {
-          window.scrollTo(0, 0);
-        }
-        if (window.innerHeight - vv.height > 80) {
-          applyStyles(`${Math.round(vv.height)}px`, `${Math.round(vv.offsetTop)}px`, "auto");
-        } else {
-          applyStyles("", "", "");
-        }
+      const result = computeMobileViewport(trackerState, {
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        clientHeight: document.documentElement.clientHeight,
+        visualHeight: vv.height,
+        visualOffsetTop: vv.offsetTop,
+        visualScale: vv.scale,
+        isTextInputFocused: isEditableElement(document.activeElement as Element | null),
       });
+      trackerState = result.nextState;
+
+      if (result.isKeyboardOpen !== lastKeyboardOpen) {
+        lastKeyboardOpen = result.isKeyboardOpen;
+        setIsMobileKeyboardOpen(result.isKeyboardOpen);
+      }
+
+      if (!result.applyMobileLock) {
+        applyStyles("", "", "", "");
+        return;
+      }
+
+      const transform = result.offsetTopPx > 0 ? `translate3d(0, ${result.offsetTopPx}px, 0)` : "";
+      applyStyles(`${result.heightPx}px`, "0px", "auto", transform);
+
+      if (result.shouldResetWindowScroll && (window.scrollY !== 0 || window.scrollX !== 0)) {
+        window.scrollTo(0, 0);
+      }
+    };
+
+    const syncWithSettle = () => {
+      clearSettleTimers();
+      syncViewport();
+      settleTimers = [
+        window.setTimeout(syncViewport, 150),
+        window.setTimeout(syncViewport, 350),
+      ];
     };
 
     syncViewport();
     vv.addEventListener("resize", syncViewport);
     vv.addEventListener("scroll", syncViewport);
     window.addEventListener("resize", syncViewport);
+    window.addEventListener("orientationchange", syncWithSettle);
+    window.addEventListener("focusin", syncWithSettle);
+    window.addEventListener("focusout", syncWithSettle);
 
     return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      clearSettleTimers();
       vv.removeEventListener("resize", syncViewport);
       vv.removeEventListener("scroll", syncViewport);
       window.removeEventListener("resize", syncViewport);
+      window.removeEventListener("orientationchange", syncWithSettle);
+      window.removeEventListener("focusin", syncWithSettle);
+      window.removeEventListener("focusout", syncWithSettle);
     };
   }, []);
 
@@ -773,6 +820,9 @@ export const App: React.FC = () => {
         )
       : 0;
 
+  const isMobileChatKeyboardOpen =
+    view === "studio" && mobilePane === "chat" && isMobileKeyboardOpen;
+
   return (
     <div
       ref={rootRef}
@@ -786,8 +836,12 @@ export const App: React.FC = () => {
       }}
     >
       {/* Top Navbar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/90 px-4 py-2.5 backdrop-blur">
-        <div className="flex items-center gap-3">
+      <header
+        className={`${
+          isMobileChatKeyboardOpen ? "hidden lg:flex" : "flex"
+        } shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-zinc-800 bg-zinc-950/90 px-2.5 py-2 backdrop-blur sm:gap-2 sm:px-4 sm:py-2.5`}
+      >
+        <div className="flex items-center gap-2 sm:gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950">
             <Gauge className="h-5 w-5" />
           </div>
@@ -810,7 +864,7 @@ export const App: React.FC = () => {
             <button
               key={id}
               onClick={() => setView(id)}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              className={`flex items-center gap-1.5 rounded-lg px-2 py-1.5 font-medium transition sm:px-3 ${
                 view === id ? "bg-zinc-800 text-emerald-400" : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
@@ -820,13 +874,13 @@ export const App: React.FC = () => {
           ))}
         </nav>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           {/* Local Export Folder Auto-Sync Control */}
           {folderSyncSupported && !folderHandle && (
             <button
               onClick={handleConnectFolder}
               title="Watch your local SRT export folder and auto-upload new telemetry files"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300 sm:px-3"
             >
               <FolderSync className="h-3.5 w-3.5" />
               <span className="hidden md:inline">Auto-Sync Folder</span>
@@ -902,14 +956,15 @@ export const App: React.FC = () => {
           <button
             disabled={Boolean(uploadBatch)}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50 sm:px-3.5"
           >
             {uploadBatch ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}
-            <span>Upload SRT</span>
+            <span className="hidden sm:inline">Upload SRT</span>
+            <span className="sm:hidden">Upload</span>
           </button>
         </div>
       </header>
@@ -999,11 +1054,15 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 overflow-hidden">
+      <main className="min-h-0 flex-1 overflow-hidden">
         {view === "studio" && (
           <div className="flex h-full flex-col lg:grid lg:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] lg:gap-4 lg:p-4">
             {/* Mobile Pane Switcher */}
-            <div className="flex shrink-0 border-b border-zinc-800 bg-zinc-900/60 p-1.5 text-xs lg:hidden">
+            <div
+              className={`${
+                isMobileChatKeyboardOpen ? "hidden" : "flex"
+              } shrink-0 border-b border-zinc-800 bg-zinc-900/60 p-1.5 text-xs lg:hidden`}
+            >
               <button
                 onClick={() => setMobilePane("telemetry")}
                 className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium ${
@@ -1064,7 +1123,7 @@ export const App: React.FC = () => {
             </div>
 
             <div
-              className={`min-h-0 min-w-0 flex-1 overflow-hidden p-2 sm:p-3 lg:block lg:h-full lg:p-0 ${
+              className={`min-h-0 min-w-0 flex-1 overflow-hidden p-0 lg:block lg:h-full lg:p-0 ${
                 mobilePane === "chat" ? "block" : "hidden"
               }`}
             >
@@ -1095,6 +1154,7 @@ export const App: React.FC = () => {
                 onDraftConsumed={handleDraftConsumed}
                 onSend={handleSendChat}
                 isVisible={mobilePane === "chat"}
+                isMobileKeyboardOpen={isMobileChatKeyboardOpen}
               />
             </div>
           </div>
