@@ -1,5 +1,11 @@
 # Copy this file to .dev.vars for local development (never commit .dev.vars)
 # Get a free key at https://aistudio.google.com/apikey
 GEMINI_API_KEY=your_gemini_api_key_here
-# Optional: override default model (default is gemini-4-neon; other options: gemini-4-hydrogen, gemini-3.8-flash)
-# GEMINI_MODEL=gemini-4-neon
+# Optional: override default model (default is gemini-helium; other options: gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash)
+# GEMINI_MODEL=gemini-helium
+# Optional: override model used for background rolling memory summarization (defaults to GEMINI_MODEL)
+# GEMINI_SUMMARY_MODEL=gemini-helium
+# Optional: override chat thinking level (MINIMAL, LOW, MEDIUM, HIGH, XHIGH; default is MEDIUM)
+# GEMINI_THINKING_LEVEL=MEDIUM
+# Optional: comma-separated fallback model chain (tried in order on 429/404/5xx)
+# GEMINI_FALLBACK_MODELS=gemini-helium,gemini-4-hydrogen,gemini-4-neon,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite

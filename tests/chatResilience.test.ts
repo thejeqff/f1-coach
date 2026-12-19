@@ -9,7 +9,12 @@ import { friendlyHttpError } from "../src/client/api";
 import {
   callGemini,
   classifyGeminiError,
+  DEFAULT_FALLBACK_MODELS,
+  DEFAULT_GEMINI_MODEL,
   GeminiApiError,
+  normalizeThinkingLevel,
+  parseFallbackModels,
+  resolveThinkingLevelForModel,
 } from "../src/worker/services/gemini";
 import { buildGeminiContents, chatRoutes } from "../src/worker/routes/chat";
 
@@ -437,9 +442,9 @@ describe("callGemini resilience", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(calledUrls[0]).toContain("gemini-4-neon");
-    expect(calledUrls[1]).toContain("gemini-4-hydrogen");
+    expect(calledUrls[1]).toContain("gemini-helium");
     expect(result.text).toBe("Fallback worked");
-    expect(result.modelUsed).toBe("gemini-4-hydrogen");
+    expect(result.modelUsed).toBe("gemini-helium");
   });
 
   it("rejects with GeminiApiError code timeout when attemptTimeoutMs expires", async () => {
@@ -695,5 +700,388 @@ describe("chatRoutes integration", () => {
     );
     expect(await assistantRes.json()).toEqual({ deleted: false });
     expect(db.rows).toHaveLength(2);
+  });
+
+  it("defaults to gemini-helium when GEMINI_MODEL is unset, honors GEMINI_THINKING_LEVEL, and omits temperature", async () => {
+    const db = createMockChatD1();
+    let capturedUrl = "";
+    let capturedBody: {
+      generationConfig?: {
+        temperature?: number;
+        maxOutputTokens?: number;
+        thinkingConfig?: { thinkingLevel?: string };
+      };
+    } = {};
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      capturedUrl = url;
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "Try trailing the brake longer." }] } }],
+          usageMetadata: {
+            promptTokenCount: 1200,
+            candidatesTokenCount: 80,
+            thoughtsTokenCount: 40,
+            totalTokenCount: 1320,
+          },
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await chatRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Any tips for Turn 3?" }),
+      },
+      {
+        DB: db,
+        GEMINI_API_KEY: "real-key",
+        GEMINI_THINKING_LEVEL: " high ",
+      } as unknown as Env,
+      createMockExecutionCtx()
+    );
+
+    expect(res.status).toBe(200);
+    expect(capturedUrl).toContain("models/gemini-helium:generateContent");
+    expect(capturedBody.generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "HIGH" });
+    expect(capturedBody.generationConfig?.temperature).toBeUndefined();
+    expect(capturedBody.generationConfig?.maxOutputTokens).toBe(8192);
+  });
+});
+
+describe("Gemini Helium & future-proofing safeguards", () => {
+  it("defaults to gemini-helium and lists gemini-helium first in DEFAULT_FALLBACK_MODELS", () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe("gemini-helium");
+    expect(DEFAULT_FALLBACK_MODELS[0]).toBe("gemini-helium");
+    expect(DEFAULT_FALLBACK_MODELS).not.toContain("gemini-3.5-flash");
+  });
+
+  it("sends thinkingConfig and omits temperature on gemini-helium for MEDIUM and MINIMAL", async () => {
+    const bodies: Array<{ generationConfig?: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "ok" }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGemini({
+      apiKey: "test-key",
+      model: "gemini-helium",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      thinkingLevel: "MEDIUM",
+      temperature: 0.65,
+    });
+
+    await callGemini({
+      apiKey: "test-key",
+      model: "gemini-helium",
+      systemInstruction: "summarizer",
+      contents: [{ role: "user", parts: [{ text: "summarize" }] }],
+      thinkingLevel: "MINIMAL",
+      temperature: 0.2,
+    });
+
+    expect(bodies[0].generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "MEDIUM" });
+    expect("temperature" in (bodies[0].generationConfig ?? {})).toBe(false);
+    expect(bodies[1].generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "MINIMAL" });
+    expect("temperature" in (bodies[1].generationConfig ?? {})).toBe(false);
+  });
+
+  it("sends thinkingConfig and omits temperature for unknown future models", async () => {
+    const bodies: Array<{ generationConfig?: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "future ok" }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGemini({
+      apiKey: "test-key",
+      model: "gemini-lithium",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      thinkingLevel: "MEDIUM",
+      temperature: 0.5,
+    });
+
+    await callGemini({
+      apiKey: "test-key",
+      model: "gemini-5-flash",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      thinkingLevel: "HIGH",
+      temperature: 0.5,
+    });
+
+    expect(bodies[0].generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "MEDIUM" });
+    expect("temperature" in (bodies[0].generationConfig ?? {})).toBe(false);
+    expect(bodies[1].generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "HIGH" });
+    expect("temperature" in (bodies[1].generationConfig ?? {})).toBe(false);
+  });
+
+  it("omits thinkingConfig and forwards temperature for legacy gemini-2.5 models", async () => {
+    let capturedBody: { generationConfig?: Record<string, unknown> } = {};
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "legacy ok" }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGemini({
+      apiKey: "test-key",
+      model: "gemini-2.5-flash",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      thinkingLevel: "MEDIUM",
+      temperature: 0.25,
+    });
+
+    expect(capturedBody.generationConfig?.thinkingConfig).toBeUndefined();
+    expect(capturedBody.generationConfig?.temperature).toBe(0.25);
+  });
+
+  it("clamps MINIMAL and XHIGH thinking levels across fallback models", async () => {
+    expect(resolveThinkingLevelForModel("gemini-helium", "MINIMAL")).toBe("MINIMAL");
+    expect(resolveThinkingLevelForModel("gemini-4-hydrogen", "MINIMAL")).toBe("LOW");
+    expect(resolveThinkingLevelForModel("gemini-4-neon", "MINIMAL")).toBe("LOW");
+    expect(resolveThinkingLevelForModel("gemini-3.8-flash", "MINIMAL")).toBe("LOW");
+    expect(resolveThinkingLevelForModel("gemini-3.8-flash", "XHIGH")).toBe("HIGH");
+    expect(resolveThinkingLevelForModel("gemini-4-carbon", "XHIGH")).toBe("HIGH");
+    expect(resolveThinkingLevelForModel("gemini-2.5-flash", "MEDIUM")).toBeUndefined();
+
+    const calls: Array<{ url: string; thinkingLevel?: string }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        generationConfig?: { thinkingConfig?: { thinkingLevel?: string } };
+      };
+      calls.push({
+        url,
+        thinkingLevel: body.generationConfig?.thinkingConfig?.thinkingLevel,
+      });
+      if (calls.length < 4) {
+        return new Response(
+          JSON.stringify({ error: { code: 503, message: "Overloaded", status: "UNAVAILABLE" } }),
+          { status: 503 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "recovered" }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-helium",
+      fallbackModels: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash"],
+      systemInstruction: "summarizer",
+      contents: [{ role: "user", parts: [{ text: "summarize" }] }],
+      thinkingLevel: "MINIMAL",
+      enableGoogleSearch: false,
+    });
+
+    expect(calls.map((c) => c.thinkingLevel)).toEqual(["MINIMAL", "LOW", "LOW", "LOW"]);
+    expect(result.modelUsed).toBe("gemini-3.8-flash");
+  });
+
+  it("self-heals HTTP 400 on thinkingConfig/thinkingLevel (even mentioning thinking tokens) while failing fast on unrelated 400", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const bodies: Array<{ generationConfig?: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      if (bodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: "Invalid thinkingConfig.thinkingLevel: thinking tokens unsupported on this model",
+              status: "INVALID_ARGUMENT",
+            },
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "healed thinking" }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-future",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      thinkingLevel: "HIGH",
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies[0].generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "HIGH" });
+    expect(bodies[1].generationConfig?.thinkingConfig).toBeUndefined();
+    expect(result.text).toBe("healed thinking");
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    const badReqMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: "Invalid contents field",
+            status: "INVALID_ARGUMENT",
+          },
+        }),
+        { status: 400 }
+      )
+    );
+    vi.stubGlobal("fetch", badReqMock);
+
+    await expect(
+      callGemini({
+        apiKey: "test-key",
+        model: "gemini-future",
+        systemInstruction: "coach",
+        contents: [{ role: "user", parts: [{ text: "bad" }] }],
+      })
+    ).rejects.toMatchObject({
+      code: "bad_request",
+      httpStatus: 400,
+    });
+    expect(badReqMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("self-heals HTTP 400 on unsupported google_search tool once per model", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const bodies: Array<{ tools?: unknown[] }> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      if (bodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: "Tool google_search is not supported for this model.",
+              status: "INVALID_ARGUMENT",
+            },
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "healed search" }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-future",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      enableGoogleSearch: true,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies[0].tools).toBeDefined();
+    expect(bodies[1].tools).toBeUndefined();
+    expect(result.text).toBe("healed search");
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("parses usageMetadata into result.usage when present and omits it when absent", async () => {
+    const fetchWithUsage = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "with usage" }] } }],
+          usageMetadata: {
+            promptTokenCount: 500,
+            candidatesTokenCount: 150,
+            thoughtsTokenCount: 60,
+            cachedContentTokenCount: 400,
+            totalTokenCount: 710,
+          },
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal("fetch", fetchWithUsage);
+
+    const resWith = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-helium",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hi" }] }],
+    });
+    expect(resWith.usage).toEqual({
+      promptTokenCount: 500,
+      candidatesTokenCount: 150,
+      thoughtsTokenCount: 60,
+      cachedContentTokenCount: 400,
+      totalTokenCount: 710,
+    });
+
+    const fetchWithoutUsage = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "without usage" }] } }],
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal("fetch", fetchWithoutUsage);
+
+    const resWithout = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-helium",
+      systemInstruction: "coach",
+      contents: [{ role: "user", parts: [{ text: "hi" }] }],
+    });
+    expect(resWithout.usage).toBeUndefined();
+  });
+
+  it("normalizes thinking level and parses fallback model lists cleanly", () => {
+    expect(normalizeThinkingLevel(" minimal ")).toBe("MINIMAL");
+    expect(normalizeThinkingLevel("Low")).toBe("LOW");
+    expect(normalizeThinkingLevel("XHIGH")).toBe("XHIGH");
+    expect(normalizeThinkingLevel("ultra", "HIGH")).toBe("HIGH");
+    expect(normalizeThinkingLevel(undefined)).toBe("MEDIUM");
+    expect(normalizeThinkingLevel("   ")).toBe("MEDIUM");
+
+    expect(parseFallbackModels(" gemini-helium , gemini-4-neon, , gemini-helium ")).toEqual([
+      "gemini-helium",
+      "gemini-4-neon",
+    ]);
+    expect(parseFallbackModels("")).toEqual([...DEFAULT_FALLBACK_MODELS]);
+    expect(parseFallbackModels(" , , ")).toEqual([...DEFAULT_FALLBACK_MODELS]);
+    expect(parseFallbackModels(undefined)).toEqual([...DEFAULT_FALLBACK_MODELS]);
   });
 });

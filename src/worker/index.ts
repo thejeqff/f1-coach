@@ -3,7 +3,7 @@ import { telemetryRoutes } from "./routes/telemetry";
 import { profileRoutes } from "./routes/profile";
 import { knowledgeRoutes } from "./routes/knowledge";
 import { chatRoutes } from "./routes/chat";
-import { DEFAULT_GEMINI_MODEL } from "./services/gemini";
+import { DEFAULT_GEMINI_MODEL, normalizeThinkingLevel } from "./services/gemini";
 import { TRACK_REFERENCES } from "../shared/f1ReferenceData";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -21,9 +21,12 @@ app.use("/api/*", async (c, next) => {
 });
 
 app.get("/api/health", (c) => {
+  const model = c.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   return c.json({
     ok: true,
-    model: c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
+    model,
+    summary_model: c.env.GEMINI_SUMMARY_MODEL?.trim() || model,
+    thinking_level: normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM"),
     auth_mode: c.env.AUTH_MODE || "dev",
     gemini_configured: Boolean(c.env.GEMINI_API_KEY && c.env.GEMINI_API_KEY !== "your_gemini_api_key_here"),
   });

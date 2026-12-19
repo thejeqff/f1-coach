@@ -38,7 +38,7 @@
     }
   ],
   "vars": {
-    "GEMINI_MODEL": "gemini-4-neon",
+    "GEMINI_MODEL": "gemini-helium",
     "AUTH_MODE": "cloudflare-access"
   }
 }

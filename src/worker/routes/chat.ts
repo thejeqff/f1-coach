@@ -18,6 +18,8 @@ import {
   DEFAULT_GEMINI_MODEL,
   GeminiApiError,
   type GeminiMessage,
+  normalizeThinkingLevel,
+  parseFallbackModels,
 } from "../services/gemini";
 import { getTraceBundle } from "../services/traceStorage";
 import { searchKnowledgeChunks } from "./knowledge";
@@ -114,7 +116,10 @@ chatRoutes.post("/", async (c) => {
     .run();
 
   const apiKey = c.env.GEMINI_API_KEY;
-  const model = c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const model = c.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const summaryModel = c.env.GEMINI_SUMMARY_MODEL?.trim() || model;
+  const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM");
+  const fallbackModels = parseFallbackModels(c.env.GEMINI_FALLBACK_MODELS);
 
   let assistantText = "";
   let allSources: GroundingSource[] = [];
@@ -424,14 +429,23 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
       const result = await callGemini({
         apiKey,
         model,
+        fallbackModels,
         systemInstruction,
         contents,
         enableGoogleSearch: true,
-        thinkingLevel: "MEDIUM",
-        maxOutputTokens: 6144,
+        thinkingLevel,
+        maxOutputTokens: 8192,
       });
       assistantText = result.text;
       webSources = result.webSources;
+      console.log(
+        JSON.stringify({
+          event: "gemini_chat_complete",
+          model: result.modelUsed,
+          thinkingLevel,
+          usage: result.usage,
+        })
+      );
     }
 
     allSources = [...groundingSources, ...webSources];
@@ -491,7 +505,9 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
   // Trigger background rolling summarization when unsummarized messages > 26
   if (apiKey && apiKey !== "your_gemini_api_key_here") {
     try {
-      c.executionCtx.waitUntil(maybeSummarizeOldMessages(c.env.DB, apiKey, model));
+      c.executionCtx.waitUntil(
+        maybeSummarizeOldMessages(c.env.DB, apiKey, summaryModel, fallbackModels)
+      );
     } catch {
       // Outside Worker runtime (e.g. unit tests without ExecutionContext)
     }
@@ -520,7 +536,12 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
   return c.json({ user_message: userMessage, message: reply });
 });
 
-async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: string) {
+async function maybeSummarizeOldMessages(
+  db: D1Database,
+  apiKey: string,
+  model: string,
+  fallbackModels: readonly string[]
+) {
   try {
     const countRow = await db
       .prepare("SELECT COUNT(*) as cnt FROM chat_messages WHERE is_summarized = 0")
@@ -542,14 +563,22 @@ async function maybeSummarizeOldMessages(db: D1Database, apiKey: string, model: 
     const res = await callGemini({
       apiKey,
       model,
+      fallbackModels,
       enableGoogleSearch: false,
-      temperature: 0.2,
-      thinkingLevel: "LOW",
-      maxOutputTokens: 1024,
+      thinkingLevel: "MINIMAL",
+      maxOutputTokens: 2048,
       systemInstruction:
         "Summarize the following sim racing coaching conversation excerpt into 3-5 concise bullet points capturing the driver's habits, tracks practiced, drills assigned, preferences, and progress. Omit small talk.",
       contents: [{ role: "user", parts: [{ text: transcript }] }],
     });
+
+    console.log(
+      JSON.stringify({
+        event: "gemini_summary_complete",
+        model: res.modelUsed,
+        usage: res.usage,
+      })
+    );
 
     await db
       .prepare(

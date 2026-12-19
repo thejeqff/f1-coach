@@ -1,8 +1,106 @@
 import type { GroundingSource } from "../../shared/types";
 
-export const DEFAULT_GEMINI_MODEL = "gemini-4-neon";
+export const DEFAULT_GEMINI_MODEL = "gemini-helium";
 
-export type ThinkingLevel = "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+export type ThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+
+export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "MINIMAL",
+  "LOW",
+  "MEDIUM",
+  "HIGH",
+  "XHIGH",
+];
+
+export const DEFAULT_FALLBACK_MODELS: readonly string[] = [
+  "gemini-helium",
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash-lite",
+];
+
+export interface GeminiUsage {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  cachedContentTokenCount?: number;
+  totalTokenCount?: number;
+}
+
+export function normalizeThinkingLevel(
+  raw: string | undefined,
+  fallback: ThinkingLevel = "MEDIUM"
+): ThinkingLevel {
+  const normalized = raw?.trim().toUpperCase();
+  if (normalized && VALID_THINKING_LEVELS.includes(normalized as ThinkingLevel)) {
+    return normalized as ThinkingLevel;
+  }
+  return fallback;
+}
+
+export function parseFallbackModels(
+  raw: string | undefined,
+  defaults: readonly string[] = DEFAULT_FALLBACK_MODELS
+): string[] {
+  if (!raw) return [...defaults];
+  const seen = new Set<string>();
+  const parsed: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      parsed.push(trimmed);
+    }
+  }
+  return parsed.length > 0 ? parsed : [...defaults];
+}
+
+export function isLegacyGeminiModel(model: string): boolean {
+  return /^gemini-[12](?:\.|-|$)/i.test(model.trim());
+}
+
+export function supportsThinkingLevel(model: string): boolean {
+  return !isLegacyGeminiModel(model);
+}
+
+export function supportsCustomSampling(model: string): boolean {
+  return isLegacyGeminiModel(model);
+}
+
+export function resolveThinkingLevelForModel(
+  model: string,
+  requested?: ThinkingLevel
+): ThinkingLevel | undefined {
+  if (!requested || !supportsThinkingLevel(model)) return undefined;
+  const id = model.trim().toLowerCase();
+  if (
+    requested === "MINIMAL" &&
+    (/^gemini-4-/.test(id) ||
+      /^gemini-3\.[78](?:\b|-)/.test(id) ||
+      /^gemini-3(?:\.\d+)?-pro(?:\b|-)/.test(id))
+  ) {
+    return "LOW";
+  }
+  if (
+    requested === "XHIGH" &&
+    (/^gemini-3(?:\.|-|$)/.test(id) || /^gemini-4-carbon(?:\b|-)/.test(id))
+  ) {
+    return "HIGH";
+  }
+  return requested;
+}
+
+function isThinkingConfigBadRequest(errText: string): boolean {
+  return /thinking[\s_-]*(config|level|budget)|thinkingLevel|thinking_level/i.test(errText);
+}
+
+function isGoogleSearchToolBadRequest(errText: string): boolean {
+  return /google[_\s-]?search|search\s+grounding|web\s+search.*not\s+supported|tools?.*not\s+supported/i.test(
+    errText
+  );
+}
 
 export type GeminiErrorCode =
   | "spend_cap"
@@ -224,6 +322,7 @@ export function classifyGeminiError(status: number, errText: string): GeminiApiE
   if (
     status === 413 ||
     (status === 400 &&
+      !isThinkingConfigBadRequest(combined) &&
       /token|too (large|long)|context length|payload|exceeds.*(limit|max)/i.test(combined))
   ) {
     return new GeminiApiError({
@@ -266,6 +365,7 @@ export interface GeminiMessage {
 export interface GeminiCallOptions {
   apiKey: string;
   model: string;
+  fallbackModels?: readonly string[];
   systemInstruction: string;
   contents: GeminiMessage[];
   enableGoogleSearch?: boolean;
@@ -280,16 +380,8 @@ export interface GeminiResult {
   text: string;
   webSources: GroundingSource[];
   modelUsed: string;
+  usage?: GeminiUsage;
 }
-
-const FALLBACK_MODELS = [
-  "gemini-4-neon",
-  "gemini-4-hydrogen",
-  "gemini-3.8-flash",
-  "gemini-3.6-flash",
-  "gemini-3.5-flash",
-  "gemini-3.5-flash-lite",
-];
 
 const FAIL_FAST_CODES = new Set<GeminiErrorCode>([
   "spend_cap",
@@ -298,14 +390,38 @@ const FAIL_FAST_CODES = new Set<GeminiErrorCode>([
   "bad_request",
 ]);
 
+function extractGeminiUsage(raw: GeminiUsage | undefined): GeminiUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const usage: GeminiUsage = {};
+  if (typeof raw.promptTokenCount === "number" && Number.isFinite(raw.promptTokenCount)) {
+    usage.promptTokenCount = raw.promptTokenCount;
+  }
+  if (typeof raw.candidatesTokenCount === "number" && Number.isFinite(raw.candidatesTokenCount)) {
+    usage.candidatesTokenCount = raw.candidatesTokenCount;
+  }
+  if (typeof raw.thoughtsTokenCount === "number" && Number.isFinite(raw.thoughtsTokenCount)) {
+    usage.thoughtsTokenCount = raw.thoughtsTokenCount;
+  }
+  if (
+    typeof raw.cachedContentTokenCount === "number" &&
+    Number.isFinite(raw.cachedContentTokenCount)
+  ) {
+    usage.cachedContentTokenCount = raw.cachedContentTokenCount;
+  }
+  if (typeof raw.totalTokenCount === "number" && Number.isFinite(raw.totalTokenCount)) {
+    usage.totalTokenCount = raw.totalTokenCount;
+  }
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
 async function attemptGeminiCall(
   apiKey: string,
   model: string,
   systemInstruction: string,
   contents: GeminiMessage[],
   enableGoogleSearch: boolean,
-  temperature: number,
-  thinkingLevel: ThinkingLevel,
+  temperature: number | undefined,
+  thinkingLevel: ThinkingLevel | undefined,
   maxOutputTokens: number,
   timeoutMs: number
 ): Promise<{ ok: true; result: GeminiResult } | { ok: false; status: number; errText: string }> {
@@ -314,11 +430,18 @@ async function attemptGeminiCall(
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const generationConfig: Record<string, unknown> = {
-    temperature,
     maxOutputTokens,
   };
 
-  if (model.startsWith("gemini-4")) {
+  if (
+    typeof temperature === "number" &&
+    Number.isFinite(temperature) &&
+    supportsCustomSampling(model)
+  ) {
+    generationConfig.temperature = temperature;
+  }
+
+  if (thinkingLevel !== undefined) {
     generationConfig.thinkingConfig = {
       thinkingLevel,
     };
@@ -343,6 +466,7 @@ async function attemptGeminiCall(
         groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
       };
     }>;
+    usageMetadata?: GeminiUsage;
   };
 
   try {
@@ -393,11 +517,20 @@ async function attemptGeminiCall(
     }
   }
 
-  return { ok: true, result: { text, webSources, modelUsed: model } };
+  const usage = extractGeminiUsage(data.usageMetadata);
+  const result: GeminiResult = { text, webSources, modelUsed: model };
+  if (usage) {
+    result.usage = usage;
+  }
+
+  return { ok: true, result };
 }
 
 /**
- * Calls Gemini with automatic quota/outage resilience:
+ * Calls Gemini with automatic quota/outage resilience and forward-compatible parameter handling:
+ * - Resolves model-compatible thinking levels (omits on legacy models, clamps unsupported MINIMAL/XHIGH).
+ * - Omits deprecated sampling parameters like temperature on Gemini 3+ / element-named models.
+ * - Self-heals once per model if a future model rejects thinkingConfig or google_search with HTTP 400.
  * - If Google Search Grounding hits 429, retries without search tool.
  * - If a model hits 429/503/404/500/502/504, falls back down the model chain within the total budget.
  * - Fails fast with a classified GeminiApiError for non-retryable errors like spend_cap or auth_error.
@@ -406,91 +539,122 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
   const {
     apiKey,
     model,
+    fallbackModels = DEFAULT_FALLBACK_MODELS,
     systemInstruction,
     contents,
     enableGoogleSearch = true,
-    temperature = 0.65,
+    temperature = undefined,
     thinkingLevel = "MEDIUM",
     maxOutputTokens = 6144,
     attemptTimeoutMs = 45_000,
     totalBudgetMs = 75_000,
   } = opts;
 
-  const modelOrder = [model, ...FALLBACK_MODELS.filter((m) => m !== model)];
+  const seenModels = new Set<string>();
+  const modelOrder: string[] = [];
+  for (const rawModel of [model, ...fallbackModels]) {
+    const trimmed = rawModel.trim();
+    if (trimmed && !seenModels.has(trimmed)) {
+      seenModels.add(trimmed);
+      modelOrder.push(trimmed);
+    }
+  }
+
   const startedAt = Date.now();
   let lastError: GeminiApiError | null = null;
   let searchAllowed = enableGoogleSearch;
 
   for (const candidateModel of modelOrder) {
-    const remainingMs = totalBudgetMs - (Date.now() - startedAt);
-    if (remainingMs <= 0) break;
+    let modelThinkingLevel = resolveThinkingLevelForModel(candidateModel, thinkingLevel);
+    let modelUseSearch = searchAllowed;
+    let retriedWithoutThinking = false;
+    let retriedWithoutSearch = false;
 
-    // Try with search first if still allowed
-    if (searchAllowed) {
+    while (true) {
+      const remainingMs = totalBudgetMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) break;
+
       const attempt = await attemptGeminiCall(
         apiKey,
         candidateModel,
         systemInstruction,
         contents,
-        true,
+        modelUseSearch,
         temperature,
-        thinkingLevel,
+        modelThinkingLevel,
         maxOutputTokens,
         Math.min(attemptTimeoutMs, remainingMs)
       );
       if (attempt.ok) return attempt.result;
 
       lastError = classifyGeminiError(attempt.status, attempt.errText);
+
+      // Self-heal 1: future model rejects thinkingConfig/thinkingLevel with HTTP 400
+      if (
+        lastError.code === "bad_request" &&
+        modelThinkingLevel !== undefined &&
+        !retriedWithoutThinking &&
+        isThinkingConfigBadRequest(attempt.errText)
+      ) {
+        console.warn(
+          JSON.stringify({
+            event: "gemini_thinking_config_fallback",
+            model: candidateModel,
+            droppedThinkingLevel: modelThinkingLevel,
+            raw: lastError.rawMessage,
+          })
+        );
+        modelThinkingLevel = undefined;
+        retriedWithoutThinking = true;
+        continue;
+      }
+
+      // Self-heal 2: future model rejects google_search tool with HTTP 400
+      if (
+        lastError.code === "bad_request" &&
+        modelUseSearch &&
+        !retriedWithoutSearch &&
+        isGoogleSearchToolBadRequest(attempt.errText)
+      ) {
+        console.warn(
+          JSON.stringify({
+            event: "gemini_search_tool_fallback",
+            model: candidateModel,
+            raw: lastError.rawMessage,
+          })
+        );
+        modelUseSearch = false;
+        retriedWithoutSearch = true;
+        continue;
+      }
+
       if (FAIL_FAST_CODES.has(lastError.code)) {
         throw lastError;
       }
-      if (attempt.status === 429) {
+
+      if (attempt.status === 429 && modelUseSearch && !retriedWithoutSearch) {
         // Google Search grounding quota hit — disable search and retry same model
         searchAllowed = false;
-      } else if (
+        modelUseSearch = false;
+        retriedWithoutSearch = true;
+        continue;
+      }
+
+      if (
+        attempt.status === 429 ||
         attempt.status === 404 ||
         attempt.status === 500 ||
         attempt.status === 502 ||
         attempt.status === 503 ||
         attempt.status === 504
       ) {
-        continue;
-      } else {
-        throw lastError;
+        break;
       }
-    }
 
-    // Retry without Google Search grounding
-    const rem = totalBudgetMs - (Date.now() - startedAt);
-    if (rem <= 0) break;
-
-    const plainAttempt = await attemptGeminiCall(
-      apiKey,
-      candidateModel,
-      systemInstruction,
-      contents,
-      false,
-      temperature,
-      thinkingLevel,
-      maxOutputTokens,
-      Math.min(attemptTimeoutMs, rem)
-    );
-    if (plainAttempt.ok) return plainAttempt.result;
-
-    lastError = classifyGeminiError(plainAttempt.status, plainAttempt.errText);
-    if (FAIL_FAST_CODES.has(lastError.code)) {
       throw lastError;
     }
-    if (
-      plainAttempt.status !== 429 &&
-      plainAttempt.status !== 404 &&
-      plainAttempt.status !== 500 &&
-      plainAttempt.status !== 502 &&
-      plainAttempt.status !== 503 &&
-      plainAttempt.status !== 504
-    ) {
-      throw lastError;
-    }
+
+    if (totalBudgetMs - (Date.now() - startedAt) <= 0) break;
   }
 
   throw lastError ?? classifyGeminiError(504, "Request timed out");

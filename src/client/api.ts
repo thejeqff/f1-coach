@@ -106,9 +106,14 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () =>
-    apiFetch<{ ok: boolean; model: string; auth_mode: string; gemini_configured: boolean }>(
-      "/api/health"
-    ),
+    apiFetch<{
+      ok: boolean;
+      model: string;
+      summary_model?: string;
+      thinking_level?: string;
+      auth_mode: string;
+      gemini_configured: boolean;
+    }>("/api/health"),
 
   listSessions: () => apiFetch<{ sessions: SessionListItem[] }>("/api/sessions"),
   listKnownFilenames: () => apiFetch<{ filenames: string[] }>("/api/sessions/filenames"),
