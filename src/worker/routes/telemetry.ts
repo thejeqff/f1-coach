@@ -456,7 +456,7 @@ telemetryRoutes.post("/", async (c) => {
         payload.track_length_m,
         keptRegYear,
         discipline,
-        payload.car_class || null,
+        payload.car_class?.trim() || "",
         sessionFormat,
         surfaceType,
         sampleRateHz,
@@ -530,7 +530,7 @@ telemetryRoutes.post("/", async (c) => {
       payload.track_length_m,
       payload.regulation_year,
       discipline,
-      payload.car_class || null,
+      payload.car_class?.trim() || "",
       sessionFormat,
       surfaceType,
       sampleRateHz,
@@ -638,7 +638,7 @@ telemetryRoutes.patch("/:id", async (c) => {
   }
   if (typeof body.car_class === "string") {
     sets.push("car_class = ?");
-    params.push(body.car_class.trim() || null);
+    params.push(body.car_class.trim());
   }
   if (typeof body.session_format === "string" && VALID_FORMATS.has(body.session_format)) {
     sets.push("session_format = ?");

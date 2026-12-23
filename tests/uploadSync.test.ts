@@ -160,6 +160,9 @@ function createMockTelemetryD1() {
               trace_resolution,
               source_file_size,
             ] = params;
+            if (car_class === null || car_class === undefined) {
+              throw new Error("NOT NULL constraint failed: sessions.car_class");
+            }
             sessions.set(String(id), {
               id,
               sim,
@@ -236,6 +239,9 @@ function createMockTelemetryD1() {
               source_file_size,
               id,
             ] = params;
+            if (car_class === null || car_class === undefined) {
+              throw new Error("NOT NULL constraint failed: sessions.car_class");
+            }
             const s = sessions.get(String(id));
             if (s) {
               Object.assign(s, {
@@ -279,6 +285,9 @@ function createMockTelemetryD1() {
               const setClause = sql.slice(sql.indexOf("SET ") + 4, sql.indexOf(" WHERE"));
               const cols = setClause.split(",").map((part) => part.split("=")[0].trim());
               cols.forEach((col, i) => {
+                if (col === "car_class" && (params[i] === null || params[i] === undefined)) {
+                  throw new Error("NOT NULL constraint failed: sessions.car_class");
+                }
                 s[col] = params[i];
               });
             }
@@ -652,13 +661,24 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
     const created = (await createRes.json()) as { id: string; status: string };
     expect(created.status).toBe("saved");
 
-    // 2. Manual edit on session metadata + user_notes
+    // 2. Manual edit on session metadata + user_notes + set/clear car_class
+    const setClassRes = await telemetryRoutes.request(
+      `/${created.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ car_class: "GT3" }),
+      },
+      env
+    );
+    expect(setClassRes.status).toBe(200);
+
     const patchRes = await telemetryRoutes.request(
       `/${created.id}`,
       {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_type: "SPRINT", user_notes: "Had great pace" }),
+        body: JSON.stringify({ session_type: "SPRINT", user_notes: "Had great pace", car_class: "" }),
       },
       env
     );
@@ -690,11 +710,12 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
       gained_laps: true,
     });
 
-    // Preserves manual session_type & user_notes
+    // Preserves manual session_type & user_notes; empty car_class maps to undefined
     const detailRes = await telemetryRoutes.request(`/${created.id}`, { method: "GET" }, env);
     const detail = ((await detailRes.json()) as { session: Record<string, unknown> }).session;
     expect(detail.session_type).toBe("SPRINT");
     expect(detail.user_notes).toBe("Had great pace");
+    expect(detail.car_class).toBeUndefined();
     expect(detail.total_lap_count).toBe(2);
     expect(detail.trace_resolution).toBe("adaptive_650");
 
