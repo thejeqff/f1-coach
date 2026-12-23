@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Award, CheckCircle2, Circle, Lock, Save, Trophy, User } from "lucide-react";
+import { formatSimShortName } from "../../shared/disciplineReferenceData";
 import type { DriverProfile, SkillMilestone } from "../../shared/types";
 import { formatLapTime } from "../api";
 
@@ -16,6 +17,8 @@ const NEXT_STATUS: Record<SkillMilestone["status"], SkillMilestone["status"]> = 
   mastered: "locked",
 };
 
+type SkillFilter = "all" | "universal" | "formula" | "gt" | "rally";
+
 export const DriverHub: React.FC<DriverHubProps> = ({
   profile,
   skills,
@@ -26,19 +29,20 @@ export const DriverHub: React.FC<DriverHubProps> = ({
   const [rig, setRig] = useState(profile?.rig_notes ?? "");
   const [goals, setGoals] = useState(profile?.goals ?? "");
   const [tone, setTone] = useState(profile?.coaching_tone ?? "");
+  const [skillFilter, setSkillFilter] = useState<SkillFilter>("all");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const filteredSkills = useMemo(() => {
+    if (skillFilter === "all") return skills;
+    return skills.filter((s) => (s.discipline || "universal") === skillFilter);
+  }, [skills, skillFilter]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      await onSaveProfile({
-        display_name: name,
-        rig_notes: rig,
-        goals,
-        coaching_tone: tone,
-      });
+      await onSaveProfile({ display_name: name, rig_notes: rig, goals, coaching_tone: tone });
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
     } finally {
@@ -50,9 +54,15 @@ export const DriverHub: React.FC<DriverHubProps> = ({
     return <div className="p-8 text-sm text-zinc-400">Loading driver profile...</div>;
   }
 
+  const assistsBySim =
+    profile.assists_by_sim && Object.keys(profile.assists_by_sim).length > 0
+      ? profile.assists_by_sim
+      : Object.keys(profile.latest_assists).length > 0
+        ? { ea_f1: profile.latest_assists }
+        : {};
+
   return (
     <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 p-4 lg:grid-cols-12">
-      {/* Left: Profile + Assists + PBs */}
       <div className="space-y-5 lg:col-span-5">
         <form
           onSubmit={handleSave}
@@ -60,7 +70,7 @@ export const DriverHub: React.FC<DriverHubProps> = ({
         >
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
             <User className="h-4 w-4 text-emerald-400" />
-            Driver Profile & Coaching Context
+            Driver Profile &amp; Coaching Context
           </div>
 
           <div>
@@ -73,7 +83,7 @@ export const DriverHub: React.FC<DriverHubProps> = ({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-zinc-400">Rig / Hardware (Wheel, Pedals, Controller)</label>
+            <label className="mb-1 block text-xs text-zinc-400">Rig / Hardware</label>
             <input
               value={rig}
               onChange={(e) => setRig(e.target.value)}
@@ -110,35 +120,44 @@ export const DriverHub: React.FC<DriverHubProps> = ({
           </button>
         </form>
 
-        {/* Auto-detected assists */}
+        {/* Per-Sim Auto-Detected Assists */}
         <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
           <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-emerald-400">
-            Latest Auto-Detected Assists (From SRT)
+            Auto-Detected Assists By Sim
           </h3>
-          {Object.keys(profile.latest_assists).length === 0 ? (
+          {Object.keys(assistsBySim).length === 0 ? (
             <p className="text-xs text-zinc-500">
-              Upload your first SRT file and your exact in-game assists will appear here automatically.
+              Upload a telemetry file and each game&apos;s detected assists appear here automatically.
             </p>
           ) : (
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              {Object.entries(profile.latest_assists).map(([k, v]) => (
-                <div key={k} className="rounded-lg bg-zinc-950/70 px-3 py-2">
-                  <div className="text-[10px] text-zinc-500">{k}</div>
-                  <div className="font-medium text-zinc-100">{v}</div>
+            <div className="space-y-3">
+              {Object.entries(assistsBySim).map(([sim, map]) => (
+                <div key={sim}>
+                  <div className="mb-1.5 text-[11px] font-semibold text-zinc-300">
+                    {formatSimShortName(sim)}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 text-xs">
+                    {Object.entries(map).map(([k, v]) => (
+                      <div key={k} className="rounded-lg bg-zinc-950/70 px-2.5 py-1.5">
+                        <div className="text-[10px] text-zinc-500">{k}</div>
+                        <div className="font-medium text-zinc-100">{v}</div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </div>
 
-        {/* Track PBs */}
+        {/* Multi-Discipline Track / Stage PBs */}
         <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
           <div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-400">
             <Trophy className="h-3.5 w-3.5" />
-            Personal Bests By Track & Regulation
+            Personal Bests By Sim, Track &amp; Class
           </div>
           {Object.keys(profile.track_pbs).length === 0 ? (
-            <p className="text-xs text-zinc-500">No valid laps recorded yet.</p>
+            <p className="text-xs text-zinc-500">No valid laps or stage runs recorded yet.</p>
           ) : (
             <div className="space-y-2 text-xs">
               {Object.entries(profile.track_pbs).map(([key, pb]) => (
@@ -148,7 +167,10 @@ export const DriverHub: React.FC<DriverHubProps> = ({
                 >
                   <div>
                     <div className="font-medium text-zinc-100">{key}</div>
-                    <div className="text-[10px] text-zinc-500">{pb.car_id}</div>
+                    <div className="text-[10px] text-zinc-500">
+                      {pb.car_id}
+                      {pb.discipline ? ` · ${pb.discipline.toUpperCase()}` : ""}
+                    </div>
                   </div>
                   <div className="font-mono font-semibold text-emerald-400">
                     {formatLapTime(pb.lap_time_s)}
@@ -160,37 +182,58 @@ export const DriverHub: React.FC<DriverHubProps> = ({
         </div>
       </div>
 
-      {/* Right: Scaffolded Skill Progression Tree */}
+      {/* Discipline-Filtered Skill Tree */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 lg:col-span-7">
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Award className="h-5 w-5 text-emerald-400" />
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">
-                Sim Racing Upskilling Progression Tree
+                Multi-Discipline Skill Progression Tree
               </h2>
               <p className="text-xs text-zinc-400">
-                Click any milestone badge to cycle status (Locked → Active → Mastered). Your coach uses
-                this to scaffold drills at your pace.
+                Click any badge to cycle Locked → Active → Mastered.
               </p>
             </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1 text-[11px]">
+            {(
+              [
+                ["all", "All"],
+                ["universal", "Core"],
+                ["formula", "Formula"],
+                ["gt", "GT"],
+                ["rally", "Rally"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSkillFilter(id)}
+                className={`rounded px-2 py-0.5 font-medium transition ${
+                  skillFilter === id
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
 
         <div className="space-y-2.5">
-          {skills.map((sk) => {
+          {filteredSkills.map((sk) => {
             const Icon =
-              sk.status === "mastered"
-                ? CheckCircle2
-                : sk.status === "active"
-                ? Circle
-                : Lock;
+              sk.status === "mastered" ? CheckCircle2 : sk.status === "active" ? Circle : Lock;
             const badgeStyle =
               sk.status === "mastered"
                 ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                 : sk.status === "active"
-                ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                : "border-zinc-700 bg-zinc-900 text-zinc-500";
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-500";
+            const disc = sk.discipline || "universal";
 
             return (
               <div
@@ -199,6 +242,9 @@ export const DriverHub: React.FC<DriverHubProps> = ({
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-300">
+                      {disc === "universal" ? "Core" : disc}
+                    </span>
                     <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
                       {sk.category}
                     </span>

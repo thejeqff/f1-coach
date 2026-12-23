@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import type { CornerMetric, TracePoint } from "../../shared/types";
+import type { CornerMetric, SessionCapabilities, SessionFormat, TracePoint } from "../../shared/types";
 import { kphToMph } from "../../shared/units";
 
 interface TrackMapProps {
@@ -8,13 +8,15 @@ interface TrackMapProps {
   hoverDist: number | null;
   onHoverDist: (d: number | null) => void;
   trackCity: string;
+  sessionFormat?: SessionFormat;
+  capabilities?: SessionCapabilities;
 }
 
 function speedToColor(spd: number, minSpd: number, maxSpd: number): string {
   const ratio = Math.max(0, Math.min(1, (spd - minSpd) / Math.max(1, maxSpd - minSpd)));
-  if (ratio < 0.35) return "#38bdf8"; // slow corner - sky
-  if (ratio < 0.7) return "#10b981"; // medium - emerald
-  return "#f59e0b"; // high speed straight - amber
+  if (ratio < 0.35) return "#38bdf8";
+  if (ratio < 0.7) return "#10b981";
+  return "#f59e0b";
 }
 
 export const TrackMap: React.FC<TrackMapProps> = ({
@@ -23,7 +25,12 @@ export const TrackMap: React.FC<TrackMapProps> = ({
   hoverDist,
   onHoverDist,
   trackCity,
+  sessionFormat = "circuit",
+  capabilities,
 }) => {
+  const isStage = sessionFormat === "stage";
+  const isReconstructed = Boolean(capabilities?.gps_reconstructed);
+
   const geom = useMemo(() => {
     const valid = points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && (p.x !== 0 || p.y !== 0));
     if (valid.length < 10) return null;
@@ -79,15 +86,26 @@ export const TrackMap: React.FC<TrackMapProps> = ({
   if (!geom) {
     return (
       <div className="flex h-52 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/50 text-xs text-zinc-500">
-        No GPS coordinates in this lap
+        No map coordinates in this {isStage ? "stage run" : "lap"}
       </div>
     );
   }
 
+  const endPt = geom.projected[geom.projected.length - 1];
+
   return (
     <div className="relative rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
-      <div className="mb-1 flex items-center justify-between text-xs">
-        <span className="font-semibold tracking-wide text-zinc-200">{trackCity} Circuit Map</span>
+      <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="truncate font-semibold tracking-wide text-zinc-200">
+            {trackCity} {isStage ? "Stage Map" : "Circuit Map"}
+          </span>
+          {isReconstructed && (
+            <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-300">
+              Est. map
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-2 text-[10px] text-zinc-400">
           <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-sky-400" />Slow</span>
           <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-emerald-500" />Mid</span>
@@ -100,7 +118,6 @@ export const TrackMap: React.FC<TrackMapProps> = ({
         className="h-48 w-full select-none"
         onMouseLeave={() => onHoverDist(null)}
       >
-        {/* Base dark track outline */}
         <polyline
           fill="none"
           stroke="#27272a"
@@ -110,7 +127,6 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           points={geom.projected.map((p) => `${p.sx.toFixed(1)},${p.sy.toFixed(1)}`).join(" ")}
         />
 
-        {/* Speed-colored segments */}
         {geom.projected.slice(1).map((p, i) => {
           const prev = geom.projected[i];
           return (
@@ -129,18 +145,31 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           );
         })}
 
-        {/* Start/Finish marker */}
+        {/* Start marker */}
         <circle
           cx={geom.projected[0].sx}
           cy={geom.projected[0].sy}
           r={4.5}
-          fill="#ffffff"
+          fill={isStage ? "#34d399" : "#ffffff"}
           stroke="#09090b"
           strokeWidth={1.5}
         />
 
-        {/* Corner apex markers */}
-        {corners.slice(0, 12).map((c) => {
+        {/* Finish marker for point-to-point stages */}
+        {isStage && endPt && (
+          <rect
+            x={endPt.sx - 4}
+            y={endPt.sy - 4}
+            width={8}
+            height={8}
+            rx={1.5}
+            fill="#f43f5e"
+            stroke="#09090b"
+            strokeWidth={1.5}
+          />
+        )}
+
+        {corners.slice(0, 18).map((c) => {
           const pt = geom.projected.reduce((best, p) =>
             Math.abs(p.d - c.apex_dist_m) < Math.abs(best.d - c.apex_dist_m) ? p : best
           );
@@ -150,12 +179,11 @@ export const TrackMap: React.FC<TrackMapProps> = ({
               className="cursor-pointer"
               onMouseEnter={() => onHoverDist(c.apex_dist_m)}
             >
-              <circle cx={pt.sx} cy={pt.sy} r={2.5} fill="#e4e4e7" opacity={0.85} />
+              <circle cx={pt.sx} cy={pt.sy} r={2.3} fill="#e4e4e7" opacity={0.85} />
             </g>
           );
         })}
 
-        {/* Synchronized live hover dot */}
         {activePoint && (
           <g>
             <circle cx={activePoint.sx} cy={activePoint.sy} r={8} fill="#10b981" opacity={0.25} />
@@ -172,11 +200,22 @@ export const TrackMap: React.FC<TrackMapProps> = ({
       </svg>
 
       {activePoint && (
-        <div className="mt-1 flex items-center justify-between text-[11px] font-mono text-zinc-400">
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400">
           <span>Dist: {Math.round(activePoint.d)}m</span>
           <span className="text-emerald-400">{kphToMph(activePoint.spd)} mph</span>
           <span>G{activePoint.g}</span>
-          <span>ERS {activePoint.ers}%</span>
+          {capabilities?.has_ers ? (
+            <span>ERS {activePoint.ers}%</span>
+          ) : capabilities?.has_abs_tc_channels ? (
+            <span>
+              {(activePoint.abs ?? 0) > 0.01 ? "ABS " : ""}
+              {(activePoint.tc ?? 0) > 0.01 ? "TC" : (activePoint.abs ?? 0) <= 0.01 ? "Clean" : ""}
+            </span>
+          ) : capabilities?.has_elevation && activePoint.z !== undefined ? (
+            <span>Elev {Math.round(activePoint.z)}m</span>
+          ) : (
+            <span>Thr {activePoint.thr}%</span>
+          )}
         </div>
       )}
     </div>

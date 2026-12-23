@@ -57,12 +57,33 @@ interface CoachChatProps {
   isMobileKeyboardOpen?: boolean;
 }
 
-const QUICK_PROMPTS = [
-  "Debrief this session — what went well and what are my top 2 focus areas?",
-  "Compare my selected laps and tell me where I'm leaving the most time on track.",
-  "How are my braking, tyre temps, and lockups looking?",
-  "Based on my current assists and goals, what's a fun next skill drill to try?",
-];
+import { formatSimShortName } from "../../shared/disciplineReferenceData";
+
+function getQuickPrompts(session: SessionDetail | null): string[] {
+  const disc = session?.discipline ?? "formula";
+  if (disc === "gt") {
+    return [
+      "Debrief this GT stint — what went well and my top 2 focus areas?",
+      "Check my ABS/TC intervention %, hot tyre PSI, and brake temps.",
+      "Compare my selected laps for trail braking and corner exit traction.",
+      "What setup tweak (bias, TC, or pressures) should I test next?",
+    ];
+  }
+  if (disc === "rally") {
+    return [
+      "Debrief this stage run — where was my rhythm best and what can I tighten up?",
+      "How do my left-foot braking, handbrake hairpins, and drift slip angles look?",
+      "Analyze my corner entries, elevation changes, and jump control.",
+      "Suggest one fun stage-consistency drill for my next run.",
+    ];
+  }
+  return [
+    "Debrief this session — what went well and what are my top 2 focus areas?",
+    "Compare my selected laps and tell me where I'm leaving the most time.",
+    "How are my braking, tyre temps, and pedal inputs looking?",
+    "Based on my current assists and goals, what's a fun next skill drill to try?",
+  ];
+}
 
 export const CoachChat: React.FC<CoachChatProps> = ({
   messages,
@@ -318,12 +339,13 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       >
         {messages.length === 0 && (
           <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4 text-base text-zinc-300">
-            <p className="font-medium text-emerald-400">Hey! Welcome to the pit wall.</p>
+            <p className="font-medium text-emerald-400">Hey! Welcome to Pit Wall Coach.</p>
             <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
-              I'm your personal F1 race engineer and coach. This is one continuous conversation—I'll
-              remember your driving habits, assists, PBs, and goals as we go. Upload an unmodified
-              SRT file on the left, or ask me anything about track technique, 2026 Active Aero, or
-              your next skill step!
+              I'm your multi-discipline race engineer and coach across Formula, GT/Sportscars,
+              Rally, and more. Upload F1/ACC/AC/AMS2 SRT CSVs, native MoTeC{" "}
+              <code className="text-emerald-300">.ld/.ldx</code> files, EA Sports WRC stage logs, or
+              generic telemetry CSVs on the left—or ask me anything about driving technique, setup,
+              or your next skill step!
             </p>
           </div>
         )}
@@ -460,7 +482,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           isMobileKeyboardOpen ? "hidden lg:flex" : "flex"
         } shrink-0 gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2`}
       >
-        {QUICK_PROMPTS.map((q) => (
+        {getQuickPrompts(activeSession).map((q) => (
           <button
             key={q}
             disabled={sending}
@@ -542,11 +564,11 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               <span className="truncate">
                 Prioritize{" "}
                 <strong className="text-emerald-400">
-                  {activeSession.track_city} ({activeSession.regulation_year})
+                  {activeSession.track_city} ({formatSimShortName(activeSession.sim, activeSession.game_display_name)})
                 </strong>
-                {primaryLapNum !== null && ` · Lap ${primaryLapNum}`}
-                {compareLapNum !== null && ` vs Lap ${compareLapNum}`}
-                <span className="text-zinc-500"> · all sessions searchable</span>
+                {primaryLapNum !== null && ` · ${activeSession.session_format === "stage" ? "Run" : "Lap"} ${primaryLapNum}`}
+                {compareLapNum !== null && ` vs ${activeSession.session_format === "stage" ? "Run" : "Lap"} ${compareLapNum}`}
+                <span className="text-zinc-500"> · all sims searchable</span>
               </span>
             </label>
           </div>

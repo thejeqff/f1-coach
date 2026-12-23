@@ -12,6 +12,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { getGameFolderName } from "../shared/disciplineReferenceData";
 import type {
   ChatMessage,
   DriverProfile,
@@ -30,11 +31,13 @@ import {
   getFolderPermission,
   isFolderSyncSupported,
   loadDirectoryHandle,
+  moveBundleToProcessed,
   pickTelemetryFolder,
   requestFolderPermission,
-  scanFolderForNewTelemetry,
+  scanFolderForSync,
   type DirectoryHandleLike,
   type FolderPermissionState,
+  type TelemetryBundle,
 } from "./folderSync";
 import { TelemetryStudio } from "./components/TelemetryStudio";
 import { CoachChat, type ChatSendError } from "./components/CoachChat";
@@ -68,16 +71,20 @@ interface UploadSummaryNotice {
   uploaded: number;
   upgraded: number;
   skipped: number;
+  moved: number;
   failed: Array<{ name: string; error: string }>;
 }
 
-const VALID_TELEMETRY_EXT_RE = /\.(csv|tsv|txt)$/i;
+const VALID_TELEMETRY_EXT_RE = /\.(csv|tsv|txt|ld)$/i;
+const COMPANION_EXT_RE = /\.ldx$/i;
 const AUTO_SYNC_INTERVAL_MS = 30_000;
 const CHAT_SYNC_INTERVAL_MS = 15_000;
+const AUTO_ORGANIZE_STORAGE_KEY = "pwc-auto-organize";
 
 function parseSrtFileInWorker(
   file: File,
-  onProgress: (progress: ParseProgress) => void
+  onProgress: (progress: ParseProgress) => void,
+  companionFiles?: File[]
 ): Promise<{ payload: ParsedSessionPayload; gzippedFullLaps: GzippedFullLap[] }> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("../telemetry/srtWorker.ts", import.meta.url), {
@@ -102,7 +109,7 @@ function parseSrtFileInWorker(
       reject(new Error(err.message || "Telemetry worker failed"));
     };
 
-    worker.postMessage({ file });
+    worker.postMessage({ file, companionFiles });
   });
 }
 
@@ -150,6 +157,15 @@ export const App: React.FC = () => {
   const folderSyncSupported = isFolderSyncSupported();
   const [folderHandle, setFolderHandle] = useState<DirectoryHandleLike | null>(null);
   const [folderPermission, setFolderPermission] = useState<FolderPermissionState | null>(null);
+  const [folderWritePermission, setFolderWritePermission] = useState<FolderPermissionState | null>(null);
+  const [autoOrganizeEnabled, setAutoOrganizeEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AUTO_ORGANIZE_STORAGE_KEY);
+      return saved === null ? true : saved !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [scanningFolder, setScanningFolder] = useState(false);
   const [lastFolderScanAt, setLastFolderScanAt] = useState<Date | null>(null);
 
@@ -350,48 +366,93 @@ export const App: React.FC = () => {
     loadDirectoryHandle()
       .then(async (saved) => {
         if (!saved) return;
-        const perm = await getFolderPermission(saved);
+        const perm = await getFolderPermission(saved, "read");
+        const wPerm = await getFolderPermission(saved, "readwrite");
         setFolderHandle(saved);
         setFolderPermission(perm);
+        setFolderWritePermission(wPerm);
       })
       .catch(() => {});
   }, [folderSyncSupported]);
 
+  const toggleAutoOrganize = useCallback(() => {
+    setAutoOrganizeEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(AUTO_ORGANIZE_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   const handleSrtFiles = useCallback(
-    async (incoming: FileList | File[], source: UploadSource = "manual") => {
+    async (
+      incoming: FileList | File[],
+      source: UploadSource = "manual",
+      syncBundles?: TelemetryBundle[],
+      rootDirOverride?: DirectoryHandleLike | null
+    ) => {
       if (processingBatchRef.current) return;
 
-      const allFiles = Array.from(incoming).filter((f) => VALID_TELEMETRY_EXT_RE.test(f.name));
-      if (allFiles.length === 0) {
-        if (source === "manual") {
-          setUploadError("Please select one or more .csv telemetry files.");
-        }
-        return;
-      }
-
-      // Deduplicate within the incoming selection itself
-      const seenInBatch = new Set<string>();
-      const uniqueFiles: File[] = [];
+      // Build paired bundles (supports manual multi-select `.ld` + `.ldx` as well as folder auto-sync bundles)
+      let workBundles: Array<{ primaryFile: File; companionFiles: File[]; syncBundle?: TelemetryBundle }> = [];
       let batchInternalDupes = 0;
-      for (const f of allFiles) {
-        const key = f.name.toLowerCase();
-        if (seenInBatch.has(key)) {
-          batchInternalDupes++;
-          continue;
+
+      if (syncBundles && syncBundles.length > 0) {
+        workBundles = syncBundles.map((b) => ({
+          primaryFile: b.primaryFile,
+          companionFiles: b.companionFiles,
+          syncBundle: b,
+        }));
+      } else {
+        const rawList = Array.from(incoming);
+        const companionMap = new Map<string, File[]>();
+        for (const f of rawList) {
+          if (COMPANION_EXT_RE.test(f.name)) {
+            const stem = f.name.replace(/\.ldx$/i, "").toLowerCase();
+            const arr = companionMap.get(stem) ?? [];
+            arr.push(f);
+            companionMap.set(stem, arr);
+          }
         }
-        seenInBatch.add(key);
-        uniqueFiles.push(f);
+        const primaryFiles = rawList.filter((f) => VALID_TELEMETRY_EXT_RE.test(f.name));
+        if (primaryFiles.length === 0) {
+          if (source === "manual") {
+            setUploadError("Please select one or more .csv, .tsv, or .ld (+ optional .ldx) telemetry files.");
+          }
+          return;
+        }
+        const seenInBatch = new Set<string>();
+        for (const f of primaryFiles) {
+          const key = f.name.toLowerCase();
+          if (seenInBatch.has(key)) {
+            batchInternalDupes++;
+            continue;
+          }
+          seenInBatch.add(key);
+          const stem = f.name.replace(/\.ld$/i, "").toLowerCase();
+          const companions = /\.ld$/i.test(f.name) ? companionMap.get(stem) ?? [] : [];
+          workBundles.push({ primaryFile: f, companionFiles: companions });
+        }
       }
 
-      // Fast client-side check: skip only already-upgraded 60 Hz sessions whose file size hasn't grown
-      const toProcess: File[] = [];
+      const toProcess: typeof workBundles = [];
       let preSkipped = batchInternalDupes;
-      for (const f of uniqueFiles) {
+      for (const wb of workBundles) {
+        const f = wb.primaryFile;
         const known = knownFilesMapRef.current.get(f.name.toLowerCase());
         const fileGrew = Boolean(known && known.source_file_size > 0 && f.size > known.source_file_size);
+        const gainedLdx = Boolean(
+          known && /\.ld$/i.test(f.name) && wb.companionFiles.length > (known.companion_count ?? 0)
+        );
         const needs60Hz = !known || known.trace_resolution !== "60hz";
-        if (!known || fileGrew || needs60Hz) {
-          toProcess.push(f);
+        const needsMultiSimUpgrade = Boolean(
+          known && known.has_capabilities === false && !/^f1\d{4}-/i.test(f.name)
+        );
+        if (!known || fileGrew || gainedLdx || needs60Hz || needsMultiSimUpgrade) {
+          toProcess.push(wb);
         } else {
           preSkipped++;
         }
@@ -405,6 +466,7 @@ export const App: React.FC = () => {
             uploaded: 0,
             upgraded: 0,
             skipped: preSkipped,
+            moved: 0,
             failed: [],
           });
         }
@@ -418,13 +480,22 @@ export const App: React.FC = () => {
       let uploadedCount = 0;
       let upgradedCount = 0;
       let skippedCount = preSkipped;
+      let movedCount = 0;
       const failedFiles: Array<{ name: string; error: string }> = [];
       let lastNewOrHealedId: string | null = null;
       let needsActiveReload = false;
 
+      const archiveRoot = rootDirOverride ?? folderHandle;
+      const canArchive =
+        source === "auto-sync" &&
+        autoOrganizeEnabled &&
+        Boolean(archiveRoot) &&
+        (await getFolderPermission(archiveRoot!, "readwrite")) === "granted";
+
       try {
         for (let i = 0; i < toProcess.length; i++) {
-          const file = toProcess[i];
+          const wb = toProcess[i];
+          const file = wb.primaryFile;
           setUploadBatch({
             source,
             currentFileName: file.name,
@@ -438,21 +509,31 @@ export const App: React.FC = () => {
           });
 
           try {
-            const { payload, gzippedFullLaps } = await parseSrtFileInWorker(file, (progress) => {
-              setUploadBatch((prev) => (prev ? { ...prev, progress } : prev));
-            });
+            const { payload, gzippedFullLaps } = await parseSrtFileInWorker(
+              file,
+              (progress) => {
+                setUploadBatch((prev) => (prev ? { ...prev, progress } : prev));
+              },
+              wb.companionFiles
+            );
             payload.source_file_size = file.size;
 
             const res = await api.saveSession(payload);
+            let finalResOk = false;
 
             if (res.skipped || res.status === "duplicate") {
               skippedCount++;
+              finalResOk = true;
               knownFilesMapRef.current.set(file.name.toLowerCase(), {
                 id: res.id,
                 filename: file.name,
+                sim: payload.sim,
+                game_display_name: payload.game_display_name,
                 trace_resolution: "60hz",
                 source_file_size: file.size,
                 total_lap_count: payload.total_lap_count,
+                companion_count: wb.companionFiles.length,
+                has_capabilities: true,
               });
             } else {
               let committed60Hz = false;
@@ -491,13 +572,18 @@ export const App: React.FC = () => {
                 );
                 committed60Hz = uploadRes.committed;
               }
+              finalResOk = committed60Hz;
 
               knownFilesMapRef.current.set(file.name.toLowerCase(), {
                 id: res.id,
                 filename: file.name,
+                sim: payload.sim,
+                game_display_name: payload.game_display_name,
                 trace_resolution: committed60Hz ? "60hz" : "adaptive_650",
                 source_file_size: file.size,
                 total_lap_count: payload.total_lap_count,
+                companion_count: wb.companionFiles.length,
+                has_capabilities: true,
               });
 
               if (res.upgraded) {
@@ -516,6 +602,16 @@ export const App: React.FC = () => {
               setSessions(sessRes.sessions);
               setProfile(profRes.profile);
             }
+
+            if (canArchive && finalResOk && wb.syncBundle && archiveRoot) {
+              try {
+                const gameFolder = getGameFolderName(payload.sim, payload.game_display_name);
+                const moved = await moveBundleToProcessed(archiveRoot, wb.syncBundle, gameFolder);
+                movedCount += moved.movedFiles.length > 0 ? 1 : 0;
+              } catch (moveErr) {
+                console.warn("Could not archive file to Processed/:", moveErr);
+              }
+            }
           } catch (err) {
             failedFiles.push({
               name: file.name,
@@ -524,7 +620,6 @@ export const App: React.FC = () => {
           }
         }
 
-        // Auto-switch Studio to newly uploaded or partial-healed sessions for BOTH manual and auto-sync
         if (lastNewOrHealedId) {
           await loadSessionDetail(lastNewOrHealedId);
           if (source === "manual") setView("studio");
@@ -537,6 +632,7 @@ export const App: React.FC = () => {
           uploaded: uploadedCount,
           upgraded: upgradedCount,
           skipped: skippedCount,
+          moved: movedCount,
           failed: failedFiles,
         });
       } finally {
@@ -544,7 +640,7 @@ export const App: React.FC = () => {
         processingBatchRef.current = false;
       }
     },
-    [loadSessionDetail]
+    [autoOrganizeEnabled, folderHandle, loadSessionDetail]
   );
 
   const scanWatchedFolder = useCallback(
@@ -554,14 +650,44 @@ export const App: React.FC = () => {
 
       setScanningFolder(true);
       try {
-        const perm = await getFolderPermission(target);
+        const perm = await getFolderPermission(target, "read");
+        const wPerm = await getFolderPermission(target, "readwrite");
         setFolderPermission(perm);
+        setFolderWritePermission(wPerm);
         if (perm !== "granted") return;
 
-        const newFiles = await scanFolderForNewTelemetry(target, knownFilesMapRef.current);
+        const { toUpload, readyToArchive } = await scanFolderForSync(target, knownFilesMapRef.current);
         setLastFolderScanAt(new Date());
-        if (newFiles.length > 0) {
-          await handleSrtFiles(newFiles, "auto-sync");
+
+        if (toUpload.length > 0) {
+          await handleSrtFiles([], "auto-sync", toUpload, target);
+        }
+
+        if (autoOrganizeEnabled && wPerm === "granted" && readyToArchive.length > 0) {
+          let archivedCount = 0;
+          for (const bundle of readyToArchive) {
+            try {
+              const sim = bundle.existingKnown?.sim || "other";
+              const display = bundle.existingKnown?.game_display_name;
+              const folderName = getGameFolderName(sim, display);
+              const moved = await moveBundleToProcessed(target, bundle, folderName);
+              if (moved.movedFiles.length > 0) archivedCount++;
+            } catch (moveErr) {
+              console.warn("Could not archive existing file:", moveErr);
+            }
+          }
+          if (archivedCount > 0 && toUpload.length === 0) {
+            setUploadSummary({
+              source: "auto-sync",
+              uploaded: 0,
+              upgraded: 0,
+              skipped: 0,
+              moved: archivedCount,
+              failed: [],
+            });
+          } else if (archivedCount > 0) {
+            setUploadSummary((prev) => (prev ? { ...prev, moved: prev.moved + archivedCount } : prev));
+          }
         }
       } catch (err) {
         console.error("Folder auto-sync scan failed:", err);
@@ -569,18 +695,19 @@ export const App: React.FC = () => {
         setScanningFolder(false);
       }
     },
-    [folderHandle, handleSrtFiles]
+    [autoOrganizeEnabled, folderHandle, handleSrtFiles]
   );
 
   const handleConnectFolder = useCallback(async () => {
     setUploadError(null);
     try {
-      const handle = await pickTelemetryFolder();
+      const handle = await pickTelemetryFolder("readwrite");
+      const wPerm = await getFolderPermission(handle, "readwrite");
       setFolderHandle(handle);
       setFolderPermission("granted");
+      setFolderWritePermission(wPerm);
       await scanWatchedFolder(handle);
     } catch (err) {
-      // User cancelled the directory picker — ignore AbortError
       if (err instanceof DOMException && err.name === "AbortError") return;
       setUploadError(err instanceof Error ? err.message : "Could not access export folder");
     }
@@ -588,9 +715,20 @@ export const App: React.FC = () => {
 
   const handleResumeFolderSync = useCallback(async () => {
     if (!folderHandle) return;
-    const perm = await requestFolderPermission(folderHandle);
-    setFolderPermission(perm);
-    if (perm === "granted") {
+    const perm = await requestFolderPermission(folderHandle, "readwrite");
+    const readPerm = perm === "granted" ? "granted" : await requestFolderPermission(folderHandle, "read");
+    setFolderPermission(readPerm);
+    setFolderWritePermission(perm);
+    if (readPerm === "granted") {
+      await scanWatchedFolder(folderHandle);
+    }
+  }, [folderHandle, scanWatchedFolder]);
+
+  const handleEnableCleanup = useCallback(async () => {
+    if (!folderHandle) return;
+    const wPerm = await requestFolderPermission(folderHandle, "readwrite");
+    setFolderWritePermission(wPerm);
+    if (wPerm === "granted") {
       await scanWatchedFolder(folderHandle);
     }
   }, [folderHandle, scanWatchedFolder]);
@@ -599,6 +737,7 @@ export const App: React.FC = () => {
     await clearDirectoryHandle();
     setFolderHandle(null);
     setFolderPermission(null);
+    setFolderWritePermission(null);
     setLastFolderScanAt(null);
   }, []);
 
@@ -846,9 +985,9 @@ export const App: React.FC = () => {
             <Gauge className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-sm font-bold tracking-tight text-zinc-100">F1 Coach</h1>
+            <h1 className="text-sm font-bold tracking-tight text-zinc-100">Pit Wall Coach</h1>
             <p className="hidden text-[10px] text-zinc-500 sm:block">
-              Telemetry Studio & Personal Race Engineer
+              Multi-Discipline Telemetry Studio & Race Engineer
             </p>
           </div>
         </div>
@@ -875,11 +1014,10 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2">
-          {/* Local Export Folder Auto-Sync Control */}
           {folderSyncSupported && !folderHandle && (
             <button
               onClick={handleConnectFolder}
-              title="Watch your local SRT export folder and auto-upload new telemetry files"
+              title="Watch your telemetry folder across all games, auto-upload new sessions, and organize into Processed/<Game>/"
               className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300 sm:px-3"
             >
               <FolderSync className="h-3.5 w-3.5" />
@@ -912,7 +1050,7 @@ export const App: React.FC = () => {
               title={
                 lastFolderScanAt
                   ? `Watching "${folderHandle.name}" · Last checked ${lastFolderScanAt.toLocaleTimeString()}`
-                  : `Watching "${folderHandle.name}" for new SRT exports`
+                  : `Watching "${folderHandle.name}" for new telemetry files`
               }
               className="inline-flex items-center overflow-hidden rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-300"
             >
@@ -922,6 +1060,25 @@ export const App: React.FC = () => {
                   Sync: {folderHandle.name}
                 </span>
               </span>
+              {folderWritePermission !== "granted" ? (
+                <button
+                  onClick={handleEnableCleanup}
+                  title="Grant write permission so processed files move cleanly into Processed/<Game>/"
+                  className="border-l border-emerald-500/25 px-2 py-1.5 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/15"
+                >
+                  Enable Cleanup
+                </button>
+              ) : (
+                <button
+                  onClick={toggleAutoOrganize}
+                  title="Toggle automatic archiving into Processed/<Game>/ subfolders"
+                  className={`border-l border-emerald-500/25 px-2 py-1.5 text-[10px] font-medium transition hover:bg-emerald-500/20 ${
+                    autoOrganizeEnabled ? "text-emerald-200" : "text-zinc-400"
+                  }`}
+                >
+                  {autoOrganizeEnabled ? "Auto-Clean" : "Clean Off"}
+                </button>
+              )}
               <button
                 disabled={scanningFolder || Boolean(uploadBatch)}
                 onClick={() => scanWatchedFolder()}
@@ -944,7 +1101,7 @@ export const App: React.FC = () => {
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".csv,.tsv,.txt"
+            accept=".csv,.tsv,.txt,.ld,.ldx"
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
@@ -963,7 +1120,7 @@ export const App: React.FC = () => {
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}
-            <span className="hidden sm:inline">Upload SRT</span>
+            <span className="hidden sm:inline">Upload Telemetry</span>
             <span className="sm:hidden">Upload</span>
           </button>
         </div>
@@ -981,12 +1138,12 @@ export const App: React.FC = () => {
               <span className="font-mono text-emerald-200">{uploadBatch.currentFileName}</span>
               {" — "}
               {uploadBatch.progress?.stage === "reading"
-                ? `Streaming locally (${uploadBatch.progress.rowsProcessed.toLocaleString()} rows)`
+                ? `Reading locally (${uploadBatch.progress.rowsProcessed.toLocaleString()} rows/ch)`
                 : uploadBatch.progress?.stage === "compressing"
-                  ? "Compressing full 60 Hz lap traces locally..."
+                  ? "Compressing native-rate telemetry traces locally..."
                   : uploadBatch.progress?.stage === "uploading-60hz"
-                    ? `Uploading 60 Hz laps (${uploadBatch.progress.bytesRead}/${uploadBatch.progress.totalBytes})...`
-                    : "Analyzing corners, pedal overlap & setup..."}
+                    ? `Uploading native-rate laps/runs (${uploadBatch.progress.bytesRead}/${uploadBatch.progress.totalBytes})...`
+                    : "Analyzing corners, channels & setup..."}
             </span>
             <span className="flex items-center gap-3 font-mono">
               {uploadBatch.skippedCount > 0 && (
@@ -1020,10 +1177,15 @@ export const App: React.FC = () => {
               {uploadSummary.uploaded > 0
                 ? `Uploaded ${uploadSummary.uploaded} new session${uploadSummary.uploaded === 1 ? "" : "s"}`
                 : uploadSummary.upgraded > 0
-                  ? `Upgraded ${uploadSummary.upgraded} session${uploadSummary.upgraded === 1 ? "" : "s"} to 60 Hz`
-                  : "No new sessions uploaded"}
+                  ? `Upgraded ${uploadSummary.upgraded} session${uploadSummary.upgraded === 1 ? "" : "s"} to native rate`
+                  : uploadSummary.moved > 0
+                    ? `Organized ${uploadSummary.moved} file${uploadSummary.moved === 1 ? "" : "s"} into Processed/`
+                    : "No new sessions uploaded"}
               {uploadSummary.uploaded > 0 && uploadSummary.upgraded > 0
-                ? ` · Upgraded ${uploadSummary.upgraded} to 60 Hz`
+                ? ` · Upgraded ${uploadSummary.upgraded}`
+                : ""}
+              {(uploadSummary.uploaded > 0 || uploadSummary.upgraded > 0) && uploadSummary.moved > 0
+                ? ` · Moved ${uploadSummary.moved} to Processed/`
                 : ""}
               {uploadSummary.skipped > 0
                 ? ` · Skipped ${uploadSummary.skipped} up-to-date duplicate${uploadSummary.skipped === 1 ? "" : "s"}`

@@ -1,4 +1,4 @@
-import { parseSrtStreamWithFullTraces } from "./srtParser";
+import { parseTelemetryFile } from "./registry";
 import type { ParseProgress } from "./adapter";
 import type { FullLapTrace60Hz, ParsedSessionPayload } from "../shared/types";
 
@@ -9,6 +9,7 @@ export interface GzippedFullLap {
 
 export interface SrtWorkerRequest {
   file: File;
+  companionFiles?: File[];
 }
 
 export type SrtWorkerMessage =
@@ -26,11 +27,9 @@ async function gzipFullLap(lap: FullLapTrace60Hz): Promise<ArrayBuffer> {
 
 self.onmessage = async (event: MessageEvent<SrtWorkerRequest>) => {
   try {
-    const { file } = event.data;
-    const { payload, fullLaps60Hz } = await parseSrtStreamWithFullTraces(
-      file.stream(),
-      file.name,
-      file.size,
+    const { file, companionFiles } = event.data;
+    const { payload, fullLaps60Hz } = await parseTelemetryFile(
+      { file, companionFiles },
       (progress) => {
         if (progress.stage !== "done") {
           self.postMessage({ type: "progress", progress } satisfies SrtWorkerMessage);
@@ -59,7 +58,7 @@ self.onmessage = async (event: MessageEvent<SrtWorkerRequest>) => {
     const msg: SrtWorkerMessage = { type: "result", payload, gzippedFullLaps };
     self.postMessage(msg, { transfer: transferList });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to parse SRT telemetry file";
+    const message = err instanceof Error ? err.message : "Failed to parse telemetry file";
     self.postMessage({ type: "error", message } satisfies SrtWorkerMessage);
   }
 };

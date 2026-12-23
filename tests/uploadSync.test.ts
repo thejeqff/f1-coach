@@ -75,6 +75,7 @@ function createMockTelemetryD1() {
   const laps: Array<Record<string, unknown>> = [];
   let profile = {
     latest_assists_json: "{}",
+    assists_by_sim_json: "{}",
     track_pbs_json: "{}",
   };
 
@@ -133,6 +134,12 @@ function createMockTelemetryD1() {
               track_city,
               track_length_m,
               regulation_year,
+              discipline,
+              car_class,
+              session_format,
+              surface_type,
+              sample_rate_hz,
+              capabilities_json,
               session_type,
               session_confidence,
               session_reason,
@@ -163,6 +170,12 @@ function createMockTelemetryD1() {
               track_city,
               track_length_m,
               regulation_year,
+              discipline,
+              car_class,
+              session_format,
+              surface_type,
+              sample_rate_hz,
+              capabilities_json,
               session_type,
               session_confidence,
               session_reason,
@@ -189,13 +202,21 @@ function createMockTelemetryD1() {
             const [id] = params as [string];
             const s = sessions.get(id);
             if (s) s.trace_resolution = "60hz";
-          } else if (sql.startsWith("UPDATE sessions") && sql.includes("SET car_id = ?")) {
+          } else if (sql.startsWith("UPDATE sessions") && sql.includes("SET sim = ?, game_display_name = ?")) {
             const [
+              sim,
+              game_display_name,
               car_id,
               track_raw,
               track_city,
               track_length_m,
               regulation_year,
+              discipline,
+              car_class,
+              session_format,
+              surface_type,
+              sample_rate_hz,
+              capabilities_json,
               session_type,
               session_confidence,
               session_reason,
@@ -218,11 +239,19 @@ function createMockTelemetryD1() {
             const s = sessions.get(String(id));
             if (s) {
               Object.assign(s, {
+                sim,
+                game_display_name,
                 car_id,
                 track_raw,
                 track_city,
                 track_length_m,
                 regulation_year,
+                discipline,
+                car_class,
+                session_format,
+                surface_type,
+                sample_rate_hz,
+                capabilities_json,
                 session_type,
                 session_confidence,
                 session_reason,
@@ -280,6 +309,7 @@ function createMockTelemetryD1() {
               wheelspin_events,
               corner_metrics_json,
               input_metrics_json,
+              discipline_metrics_json,
             ] = params;
             laps.push({
               id,
@@ -307,6 +337,7 @@ function createMockTelemetryD1() {
               wheelspin_events,
               corner_metrics_json,
               input_metrics_json,
+              discipline_metrics_json,
             });
           } else if (sql.startsWith("DELETE FROM laps WHERE session_id = ?")) {
             const [sid] = params as [string];
@@ -318,7 +349,8 @@ function createMockTelemetryD1() {
           } else if (sql.startsWith("UPDATE driver_profile")) {
             profile = {
               latest_assists_json: String(params[0]),
-              track_pbs_json: String(params[1]),
+              assists_by_sim_json: String(params[1]),
+              track_pbs_json: String(params[2]),
             };
           }
           return { success: true };

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { ArrowUpDown, Calendar, Pencil, Search, Trash2, X } from "lucide-react";
+import { formatSimShortName } from "../../shared/disciplineReferenceData";
 import type { SessionListItem } from "../../shared/types";
 import { formatLapTime } from "../api";
 
@@ -13,13 +14,14 @@ interface SessionBrowserProps {
 }
 
 type SortKey = "date" | "best_lap" | "track";
-type TypeFilter = "ALL" | "GP" | "SPRINT" | "QUALI" | "FP" | "TIME TRIAL";
+type TypeFilter = "ALL" | "GP" | "RACE" | "SPRINT" | "QUALI" | "FP" | "STAGE" | "TIME TRIAL";
 
 function matchesTypeFilter(sessionType: string, filter: TypeFilter): boolean {
   if (filter === "ALL") return true;
   const st = sessionType.toUpperCase();
   if (filter === "QUALI") return st === "Q" || st.startsWith("Q") || st.startsWith("SQ");
-  if (filter === "FP") return st.startsWith("FP");
+  if (filter === "FP") return st.startsWith("FP") || st === "PRACTICE";
+  if (filter === "TIME TRIAL") return st === "TIME TRIAL" || st === "TIME_TRIAL";
   return st === filter;
 }
 
@@ -32,29 +34,44 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   onClose,
 }) => {
   const [query, setQuery] = useState("");
+  const [simFilter, setSimFilter] = useState<string>("ALL");
+  const [discFilter, setDiscFilter] = useState<string>("ALL");
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("ALL");
   const [trackFilter, setTrackFilter] = useState<string>("ALL");
-  const [yearFilter, setYearFilter] = useState<string>("ALL");
   const [sortBy, setSortBy] = useState<SortKey>("date");
+
+  const uniqueSims = useMemo(
+    () =>
+      [...new Map(sessions.map((s) => [s.sim, formatSimShortName(s.sim, s.game_display_name)])).entries()].sort(
+        (a, b) => a[1].localeCompare(b[1])
+      ),
+    [sessions]
+  );
+
+  const uniqueDisciplines = useMemo(
+    () => [...new Set(sessions.map((s) => s.discipline || "formula"))].sort(),
+    [sessions]
+  );
 
   const uniqueTracks = useMemo(
     () => [...new Set(sessions.map((s) => s.track_city).filter(Boolean))].sort(),
     [sessions]
   );
 
-  const uniqueYears = useMemo(
-    () => [...new Set(sessions.map((s) => s.regulation_year))].sort().reverse(),
-    [sessions]
-  );
-
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = sessions.filter((s) => {
+      if (simFilter !== "ALL" && s.sim !== simFilter) return false;
+      if (discFilter !== "ALL" && (s.discipline || "formula") !== discFilter) return false;
       if (!matchesTypeFilter(s.session_type, typeFilter)) return false;
       if (trackFilter !== "ALL" && s.track_city !== trackFilter) return false;
-      if (yearFilter !== "ALL" && s.regulation_year !== yearFilter) return false;
       if (!q) return true;
       const haystack = [
+        s.sim,
+        s.game_display_name,
+        s.discipline ?? "",
+        s.car_class ?? "",
+        s.surface_type ?? "",
         s.track_city,
         s.track_raw,
         s.car_id,
@@ -80,18 +97,17 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
       }
       return b.recorded_at.localeCompare(a.recorded_at) || b.created_at.localeCompare(a.created_at);
     });
-  }, [sessions, query, typeFilter, trackFilter, yearFilter, sortBy]);
+  }, [sessions, query, simFilter, discFilter, typeFilter, trackFilter, sortBy]);
 
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3 shadow-lg">
-      {/* Search + Sort + Close */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[180px] flex-1">
+        <div className="relative min-w-[160px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search track, car, filename, notes..."
+            placeholder="Search track, stage, game, car, class..."
             className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-7 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
           />
           {query && (
@@ -105,6 +121,32 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
           )}
         </div>
 
+        {uniqueSims.length > 1 && (
+          <select
+            value={simFilter}
+            onChange={(e) => setSimFilter(e.target.value)}
+            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500 focus:outline-none"
+          >
+            <option value="ALL">All Games</option>
+            {uniqueSims.map(([sim, label]) => (
+              <option key={sim} value={sim}>{label}</option>
+            ))}
+          </select>
+        )}
+
+        {uniqueDisciplines.length > 1 && (
+          <select
+            value={discFilter}
+            onChange={(e) => setDiscFilter(e.target.value)}
+            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500 focus:outline-none"
+          >
+            <option value="ALL">All Disciplines</option>
+            {uniqueDisciplines.map((d) => (
+              <option key={d} value={d} className="capitalize">{d}</option>
+            ))}
+          </select>
+        )}
+
         <select
           value={trackFilter}
           onChange={(e) => setTrackFilter(e.target.value)}
@@ -112,26 +154,9 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
         >
           <option value="ALL">All Tracks ({uniqueTracks.length})</option>
           {uniqueTracks.map((t) => (
-            <option key={t} value={t}>
-              {t}
-            </option>
+            <option key={t} value={t}>{t}</option>
           ))}
         </select>
-
-        {uniqueYears.length > 1 && (
-          <select
-            value={yearFilter}
-            onChange={(e) => setYearFilter(e.target.value)}
-            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500 focus:outline-none"
-          >
-            <option value="ALL">All Regs</option>
-            {uniqueYears.map((y) => (
-              <option key={y} value={y}>
-                {y}
-              </option>
-            ))}
-          </select>
-        )}
 
         <button
           type="button"
@@ -142,7 +167,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
           className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
         >
           <ArrowUpDown className="h-3 w-3 text-emerald-400" />
-          <span>{sortBy === "date" ? "Newest" : sortBy === "best_lap" ? "Best Lap" : "Track"}</span>
+          <span>{sortBy === "date" ? "Newest" : sortBy === "best_lap" ? "Best" : "Track"}</span>
         </button>
 
         <button
@@ -155,10 +180,9 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
         </button>
       </div>
 
-      {/* Type Filter Chips */}
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1">
-          {(["ALL", "GP", "SPRINT", "QUALI", "FP", "TIME TRIAL"] as TypeFilter[]).map((tf) => (
+          {(["ALL", "GP", "RACE", "SPRINT", "QUALI", "FP", "STAGE", "TIME TRIAL"] as TypeFilter[]).map((tf) => (
             <button
               key={tf}
               type="button"
@@ -178,7 +202,6 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
         </span>
       </div>
 
-      {/* Session List */}
       <div className="mt-2.5 max-h-64 space-y-1.5 overflow-y-auto pr-1">
         {filtered.length === 0 ? (
           <div className="rounded-lg border border-dashed border-zinc-800 py-6 text-center text-xs text-zinc-500">
@@ -187,6 +210,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
         ) : (
           filtered.map((s) => {
             const isActive = s.id === activeSessionId;
+            const simShort = formatSimShortName(s.sim, s.game_display_name);
             return (
               <div
                 key={s.id}
@@ -203,15 +227,20 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-xs font-semibold text-zinc-100">{s.track_city}</span>
-                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                      {simShort}
+                    </span>
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-200">
                       {s.session_type}
                     </span>
-                    <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                      {s.regulation_year}
-                    </span>
+                    {s.car_class && (
+                      <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300">
+                        {s.car_class}
+                      </span>
+                    )}
                     {s.trace_resolution === "60hz" && (
                       <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
-                        60 Hz
+                        {s.sample_rate_hz ? `${Math.round(s.sample_rate_hz)} Hz` : "60 Hz"}
                       </span>
                     )}
                     {s.user_notes && (

@@ -1,0 +1,61 @@
+# Multi-Discipline Telemetry Setup — Pit Wall Coach
+
+Pit Wall Coach supports **one single watched telemetry folder**. Drop exports from any game into that folder—the app auto-detects the format from each file's header/magic bytes, uploads new or upgraded sessions, and automatically organizes processed files into `Processed/<Game>/` subfolders.
+
+> **Are previously processed files safe to delete?**
+> Yes—once a file finishes uploading at full rate (`60hz` / native rate) and is moved into `Processed/<Game>/`, Pit Wall Coach stores the session summary, lap metrics, corner diagnostics, and full-rate compressed traces in Cloudflare D1 + R2. The only reason to keep raw originals is if you ever want to re-parse unmodeled raw channels (e.g., `exhaust_temp`, `force_feedback`) or analyze them in external software like MoTeC i2.
+
+---
+
+## 1. EA Sports F1 (F1 24 / 25 / 26 / 27+)
+
+1. Open **Sim Racing Telemetry (SRT)** and record your session as usual.
+2. Export CSV files (`F12026-<timestamp>.csv`, `F12027-<timestamp>.csv`, etc.) directly into your watched sync folder.
+3. Pit Wall Coach detects `F1YYYY-<epoch>.csv` automatically, applies the right regulation guide (including Active Aero & Overtake for 2026+), and discovers any new future-season columns automatically.
+
+---
+
+## 2. Assetto Corsa Competizione (ACC)
+
+You have **two** fully supported options:
+
+### Option A — Sim Racing Telemetry (SRT) `.csv` (Easiest)
+- Export ACC sessions from SRT (`ACC-<timestamp>.csv`) straight into your watched sync folder.
+- Pit Wall Coach parses the full 143-column ACC SRT schema: inverted clutch polarity, negated longitudinal G, hot tyre pressures (Pa → PSI), core tyre temps, brake temps, suspension travel (m → mm), ABS/TC interventions, setup parameters (`TC`, `TC Cut`, `ABS`, `Engine Map`, `Brake Bias`, brake pad compounds), 5-zone damage events, and auto-discovered channels (`turbo`, `water_temp`, etc.).
+
+### Option B — Native MoTeC `.ld` + `.ldx` (Zero extra software!)
+1. In ACC **Setup → Electronics**, set **Telemetry Laps** > 0 (e.g., 20).
+2. ACC writes paired `.ld` + `.ldx` files to:
+   `%USERPROFILE%\Documents\Assetto Corsa Competizione\MoTeC\`
+3. To auto-sync them into your single Pit Wall Coach folder without copying, run an optional Windows directory junction (Administrator CMD or standard PowerShell):
+   ```cmd
+   mklink /J "C:\YourSyncFolder\ACC_MoTeC" "%USERPROFILE%\Documents\Assetto Corsa Competizione\MoTeC"
+   ```
+   Pit Wall Coach scans subfolders recursively, pairs matching `.ld` + `.ldx` files automatically, and moves both files together into `Processed\ACC\` after upload! *(If an `.ld` file is uploaded before its `.ldx` exists, re-syncing later automatically upgrades the session with lap beacons.)*
+
+---
+
+## 3. EA Sports WRC
+
+EA Sports WRC does not write `.csv` or `.ld` files directly—instead, it broadcasts official UDP telemetry packets. Pit Wall Coach includes a zero-dependency Node.js recorder (`tools/wrc-udp-recorder.mjs`).
+
+1. **One-time config setup** (writes `%USERPROFILE%\Documents\My Games\WRC\telemetry\config.json` on UDP port `20777`):
+   ```bash
+   node tools/wrc-udp-recorder.mjs --setup-wrc
+   ```
+2. **Record stages directly into your sync folder:**
+   ```bash
+   node tools/wrc-udp-recorder.mjs --out "C:\YourSyncFolder" --stage "Col de Turini" --car "Toyota GR Yaris Rally1" --class Rally1 --surface mixed
+   ```
+   *(All metadata flags like `--stage`, `--car`, `--class`, and `--surface` are optional—you can leave them blank and edit the session inside Pit Wall Coach or let stage-length hints auto-tag known stages.)*
+3. Each completed stage or restart automatically saves atomically as `WRC-<stage>-<timestamp>.csv` with `# sim=ea_wrc` metadata headers.
+
+> **Honest channel note:** EA Sports WRC UDP packets do **not** emit tyre temperatures, tyre pressures, or tyre wear. Pit Wall Coach flags those capabilities as unavailable so the AI coach never fabricates tyre temps for WRC runs.
+
+---
+
+## 4. Other & Future Sims (LMU, rF2, AC, AMS2, iRacing, etc.)
+
+- **Le Mans Ultimate / rFactor 2 / AC (ACTI) / RBR (NGP) / iRacing (Mu):** Drop native MoTeC `.ld` (+ `.ldx`) pairs directly into the sync folder.
+- **AMS2 / Assetto Corsa / Assetto Corsa EVO / PCARS 2 / Future SRT games:** Export TSV `.csv` from SRT. Unknown prefixes and unseen channels are automatically discovered and plotted!
+- **MoTeC i2 CSV / Telemetry Tool / SimHub / Custom CSV:** Export `.csv` or `.tsv` with Speed, Time/Distance, Throttle, and Brake columns. Pit Wall Coach auto-detects delimiters, units (`m/s`, `mph`, `km/h`, `bar`/`kPa`/`Pa` → `PSI`), clutch polarity, and extra dynamic channels on the fly.

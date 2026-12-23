@@ -1,14 +1,22 @@
 import { Hono } from "hono";
-import type {
-  KnownTelemetryFile,
-  LapInputMetrics,
-  LapSummary,
-  LapTraceBundle,
-  ParsedSessionPayload,
-  SessionDetail,
-  SessionListItem,
-  SessionPatch,
-  TraceResolution,
+import { formatSimShortName } from "../../shared/disciplineReferenceData";
+import {
+  inferSessionCapabilities,
+  type KnownTelemetryFile,
+  type LapDisciplineMetrics,
+  type LapInputMetrics,
+  type LapSummary,
+  type LapTraceBundle,
+  type ParsedSessionPayload,
+  type RacingDiscipline,
+  type SessionCapabilities,
+  type SessionDetail,
+  type SessionFormat,
+  type SessionListItem,
+  type SessionPatch,
+  type SurfaceType,
+  type TrackPbEntry,
+  type TraceResolution,
 } from "../../shared/types";
 import {
   deleteAllSessionTraces,
@@ -19,14 +27,14 @@ import {
 
 export const telemetryRoutes = new Hono<{ Bindings: Env }>();
 
-function parseInputMetrics(raw: unknown): LapInputMetrics | undefined {
+function parseJsonObject<T>(raw: unknown): T | undefined {
   if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(String(raw)) as Partial<LapInputMetrics>;
-    if (!parsed || typeof parsed !== "object" || Object.keys(parsed).length === 0) {
+    const parsed = JSON.parse(String(raw)) as T;
+    if (!parsed || typeof parsed !== "object" || Object.keys(parsed as object).length === 0) {
       return undefined;
     }
-    return parsed as LapInputMetrics;
+    return parsed;
   } catch {
     return undefined;
   }
@@ -34,6 +42,16 @@ function parseInputMetrics(raw: unknown): LapInputMetrics | undefined {
 
 function normalizeResolution(raw: unknown): TraceResolution {
   return String(raw || "") === "60hz" ? "60hz" : "adaptive_650";
+}
+
+function hydrateSessionCapabilities(row: Record<string, unknown>): SessionCapabilities {
+  const parsedCaps = parseJsonObject<Partial<SessionCapabilities>>(row.capabilities_json);
+  return inferSessionCapabilities({
+    sim: String(row.sim || "ea_f1"),
+    discipline: row.discipline ? String(row.discipline) : undefined,
+    regulation_year: row.regulation_year ? String(row.regulation_year) : undefined,
+    capabilities: parsedCaps,
+  });
 }
 
 function buildLapInsertStatements(db: D1Database, sessionId: string, laps: LapSummary[]) {
@@ -45,8 +63,9 @@ function buildLapInsertStatements(db: D1Database, sessionId: string, laps: LapSu
           coverage_pct, compound, tyre_age, fuel_start_kg, fuel_end_kg,
           wear_fl_pct, wear_fr_pct, wear_rl_pct, wear_rr_pct, max_speed_kph,
           avg_tyre_temp_c, max_tyre_temp_c, ers_end_pct, pos_end,
-          lockup_events, wheelspin_events, corner_metrics_json, input_metrics_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          lockup_events, wheelspin_events, corner_metrics_json, input_metrics_json,
+          discipline_metrics_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         crypto.randomUUID(),
@@ -73,7 +92,8 @@ function buildLapInsertStatements(db: D1Database, sessionId: string, laps: LapSu
         l.lockup_events,
         l.wheelspin_events,
         JSON.stringify(l.corner_metrics ?? []),
-        JSON.stringify(l.input_metrics ?? {})
+        JSON.stringify(l.input_metrics ?? {}),
+        JSON.stringify(l.discipline_metrics ?? {})
       )
   );
 }
@@ -81,43 +101,84 @@ function buildLapInsertStatements(db: D1Database, sessionId: string, laps: LapSu
 telemetryRoutes.get("/", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT id, sim, game_display_name, filename, car_id, track_raw, track_city,
-            track_length_m, regulation_year, session_type, game_mode_label,
-            recorded_at, weather, track_temp_c, air_temp_c, best_lap_s,
-            valid_lap_count, total_lap_count, user_notes, trace_resolution,
-            source_file_size, created_at
+            track_length_m, regulation_year, discipline, car_class, session_format,
+            surface_type, sample_rate_hz, capabilities_json, session_type,
+            game_mode_label, recorded_at, weather, track_temp_c, air_temp_c,
+            best_lap_s, valid_lap_count, total_lap_count, user_notes,
+            trace_resolution, source_file_size, created_at
      FROM sessions
      ORDER BY recorded_at DESC, created_at DESC
      LIMIT 1000`
-  ).all<SessionListItem>();
+  ).all<Record<string, unknown>>();
 
-  return c.json({
-    sessions: results.map((r) => ({
-      ...r,
-      trace_resolution: normalizeResolution(r.trace_resolution),
-      source_file_size: Number(r.source_file_size || 0),
-    })),
-  });
+  const sessions: SessionListItem[] = results.map((r) => ({
+    id: String(r.id),
+    sim: String(r.sim || "ea_f1"),
+    game_display_name: String(r.game_display_name || "EA Sports F1"),
+    filename: String(r.filename),
+    car_id: String(r.car_id),
+    track_raw: String(r.track_raw),
+    track_city: String(r.track_city),
+    track_length_m: Number(r.track_length_m),
+    regulation_year: String(r.regulation_year),
+    discipline: (r.discipline ? String(r.discipline) : r.sim === "ea_f1" ? "formula" : "other") as RacingDiscipline,
+    car_class: r.car_class ? String(r.car_class) : undefined,
+    session_format: (String(r.session_format || "") === "stage" ? "stage" : "circuit") as SessionFormat,
+    surface_type: (r.surface_type ? String(r.surface_type) : "tarmac") as SurfaceType,
+    sample_rate_hz: Number(r.sample_rate_hz || 60),
+    capabilities: hydrateSessionCapabilities(r),
+    session_type: String(r.session_type),
+    game_mode_label: String(r.game_mode_label || ""),
+    recorded_at: String(r.recorded_at),
+    weather: String(r.weather || ""),
+    track_temp_c: Number(r.track_temp_c || 0),
+    air_temp_c: Number(r.air_temp_c || 0),
+    best_lap_s: r.best_lap_s !== null && r.best_lap_s !== undefined ? Number(r.best_lap_s) : null,
+    valid_lap_count: Number(r.valid_lap_count || 0),
+    total_lap_count: Number(r.total_lap_count || 0),
+    user_notes: String(r.user_notes || ""),
+    trace_resolution: normalizeResolution(r.trace_resolution),
+    source_file_size: Number(r.source_file_size || 0),
+    created_at: String(r.created_at),
+  }));
+
+  return c.json({ sessions });
 });
 
 telemetryRoutes.get("/filenames", async (c) => {
   const { results } = await c.env.DB.prepare(
-    `SELECT id, filename, trace_resolution, source_file_size, total_lap_count
+    `SELECT id, filename, sim, game_display_name, session_reason,
+            capabilities_json, trace_resolution, source_file_size, total_lap_count
      FROM sessions`
   ).all<{
     id: string;
     filename: string;
+    sim?: string;
+    game_display_name?: string;
+    session_reason?: string;
+    capabilities_json?: string | null;
     trace_resolution?: string;
     source_file_size?: number;
     total_lap_count?: number;
   }>();
 
-  const files: KnownTelemetryFile[] = results.map((r) => ({
-    id: String(r.id),
-    filename: String(r.filename),
-    trace_resolution: normalizeResolution(r.trace_resolution),
-    source_file_size: Number(r.source_file_size || 0),
-    total_lap_count: Number(r.total_lap_count || 0),
-  }));
+  const files: KnownTelemetryFile[] = results.map((r) => {
+    const reason = String(r.session_reason || "");
+    const isMotec = String(r.filename).toLowerCase().endsWith(".ld");
+    const hasLdx = isMotec && reason.includes("+ .ldx");
+    const hasCapabilities = Boolean(r.capabilities_json && String(r.capabilities_json).trim().length > 2);
+    return {
+      id: String(r.id),
+      filename: String(r.filename),
+      sim: r.sim ? String(r.sim) : undefined,
+      game_display_name: r.game_display_name ? String(r.game_display_name) : undefined,
+      trace_resolution: normalizeResolution(r.trace_resolution),
+      source_file_size: Number(r.source_file_size || 0),
+      total_lap_count: Number(r.total_lap_count || 0),
+      has_capabilities: hasCapabilities,
+      ...(isMotec ? { companion_count: hasLdx ? 1 : 0 } : {}),
+    };
+  });
 
   return c.json({ filenames: files.map((f) => f.filename), files });
 });
@@ -160,7 +221,8 @@ telemetryRoutes.get("/:id", async (c) => {
     lockup_events: Number(l.lockup_events),
     wheelspin_events: Number(l.wheelspin_events),
     corner_metrics: JSON.parse(String(l.corner_metrics_json || "[]")),
-    input_metrics: parseInputMetrics(l.input_metrics_json),
+    input_metrics: parseJsonObject<LapInputMetrics>(l.input_metrics_json),
+    discipline_metrics: parseJsonObject<LapDisciplineMetrics>(l.discipline_metrics_json),
   }));
 
   let traces: LapTraceBundle[] = [];
@@ -171,14 +233,20 @@ telemetryRoutes.get("/:id", async (c) => {
 
   const detail: SessionDetail = {
     id: String(row.id),
-    sim: String(row.sim),
-    game_display_name: String(row.game_display_name),
+    sim: String(row.sim || "ea_f1"),
+    game_display_name: String(row.game_display_name || "EA Sports F1"),
     filename: String(row.filename),
     car_id: String(row.car_id),
     track_raw: String(row.track_raw),
     track_city: String(row.track_city),
     track_length_m: Number(row.track_length_m),
-    regulation_year: String(row.regulation_year) as SessionDetail["regulation_year"],
+    regulation_year: String(row.regulation_year),
+    discipline: (row.discipline ? String(row.discipline) : row.sim === "ea_f1" ? "formula" : "other") as RacingDiscipline,
+    car_class: row.car_class ? String(row.car_class) : undefined,
+    session_format: (String(row.session_format || "") === "stage" ? "stage" : "circuit") as SessionFormat,
+    surface_type: (row.surface_type ? String(row.surface_type) : "tarmac") as SurfaceType,
+    sample_rate_hz: Number(row.sample_rate_hz || 60),
+    capabilities: hydrateSessionCapabilities(row),
     session_type: String(row.session_type),
     session_confidence: String(row.session_confidence),
     session_reason: String(row.session_reason),
@@ -206,22 +274,41 @@ telemetryRoutes.get("/:id", async (c) => {
   return c.json({ session: detail });
 });
 
+export function buildPbKey(payload: {
+  sim?: string;
+  game_display_name?: string;
+  track_city: string;
+  regulation_year: string;
+  car_class?: string;
+}): string {
+  const sim = (payload.sim || "ea_f1").toLowerCase();
+  if (sim === "ea_f1") {
+    return `${payload.track_city} (${payload.regulation_year})`;
+  }
+  const simShort = formatSimShortName(sim, payload.game_display_name);
+  const classSuffix = payload.car_class ? ` (${payload.car_class})` : "";
+  return `${simShort} · ${payload.track_city}${classSuffix}`;
+}
+
 async function updateProfileStats(
   db: D1Database,
   payload: ParsedSessionPayload,
   sessionId: string
 ) {
   const profileRow = await db
-    .prepare("SELECT latest_assists_json, track_pbs_json FROM driver_profile WHERE id = 1")
-    .first<{ latest_assists_json: string; track_pbs_json: string }>();
+    .prepare(
+      "SELECT latest_assists_json, assists_by_sim_json, track_pbs_json FROM driver_profile WHERE id = 1"
+    )
+    .first<{
+      latest_assists_json: string;
+      assists_by_sim_json?: string;
+      track_pbs_json: string;
+    }>();
 
   if (!profileRow) return;
 
-  const pbs = JSON.parse(profileRow.track_pbs_json || "{}") as Record<
-    string,
-    { lap_time_s: number; car_id: string; regulation_year: string; session_id: string; date: string }
-  >;
-  const pbKey = `${payload.track_city} (${payload.regulation_year})`;
+  const pbs = JSON.parse(profileRow.track_pbs_json || "{}") as Record<string, TrackPbEntry>;
+  const pbKey = buildPbKey(payload);
   if (
     payload.best_lap_s !== null &&
     (!pbs[pbKey] || payload.best_lap_s < pbs[pbKey].lap_time_s)
@@ -232,21 +319,38 @@ async function updateProfileStats(
       regulation_year: payload.regulation_year,
       session_id: sessionId,
       date: payload.recorded_at,
+      sim: payload.sim || "ea_f1",
+      discipline: payload.discipline || "formula",
+      ...(payload.car_class ? { car_class: payload.car_class } : {}),
     };
   }
+
+  const assistsBySim = JSON.parse(profileRow.assists_by_sim_json || "{}") as Record<
+    string,
+    Record<string, string>
+  >;
+  const simKey = (payload.sim || "ea_f1").toLowerCase();
+  const hasAssists = payload.assists && Object.keys(payload.assists).length > 0;
+  if (hasAssists) {
+    assistsBySim[simKey] = payload.assists;
+  }
+
+  const nextLatestAssists =
+    hasAssists && simKey === "ea_f1"
+      ? payload.assists
+      : hasAssists && Object.keys(JSON.parse(profileRow.latest_assists_json || "{}")).length === 0
+        ? payload.assists
+        : JSON.parse(profileRow.latest_assists_json || "{}");
 
   await db
     .prepare(
       `UPDATE driver_profile
-       SET latest_assists_json = ?, track_pbs_json = ?, updated_at = datetime('now')
+       SET latest_assists_json = ?, assists_by_sim_json = ?, track_pbs_json = ?, updated_at = datetime('now')
        WHERE id = 1`
     )
     .bind(
-      JSON.stringify(
-        payload.assists && Object.keys(payload.assists).length > 0
-          ? payload.assists
-          : JSON.parse(profileRow.latest_assists_json || "{}")
-      ),
+      JSON.stringify(nextLatestAssists),
+      JSON.stringify(assistsBySim),
       JSON.stringify(pbs)
     )
     .run();
@@ -258,13 +362,25 @@ telemetryRoutes.post("/", async (c) => {
     return c.json({ error: "Invalid telemetry payload" }, 400);
   }
 
+  const sim = payload.sim || "ea_f1";
+  const discipline: RacingDiscipline = payload.discipline || (sim === "ea_f1" ? "formula" : "other");
+  const sessionFormat: SessionFormat = payload.session_format || "circuit";
+  const surfaceType: SurfaceType = payload.surface_type || "tarmac";
+  const sampleRateHz = Number(payload.sample_rate_hz || 60);
+  const capabilities = inferSessionCapabilities({
+    sim,
+    discipline,
+    regulation_year: payload.regulation_year,
+    capabilities: payload.capabilities,
+  });
   const incomingFileSize = Math.max(0, Math.round(Number(payload.source_file_size || 0)));
 
-  // Look up matching session by filename + recording timestamp (or track city fallback for legacy/renamed timestamps)
   const existing = await c.env.DB.prepare(
-    `SELECT id, filename, trace_resolution, source_file_size, total_lap_count,
+    `SELECT id, filename, sim, game_display_name, capabilities_json,
+            trace_resolution, source_file_size, total_lap_count,
             user_notes, session_confidence, session_reason, session_type,
-            track_city, car_id, regulation_year, r2_trace_key
+            track_city, car_id, regulation_year, discipline, car_class,
+            session_format, surface_type, r2_trace_key
      FROM sessions
      WHERE LOWER(filename) = LOWER(?)
        AND (
@@ -275,21 +391,7 @@ telemetryRoutes.post("/", async (c) => {
      LIMIT 1`
   )
     .bind(payload.filename, payload.recorded_at, payload.track_city)
-    .first<{
-      id: string;
-      filename: string;
-      trace_resolution?: string;
-      source_file_size?: number;
-      total_lap_count?: number;
-      user_notes?: string;
-      session_confidence?: string;
-      session_reason?: string;
-      session_type?: string;
-      track_city?: string;
-      car_id?: string;
-      regulation_year?: string;
-      r2_trace_key?: string;
-    }>();
+    .first<Record<string, unknown>>();
 
   if (existing) {
     const existingRes = normalizeResolution(existing.trace_resolution);
@@ -297,7 +399,16 @@ telemetryRoutes.post("/", async (c) => {
     const existingLaps = Number(existing.total_lap_count || 0);
     const gainedLaps = payload.total_lap_count > existingLaps;
     const fileGrew = incomingFileSize > 0 && incomingFileSize > existingSize;
-    const needsUpgrade = existingRes !== "60hz" || gainedLaps || fileGrew;
+    const gainedLdx =
+      String(existing.session_reason || "").includes("(no .ldx)") &&
+      String(payload.session_reason || "").includes("+ .ldx");
+    const existingHasCaps = Boolean(
+      existing.capabilities_json && String(existing.capabilities_json).trim().length > 2
+    );
+    const simChanged = String(existing.sim || "ea_f1") !== sim;
+    const legacyNonF1Reparse = !existingHasCaps && sim !== "ea_f1";
+    const needsUpgrade =
+      existingRes !== "60hz" || gainedLaps || fileGrew || gainedLdx || simChanged || legacyNonF1Reparse;
 
     if (!needsUpgrade) {
       console.log(
@@ -310,9 +421,8 @@ telemetryRoutes.post("/", async (c) => {
       return c.json({ id: existing.id, status: "duplicate", skipped: true }, 200);
     }
 
-    // In-place upgrade: preserve id, user_notes, created_at, and manual session metadata edits
-    const sessionId = existing.id;
-    const r2Key = existing.r2_trace_key || `traces/${sessionId}.json`;
+    const sessionId = String(existing.id);
+    const r2Key = String(existing.r2_trace_key || `traces/${sessionId}.json`);
     const isManual = existing.session_confidence === "manual";
     const keptSessionType = isManual ? String(existing.session_type || payload.session_type) : payload.session_type;
     const keptConfidence = isManual ? "manual" : payload.session_confidence;
@@ -325,22 +435,32 @@ telemetryRoutes.post("/", async (c) => {
 
     await c.env.DB.prepare(
       `UPDATE sessions
-       SET car_id = ?, track_raw = ?, track_city = ?, track_length_m = ?,
-           regulation_year = ?, session_type = ?, session_confidence = ?,
-           session_reason = ?, game_mode_label = ?, weather = ?,
-           track_temp_c = ?, air_temp_c = ?, best_lap_s = ?,
-           valid_lap_count = ?, total_lap_count = ?,
+       SET sim = ?, game_display_name = ?,
+           car_id = ?, track_raw = ?, track_city = ?, track_length_m = ?,
+           regulation_year = ?, discipline = ?, car_class = ?, session_format = ?,
+           surface_type = ?, sample_rate_hz = ?, capabilities_json = ?,
+           session_type = ?, session_confidence = ?, session_reason = ?,
+           game_mode_label = ?, weather = ?, track_temp_c = ?, air_temp_c = ?,
+           best_lap_s = ?, valid_lap_count = ?, total_lap_count = ?,
            constant_groups_json = ?, assists_json = ?, setup_json = ?,
            events_json = ?, preamble_text = ?, r2_trace_key = ?,
            trace_resolution = 'adaptive_650', source_file_size = ?
        WHERE id = ?`
     )
       .bind(
+        sim,
+        payload.game_display_name || "EA Sports F1",
         keptCarId,
         payload.track_raw,
         keptTrackCity,
         payload.track_length_m,
         keptRegYear,
+        discipline,
+        payload.car_class || null,
+        sessionFormat,
+        surfaceType,
+        sampleRateHz,
+        JSON.stringify(capabilities),
         keptSessionType,
         keptConfidence,
         keptReason,
@@ -371,22 +491,13 @@ telemetryRoutes.post("/", async (c) => {
       c.env.DB,
       {
         ...payload,
+        sim,
+        discipline,
         track_city: keptTrackCity,
         car_id: keptCarId,
-        regulation_year: keptRegYear as ParsedSessionPayload["regulation_year"],
+        regulation_year: keptRegYear,
       },
       sessionId
-    );
-
-    console.log(
-      JSON.stringify({
-        event: "session_upgraded",
-        sessionId,
-        filename: payload.filename,
-        gainedLaps,
-        previousRes: existingRes,
-        laps: payload.laps.length,
-      })
     );
 
     return c.json({ id: sessionId, status: "upgraded", upgraded: true, gained_laps: gainedLaps }, 200);
@@ -395,30 +506,35 @@ telemetryRoutes.post("/", async (c) => {
   const sessionId = crypto.randomUUID();
   const r2Key = `traces/${sessionId}.json`;
 
-  // Store gzip-compressed downsampled trace arrays in R2 for fast Studio charts
   await putTraceBundle(c.env.TELEMETRY_BUCKET, r2Key, payload.traces ?? []);
 
-  // Insert session row into D1 (trace_resolution commits to '60hz' after all per-lap blobs upload)
   await c.env.DB.prepare(
     `INSERT INTO sessions (
       id, sim, game_display_name, filename, car_id, track_raw, track_city,
-      track_length_m, regulation_year, session_type, session_confidence,
-      session_reason, game_mode_label, recorded_at, weather, track_temp_c,
-      air_temp_c, best_lap_s, valid_lap_count, total_lap_count,
-      constant_groups_json, assists_json, setup_json, events_json,
-      preamble_text, r2_trace_key, trace_resolution, source_file_size
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      track_length_m, regulation_year, discipline, car_class, session_format,
+      surface_type, sample_rate_hz, capabilities_json, session_type,
+      session_confidence, session_reason, game_mode_label, recorded_at,
+      weather, track_temp_c, air_temp_c, best_lap_s, valid_lap_count,
+      total_lap_count, constant_groups_json, assists_json, setup_json,
+      events_json, preamble_text, r2_trace_key, trace_resolution, source_file_size
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       sessionId,
-      payload.sim || "ea_f1",
-      payload.game_display_name || "EA Sports F1 25",
+      sim,
+      payload.game_display_name || "EA Sports F1",
       payload.filename,
       payload.car_id,
       payload.track_raw,
       payload.track_city,
       payload.track_length_m,
       payload.regulation_year,
+      discipline,
+      payload.car_class || null,
+      sessionFormat,
+      surfaceType,
+      sampleRateHz,
+      JSON.stringify(capabilities),
       payload.session_type,
       payload.session_confidence,
       payload.session_reason,
@@ -445,17 +561,7 @@ telemetryRoutes.post("/", async (c) => {
     await c.env.DB.batch(buildLapInsertStatements(c.env.DB, sessionId, payload.laps));
   }
 
-  await updateProfileStats(c.env.DB, payload, sessionId);
-
-  console.log(
-    JSON.stringify({
-      event: "session_saved",
-      sessionId,
-      track: payload.track_city,
-      reg: payload.regulation_year,
-      laps: payload.laps.length,
-    })
-  );
+  await updateProfileStats(c.env.DB, { ...payload, sim, discipline }, sessionId);
 
   return c.json({ id: sessionId, status: "saved" }, 201);
 });
@@ -493,6 +599,10 @@ telemetryRoutes.post("/:id/traces-60hz", async (c) => {
   return c.json({ ok: true, stored_laps: storedLaps, committed: commit });
 });
 
+const VALID_DISCIPLINES = new Set<string>(["formula", "gt", "prototype", "touring", "rally", "road", "other"]);
+const VALID_FORMATS = new Set<string>(["circuit", "stage"]);
+const VALID_SURFACES = new Set<string>(["tarmac", "wet_tarmac", "gravel", "snow", "mixed"]);
+
 telemetryRoutes.patch("/:id", async (c) => {
   const id = c.req.param("id");
   const existing = await c.env.DB.prepare("SELECT id FROM sessions WHERE id = ?")
@@ -518,9 +628,25 @@ telemetryRoutes.patch("/:id", async (c) => {
     sets.push("car_id = ?");
     params.push(body.car_id.trim());
   }
-  if (body.regulation_year === "2024" || body.regulation_year === "2025" || body.regulation_year === "2026") {
+  if (typeof body.regulation_year === "string" && body.regulation_year.trim()) {
     sets.push("regulation_year = ?");
-    params.push(body.regulation_year);
+    params.push(body.regulation_year.trim().slice(0, 16));
+  }
+  if (typeof body.discipline === "string" && VALID_DISCIPLINES.has(body.discipline)) {
+    sets.push("discipline = ?");
+    params.push(body.discipline);
+  }
+  if (typeof body.car_class === "string") {
+    sets.push("car_class = ?");
+    params.push(body.car_class.trim() || null);
+  }
+  if (typeof body.session_format === "string" && VALID_FORMATS.has(body.session_format)) {
+    sets.push("session_format = ?");
+    params.push(body.session_format);
+  }
+  if (typeof body.surface_type === "string" && VALID_SURFACES.has(body.surface_type)) {
+    sets.push("surface_type = ?");
+    params.push(body.surface_type);
   }
   if (typeof body.user_notes === "string") {
     sets.push("user_notes = ?");

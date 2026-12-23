@@ -4,7 +4,7 @@ import { profileRoutes } from "./routes/profile";
 import { knowledgeRoutes } from "./routes/knowledge";
 import { chatRoutes } from "./routes/chat";
 import { DEFAULT_GEMINI_MODEL, normalizeThinkingLevel } from "./services/gemini";
-import { TRACK_REFERENCES } from "../shared/f1ReferenceData";
+import { ALL_TRACK_REFERENCES } from "../shared/disciplineReferenceData";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -33,7 +33,7 @@ app.get("/api/health", (c) => {
 });
 
 app.get("/api/reference/tracks", (c) => {
-  return c.json({ tracks: Object.values(TRACK_REFERENCES) });
+  return c.json({ tracks: Object.values(ALL_TRACK_REFERENCES) });
 });
 
 app.route("/api/sessions", telemetryRoutes);

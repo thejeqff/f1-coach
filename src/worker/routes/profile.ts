@@ -21,11 +21,17 @@ profileRoutes.get("/", async (c) => {
     coaching_tone: String(row.coaching_tone),
     preferred_units: String(row.preferred_units) === "mph" ? "mph" : "kph",
     latest_assists: JSON.parse(String(row.latest_assists_json || "{}")),
+    assists_by_sim: JSON.parse(String(row.assists_by_sim_json || "{}")),
     track_pbs: JSON.parse(String(row.track_pbs_json || "{}")),
     updated_at: String(row.updated_at),
   };
 
-  return c.json({ profile, skills });
+  const normalizedSkills = skills.map((s) => ({
+    ...s,
+    discipline: (s.discipline || "universal") as SkillMilestone["discipline"],
+  }));
+
+  return c.json({ profile, skills: normalizedSkills });
 });
 
 profileRoutes.put("/", async (c) => {

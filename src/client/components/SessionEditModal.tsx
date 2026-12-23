@@ -1,6 +1,13 @@
 import React, { useState } from "react";
 import { Loader2, Save, X } from "lucide-react";
-import type { RegulationYear, SessionDetail, SessionListItem, SessionPatch } from "../../shared/types";
+import type {
+  RacingDiscipline,
+  SessionDetail,
+  SessionFormat,
+  SessionListItem,
+  SessionPatch,
+  SurfaceType,
+} from "../../shared/types";
 
 interface SessionEditModalProps {
   session: SessionListItem | SessionDetail;
@@ -10,23 +17,23 @@ interface SessionEditModalProps {
 
 const SESSION_TYPES = [
   "GP",
+  "RACE",
   "SPRINT",
-  "Q",
+  "QUALI",
   "Q1",
   "Q2",
   "Q3",
-  "SQ",
-  "SQ1",
-  "SQ2",
-  "SQ3",
-  "FP",
+  "PRACTICE",
   "FP1",
   "FP2",
   "FP3",
+  "STAGE",
   "TIME TRIAL",
 ];
 
-const NOTE_PRESETS = ["DNF / Failed attempt", "Clean race", "Setup test", "Wet practice"];
+const DISCIPLINES: RacingDiscipline[] = ["formula", "gt", "prototype", "touring", "rally", "road", "other"];
+const SURFACES: SurfaceType[] = ["tarmac", "wet_tarmac", "gravel", "snow", "mixed"];
+const NOTE_PRESETS = ["DNF / Failed attempt", "Clean run", "Setup test", "Wet practice"];
 
 export const SessionEditModal: React.FC<SessionEditModalProps> = ({
   session,
@@ -36,7 +43,11 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
   const [sessionType, setSessionType] = useState(session.session_type);
   const [trackCity, setTrackCity] = useState(session.track_city);
   const [carId, setCarId] = useState(session.car_id);
-  const [regYear, setRegYear] = useState<RegulationYear>(session.regulation_year);
+  const [carClass, setCarClass] = useState(session.car_class ?? "");
+  const [regYear, setRegYear] = useState(session.regulation_year);
+  const [discipline, setDiscipline] = useState<RacingDiscipline>(session.discipline ?? "formula");
+  const [sessionFormat, setSessionFormat] = useState<SessionFormat>(session.session_format ?? "circuit");
+  const [surfaceType, setSurfaceType] = useState<SurfaceType>(session.surface_type ?? "tarmac");
   const [userNotes, setUserNotes] = useState(session.user_notes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -51,7 +62,11 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
         session_type: sessionType,
         track_city: trackCity.trim() || session.track_city,
         car_id: carId.trim() || session.car_id,
-        regulation_year: regYear,
+        car_class: carClass.trim(),
+        regulation_year: regYear.trim() || session.regulation_year,
+        discipline,
+        session_format: sessionFormat,
+        surface_type: surfaceType,
         user_notes: userNotes.trim(),
       });
       onClose();
@@ -70,13 +85,13 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl"
+        className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl"
       >
         <div className="flex items-start justify-between gap-3 border-b border-zinc-800 pb-3">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">Edit Telemetry Metadata</h3>
             <p className="mt-0.5 truncate text-[11px] text-zinc-400" title={session.filename}>
-              {session.filename}
+              {session.game_display_name} · {session.filename}
             </p>
           </div>
           <button
@@ -88,7 +103,7 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
           </button>
         </div>
 
-        <div className="mt-4 space-y-3.5 text-xs">
+        <div className="mt-4 space-y-3 text-xs">
           <div>
             <label className="mb-1.5 block font-medium text-zinc-300">Session Type</label>
             <div className="flex flex-wrap gap-1.5">
@@ -97,7 +112,7 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
                   key={t}
                   type="button"
                   onClick={() => setSessionType(t)}
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                  className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition ${
                     sessionType === t
                       ? "bg-emerald-500 text-zinc-950"
                       : "border border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
@@ -111,7 +126,7 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block font-medium text-zinc-300">Track</label>
+              <label className="mb-1 block font-medium text-zinc-300">Track / Stage</label>
               <input
                 value={trackCity}
                 onChange={(e) => setTrackCity(e.target.value)}
@@ -119,25 +134,69 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block font-medium text-zinc-300">Regulation Year</label>
-              <select
-                value={regYear}
-                onChange={(e) => setRegYear(e.target.value as RegulationYear)}
+              <label className="mb-1 block font-medium text-zinc-300">Car</label>
+              <input
+                value={carId}
+                onChange={(e) => setCarId(e.target.value)}
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div>
+              <label className="mb-1 block font-medium text-zinc-300">Discipline</label>
+              <select
+                value={discipline}
+                onChange={(e) => setDiscipline(e.target.value as RacingDiscipline)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs capitalize text-zinc-100"
               >
-                <option value="2026">2026</option>
-                <option value="2025">2025</option>
-                <option value="2024">2024</option>
+                {DISCIPLINES.map((d) => (
+                  <option key={d} value={d}>{d}</option>
+                ))}
               </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-medium text-zinc-300">Format</label>
+              <select
+                value={sessionFormat}
+                onChange={(e) => setSessionFormat(e.target.value as SessionFormat)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+              >
+                <option value="circuit">Circuit</option>
+                <option value="stage">Stage</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-medium text-zinc-300">Surface</label>
+              <select
+                value={surfaceType}
+                onChange={(e) => setSurfaceType(e.target.value as SurfaceType)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+              >
+                {SURFACES.map((s) => (
+                  <option key={s} value={s}>{s.replace("_", " ")}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-medium text-zinc-300">Season / Year</label>
+              <input
+                value={regYear}
+                onChange={(e) => setRegYear(e.target.value)}
+                placeholder="2026, 2027..."
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+              />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block font-medium text-zinc-300">Car</label>
+            <label className="mb-1 block font-medium text-zinc-300">Car Class (e.g. GT3, Rally1, LMP2, F1)</label>
             <input
-              value={carId}
-              onChange={(e) => setCarId(e.target.value)}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              value={carClass}
+              onChange={(e) => setCarClass(e.target.value)}
+              placeholder="Optional class tag"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
             />
           </div>
 
@@ -148,8 +207,8 @@ export const SessionEditModal: React.FC<SessionEditModalProps> = ({
             <input
               value={userNotes}
               onChange={(e) => setUserNotes(e.target.value)}
-              placeholder="e.g., DNF / Failed attempt, wet setup test..."
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+              placeholder="e.g., Col de Turini wet run, setup test..."
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500"
             />
             <div className="mt-1.5 flex flex-wrap gap-1">
               {NOTE_PRESETS.map((preset) => (

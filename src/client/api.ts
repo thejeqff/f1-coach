@@ -87,7 +87,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     });
   } catch {
     throw new ApiError(
-      "Couldn't reach F1 Coach — check your internet connection and try again.",
+      "Couldn't reach Pit Wall Coach — check your internet connection and try again.",
       0,
       "network_error",
       true

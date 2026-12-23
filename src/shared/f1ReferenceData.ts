@@ -247,17 +247,24 @@ export function getTrackReference(trackCity: string): TrackReference | null {
 }
 
 export function getRegulationMechanicsGuide(regYear: RegulationYear): string {
-  if (regYear === "2026") {
-    return [
-      "EA Sports F1 — 2026 Regulations Mechanics:",
+  const yearNum = Number.parseInt(String(regYear || "2026"), 10);
+  if (Number.isFinite(yearNum) && yearNum >= 2026) {
+    const lines = [
+      `EA Sports F1 — ${regYear} Regulations Mechanics:`,
       "- Active Aero replaces classic DRS: X-Mode (low drag straight-line mode, activeAero_mode=1) is available on designated straights for ALL cars; Z-Mode (high downforce cornering mode, activeAero_mode=0) engages for braking/corners.",
       "- Manual Overtake Mode (overtake=1) replaces the DRS overtaking boost when within 1 second, granting extra electrical power deployment.",
       "- Power Unit: 50/50 ICE & MGU-K split (no MGU-H), higher electrical harvest/deploy dynamics — managing battery (ers_store_pct) and per-lap harvest limit (ers_harv_limit in MJ) is critical.",
       "- Narrower, lighter cars with slightly less peak ground-effect downforce than 2024/2025, making braking stability and traction modulation even more rewarding.",
-    ].join("\n");
+    ];
+    if (yearNum > 2026) {
+      lines.push(
+        `- Note: ${regYear} is newer than the built-in 2026 reference. Rely on the session's discovered telemetry channels and verify any ${regYear}-specific rule tweaks via live Google Search grounding rather than assuming 2026 rules didn't change.`
+      );
+    }
+    return lines.join("\n");
   }
   return [
-    `EA Sports F1 — ${regYear} Regulations Mechanics:`,
+    `EA Sports F1 — ${regYear || "Ground-Effect Era"} Regulations Mechanics:`,
     "- Classic DRS (drs=1) opens rear wing flap in DRS zones during Quali/TT or within 1s in Race.",
     "- Ground-effect era cars with both MGU-K and MGU-H harvesting (4 MJ battery store, 4 MJ/lap deploy cap).",
     "- Optimal dry tyre carcass temperatures: typically ~90-105°C (Softs prefer slightly cooler ~90-100°C, Hards handle ~95-108°C). Overheating >110°C causes rapid grip loss and rear snap.",

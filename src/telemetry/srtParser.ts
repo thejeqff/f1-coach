@@ -1,23 +1,40 @@
 import type {
   CornerMetric,
+  ExtraChannelMeta,
   FullLapTrace60Hz,
   LapInputMetrics,
   LapSummary,
   LapTraceBundle,
   ParsedSessionPayload,
   RegulationYear,
+  SessionCapabilities,
   TelemetryEvent,
   TracePoint,
 } from "../shared/types";
-import { getTrackReference } from "../shared/f1ReferenceData";
 import { cToF, formatLapTime, kgToLbs, kphToMph } from "../shared/units";
 import type { ParseProgress, TelemetryAdapter } from "./adapter";
+import {
+  computeInputMetricsFromTracePoints,
+  computeLapInputMetricsFrom60Hz,
+  createDynamicChannelDiscovery,
+  createEmptyFullLap60Hz,
+  detectLapCorners60Hz,
+  downsampleLapTrace,
+  recordExtraChannelSample,
+  round1,
+  round2,
+  round3,
+  selectExtraChannels,
+  shouldConsiderExtraChannel,
+} from "./analysisCore";
+
+export { computeInputMetricsFromTracePoints, computeLapInputMetricsFrom60Hz };
 
 const PA_TO_PSI = 0.00014503773773;
 const RAD_TO_DEG = 180 / Math.PI;
 const MS_TO_KPH = 3.6;
 const STARTUP_SYNC_WINDOW = 300;
-const RAW_SRT_FILENAME_RE = /^F1\d{4}-(\d{13})\.csv$/i;
+const RAW_SRT_FILENAME_RE = /^F1(\d{4})-(\d{13})\.csv$/i;
 
 export const TRACK_ID_TO_CITY: Record<string, string> = {
   sakhir: "Sakhir",
@@ -277,7 +294,7 @@ function extractFilenameSessionHint(filename: string): string | null {
 function extractRecordingTimestamp(filename: string): string {
   const m = RAW_SRT_FILENAME_RE.exec(filename);
   if (m) {
-    const ms = Number(m[1]);
+    const ms = Number(m[2]);
     if (Number.isFinite(ms) && ms > 1_000_000_000_000) {
       return new Date(ms).toISOString();
     }
@@ -403,459 +420,6 @@ interface RawLapAcc {
   full60: FullLapTrace60Hz;
 }
 
-function createEmptyFullLap60Hz(lapNumber: number): FullLapTrace60Hz {
-  return {
-    version: 1,
-    lap_number: lapNumber,
-    sample_count: 0,
-    d: [],
-    t: [],
-    spd: [],
-    thr: [],
-    brk: [],
-    str: [],
-    g: [],
-    rpm: [],
-    ers: [],
-    ers_mode: [],
-    aero: [],
-    ot: [],
-    gx: [],
-    gy: [],
-    x: [],
-    y: [],
-    slip: [[], [], [], []],
-    tyre_t: [[], [], [], []],
-    terrain: [[], [], [], []],
-  };
-}
-
-function round1(n: number): number {
-  return Math.round(n * 10) / 10;
-}
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-function round3(n: number): number {
-  return Math.round(n * 1000) / 1000;
-}
-
-export function computeLapInputMetricsFrom60Hz(full: FullLapTrace60Hz): LapInputMetrics {
-  const n = full.d.length;
-  let overlapMs = 0;
-  let overlapM = 0;
-  let overlapEvents = 0;
-  let currentOverlapMs = 0;
-  let peakOverlapPct = 0;
-
-  let brakeDragMs = 0;
-  let brakeDragMaxPct = 0;
-
-  let coastMs = 0;
-  let coastM = 0;
-
-  let totalDist = 0;
-  let aeroOpenDist = 0;
-  let overtakeUsedMs = 0;
-
-  for (let i = 1; i < n; i++) {
-    const dt = Math.max(0, Math.min(0.2, full.t[i] - full.t[i - 1]));
-    const dtMs = dt * 1000;
-    const dd = Math.max(0, Math.min(50, full.d[i] - full.d[i - 1]));
-    const thr = full.thr[i];
-    const brk = full.brk[i];
-    const spd = full.spd[i];
-
-    totalDist += dd;
-    if (full.aero[i] > 0) aeroOpenDist += dd;
-    if (full.ot[i] > 0) overtakeUsedMs += dtMs;
-
-    if (thr >= 5 && brk >= 5) {
-      overlapMs += dtMs;
-      overlapM += dd;
-      currentOverlapMs += dtMs;
-      const ov = Math.min(thr, brk);
-      if (ov > peakOverlapPct) peakOverlapPct = ov;
-    } else if (currentOverlapMs > 0) {
-      if (currentOverlapMs >= 50) overlapEvents++;
-      currentOverlapMs = 0;
-    }
-
-    if (thr >= 80 && brk >= 0.5 && brk < 5) {
-      brakeDragMs += dtMs;
-      if (brk > brakeDragMaxPct) brakeDragMaxPct = brk;
-    }
-
-    if (thr < 5 && brk < 5 && spd > 30) {
-      coastMs += dtMs;
-      coastM += dd;
-    }
-  }
-  if (currentOverlapMs >= 50) overlapEvents++;
-
-  return {
-    pedal_overlap_ms: Math.round(overlapMs),
-    pedal_overlap_m: round1(overlapM),
-    pedal_overlap_events: overlapEvents,
-    peak_overlap_pct: round1(peakOverlapPct),
-    brake_drag_ms: Math.round(brakeDragMs),
-    brake_drag_max_pct: round1(brakeDragMaxPct),
-    coast_ms: Math.round(coastMs),
-    coast_m: round1(coastM),
-    aero_open_pct: totalDist > 0 ? round1((aeroOpenDist / totalDist) * 100) : 0,
-    overtake_used_ms: Math.round(overtakeUsedMs),
-  };
-}
-
-export function computeInputMetricsFromTracePoints(points: TracePoint[]): LapInputMetrics {
-  const n = points.length;
-  let overlapMs = 0;
-  let overlapM = 0;
-  let overlapEvents = 0;
-  let currentOverlapMs = 0;
-  let peakOverlapPct = 0;
-  let coastMs = 0;
-  let coastM = 0;
-  let totalDist = 0;
-  let aeroOpenDist = 0;
-  let overtakeUsedMs = 0;
-
-  for (let i = 1; i < n; i++) {
-    const dt = Math.max(0, Math.min(0.5, points[i].t - points[i - 1].t));
-    const dtMs = dt * 1000;
-    const dd = Math.max(0, Math.min(80, points[i].d - points[i - 1].d));
-    const thr = points[i].thr;
-    const brk = points[i].brk;
-    const spd = points[i].spd;
-
-    totalDist += dd;
-    if (points[i].aero > 0) aeroOpenDist += dd;
-    if (points[i].ot > 0) overtakeUsedMs += dtMs;
-
-    if (thr >= 5 && brk >= 5) {
-      overlapMs += dtMs;
-      overlapM += dd;
-      currentOverlapMs += dtMs;
-      const ov = Math.min(thr, brk);
-      if (ov > peakOverlapPct) peakOverlapPct = ov;
-    } else if (currentOverlapMs > 0) {
-      if (currentOverlapMs >= 50) overlapEvents++;
-      currentOverlapMs = 0;
-    }
-
-    if (thr < 5 && brk < 5 && spd > 30) {
-      coastMs += dtMs;
-      coastM += dd;
-    }
-  }
-  if (currentOverlapMs >= 50) overlapEvents++;
-
-  return {
-    pedal_overlap_ms: Math.round(overlapMs),
-    pedal_overlap_m: round1(overlapM),
-    pedal_overlap_events: overlapEvents,
-    peak_overlap_pct: round1(peakOverlapPct),
-    brake_drag_ms: 0,
-    brake_drag_max_pct: 0,
-    coast_ms: Math.round(coastMs),
-    coast_m: round1(coastM),
-    aero_open_pct: totalDist > 0 ? round1((aeroOpenDist / totalDist) * 100) : 0,
-    overtake_used_ms: Math.round(overtakeUsedMs),
-  };
-}
-
-/**
- * Adaptive 3:1 corner-focused downsampling per lap (ported from downsampler.py)
- * keeping ~500-700 high-fidelity points per lap for smooth charts & compact R2 storage.
- */
-function downsampleLapTrace(points: TracePoint[], maxPoints = 650): TracePoint[] {
-  const n = points.length;
-  if (n <= maxPoints) return points;
-
-  const hiIdx: number[] = [];
-  const steadyIdx: number[] = [];
-  for (let i = 0; i < n; i++) {
-    if (i === 0 || i === n - 1 || points[i].hi === 1) {
-      hiIdx.push(i);
-    } else {
-      steadyIdx.push(i);
-    }
-  }
-
-  const nHi = hiIdx.length;
-  const nSteady = steadyIdx.length;
-  const weightHi = 3.0;
-  const denom = weightHi * nHi + nSteady;
-
-  const pickEvenly = (arr: number[], count: number): number[] => {
-    if (count <= 0 || arr.length === 0) return [];
-    if (count >= arr.length) return arr;
-    const out: number[] = [];
-    for (let i = 0; i < count; i++) {
-      const pos = Math.floor((i * (arr.length - 1)) / Math.max(1, count - 1));
-      out.push(arr[pos]);
-    }
-    return out;
-  };
-
-  let picked: number[];
-  if (denom <= 0) {
-    picked = pickEvenly(
-      Array.from({ length: n }, (_, i) => i),
-      maxPoints
-    );
-  } else {
-    const rawHi = Math.round(maxPoints * ((weightHi * nHi) / denom));
-    const minSteady = nSteady > 0 ? Math.min(nSteady, Math.max(1, Math.floor(maxPoints * 0.15))) : 0;
-    let keepHi = Math.min(nHi, Math.max(1, Math.min(rawHi, maxPoints - minSteady)));
-    const keepSteady = Math.min(nSteady, Math.max(0, maxPoints - keepHi));
-    if (keepHi + keepSteady < maxPoints && keepHi < nHi) {
-      keepHi = Math.min(nHi, maxPoints - keepSteady);
-    }
-    picked = [...pickEvenly(hiIdx, keepHi), ...pickEvenly(steadyIdx, keepSteady)].sort((a, b) => a - b);
-  }
-
-  return picked.map((idx) => points[idx]);
-}
-
-function matchCornerRefName(
-  distM: number,
-  trackLengthM: number,
-  ref: ReturnType<typeof getTrackReference>,
-  fallbackIndex: number
-): string {
-  let cornerName = `Corner ${fallbackIndex}`;
-  if (ref) {
-    const pct = distM / trackLengthM;
-    let bestRef = null;
-    let bestDiff = 0.085;
-    for (const c of ref.corners) {
-      const diff = Math.abs(c.approx_dist_pct - pct);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestRef = c;
-      }
-    }
-    if (bestRef) {
-      cornerName = bestRef.name ? `${bestRef.turn} (${bestRef.name})` : bestRef.turn;
-    }
-  }
-  return cornerName;
-}
-
-/**
- * Smooth speed with a physical distance-based sliding window (~25m total width) so corner
- * detection behaves identically at 60 Hz (~5,000 samples/lap) and sparser rates (~650 pts/lap).
- */
-function smoothSpeedByDistance(dists: number[], speeds: number[], halfWindowM = 12.5): number[] {
-  const n = speeds.length;
-  const smooth = new Array<number>(n);
-  let left = 0;
-  let right = 0;
-  let sum = 0;
-
-  for (let i = 0; i < n; i++) {
-    const center = dists[i];
-    while (right < n && dists[right] - center <= halfWindowM) {
-      sum += speeds[right];
-      right++;
-    }
-    while (left < i && center - dists[left] > halfWindowM) {
-      sum -= speeds[left];
-      left++;
-    }
-    const count = Math.max(1, right - left);
-    smooth[i] = sum / count;
-  }
-
-  return smooth;
-}
-
-/**
- * Detect corners deterministically from un-downsampled 60 Hz arrays and compute
- * trail braking, entry/exit pedal overlap, coasting, heavy-brake steering,
- * per-wheel lockups/wheelspin, kerb contact, and off-track flags.
- */
-function detectLapCorners60Hz(
-  full: FullLapTrace60Hz,
-  trackLengthM: number,
-  trackCity: string
-): CornerMetric[] {
-  const n = full.d.length;
-  if (n < 25 || trackLengthM <= 0) return [];
-
-  const smooth = smoothSpeedByDistance(full.d, full.spd, 12.5);
-  const corners: CornerMetric[] = [];
-  const ref = getTrackReference(trackCity);
-  let lastApexDist = -999;
-  let leftRef = 0;
-  let rightRef = 0;
-
-  for (let i = 3; i < n - 3; i++) {
-    const dist = full.d[i];
-    while (leftRef < i - 2 && dist - full.d[leftRef + 1] >= 15) leftRef++;
-    while (rightRef < n - 1 && (rightRef < i + 2 || full.d[rightRef] - dist < 15)) rightRef++;
-    const safeLeft = Math.min(i - 2, Math.max(0, leftRef));
-    const safeRight = Math.max(i + 2, Math.min(n - 1, rightRef));
-
-    const v = smooth[i];
-    if (
-      v <= smooth[i - 1] &&
-      v <= smooth[i + 1] &&
-      v < smooth[safeLeft] &&
-      v < smooth[safeRight]
-    ) {
-      if (dist - lastApexDist < 140) continue;
-
-      // Look back up to 220m for entry speed, brake start, and braking-zone bounds
-      let entrySpeed = v;
-      let brakeStart: number | null = null;
-      let brakeStartIdx: number | null = null;
-      let maxBrake = 0;
-      let minGear = full.g[i];
-      let startDist = Math.max(0, dist - 150);
-      let backIdx = i;
-
-      for (let j = i; j >= 0 && dist - full.d[j] <= 220; j--) {
-        backIdx = j;
-        if (full.spd[j] > entrySpeed) entrySpeed = full.spd[j];
-        if (full.brk[j] > maxBrake) maxBrake = full.brk[j];
-        if (full.brk[j] >= 8) {
-          brakeStart = full.d[j];
-          brakeStartIdx = j;
-          startDist = full.d[j];
-        }
-        if (full.g[j] > 0 && full.g[j] < minGear) minGear = full.g[j];
-      }
-
-      const speedDrop = entrySpeed - v;
-      const isCorner = speedDrop >= 22 || (Math.abs(full.gy[i]) >= 1.8 && Math.abs(full.str[i]) >= 0.08);
-      if (!isCorner) continue;
-
-      // Look ahead up to 160m for exit speed & full/strong throttle-on point
-      let exitSpeed = v;
-      let throttleOn: number | null = null;
-      let exitDist = Math.min(trackLengthM, dist + 140);
-      let fwdIdx = i;
-      for (let j = i; j < n && full.d[j] - dist <= 160; j++) {
-        fwdIdx = j;
-        if (full.spd[j] > exitSpeed) exitSpeed = full.spd[j];
-        if (throttleOn === null && full.thr[j] >= 80) {
-          throttleOn = full.d[j];
-        }
-        exitDist = full.d[j];
-      }
-
-      // Compute 60 Hz corner pedal/trail-brake/slip/kerb diagnostics across [backIdx..fwdIdx]
-      let entryOverlapMs = 0;
-      let exitOverlapMs = 0;
-      let peakOverlapPct = 0;
-      let coastMs = 0;
-      let coastM = 0;
-      let steeringAtHeavyBrake = 0;
-      let trailFirstM: number | null = null;
-      let trailEndM: number | null = null;
-      let kerbUsed = false;
-      let offTrack = false;
-      const lockupSet = new Set<"FL" | "FR">();
-      const spinSet = new Set<"RL" | "RR">();
-
-      const trailSearchStart = brakeStartIdx ?? backIdx;
-      for (let j = backIdx; j <= fwdIdx; j++) {
-        const dt = j > 0 ? Math.max(0, Math.min(0.2, full.t[j] - full.t[j - 1])) : 0;
-        const dtMs = dt * 1000;
-        const dd = j > 0 ? Math.max(0, Math.min(50, full.d[j] - full.d[j - 1])) : 0;
-        const thr = full.thr[j];
-        const brk = full.brk[j];
-        const strAbs = Math.abs(full.str[j]);
-
-        if (thr >= 5 && brk >= 5) {
-          if (j <= i) entryOverlapMs += dtMs;
-          else exitOverlapMs += dtMs;
-          const ov = Math.min(thr, brk);
-          if (ov > peakOverlapPct) peakOverlapPct = ov;
-        }
-
-        if (thr < 5 && brk < 5 && full.spd[j] > 30) {
-          coastMs += dtMs;
-          coastM += dd;
-        }
-
-        if (brk >= 80 && strAbs > steeringAtHeavyBrake) {
-          steeringAtHeavyBrake = strAbs;
-        }
-
-        if (
-          brakeStart !== null &&
-          j >= trailSearchStart &&
-          full.d[j] <= dist + 60 &&
-          brk >= 2 &&
-          strAbs >= 0.06
-        ) {
-          if (trailFirstM === null) trailFirstM = full.d[j];
-          trailEndM = full.d[j];
-        }
-
-        if (brk >= 40) {
-          if (full.slip[0][j] < -0.18) lockupSet.add("FL");
-          if (full.slip[1][j] < -0.18) lockupSet.add("FR");
-        }
-        if (thr >= 50) {
-          if (full.slip[2][j] > 0.18) spinSet.add("RL");
-          if (full.slip[3][j] > 0.18) spinSet.add("RR");
-        }
-
-        const ter0 = full.terrain[0][j];
-        const ter1 = full.terrain[1][j];
-        const ter2 = full.terrain[2][j];
-        const ter3 = full.terrain[3][j];
-        if (ter0 === 1 || ter1 === 1 || ter2 === 1 || ter3 === 1) {
-          kerbUsed = true;
-        }
-        const offCount = (ter0 >= 2 ? 1 : 0) + (ter1 >= 2 ? 1 : 0) + (ter2 >= 2 ? 1 : 0) + (ter3 >= 2 ? 1 : 0);
-        if (offCount >= 2) {
-          offTrack = true;
-        }
-      }
-
-      lastApexDist = dist;
-      const trailDist =
-        trailFirstM !== null && trailEndM !== null && trailEndM >= trailFirstM
-          ? Math.round(trailEndM - trailFirstM)
-          : null;
-
-      corners.push({
-        corner_index: corners.length + 1,
-        name: matchCornerRefName(dist, trackLengthM, ref, corners.length + 1),
-        start_dist_m: Math.round(startDist),
-        apex_dist_m: Math.round(dist),
-        exit_dist_m: Math.round(exitDist),
-        entry_speed_kph: round1(entrySpeed),
-        min_speed_kph: round1(v),
-        exit_speed_kph: round1(exitSpeed),
-        brake_start_m: brakeStart !== null ? Math.round(brakeStart) : null,
-        max_brake_pct: Math.round(maxBrake),
-        min_gear: minGear,
-        throttle_on_m: throttleOn !== null ? Math.round(throttleOn) : null,
-        trail_brake_end_m: trailEndM !== null ? Math.round(trailEndM) : null,
-        trail_brake_dist_m: trailDist,
-        entry_overlap_ms: Math.round(entryOverlapMs),
-        exit_overlap_ms: Math.round(exitOverlapMs),
-        peak_overlap_pct: round1(peakOverlapPct),
-        coast_ms: Math.round(coastMs),
-        coast_m: round1(coastM),
-        steering_at_heavy_brake: round3(steeringAtHeavyBrake),
-        lockup_wheels: [...lockupSet],
-        wheelspin_wheels: [...spinSet],
-        kerb_used: kerbUsed,
-        off_track: offTrack,
-      });
-    }
-  }
-
-  return corners;
-}
-
 /**
  * Fallback corner detector for legacy 650-point TracePoint bundles.
  */
@@ -919,6 +483,11 @@ export class F1SrtAdapter implements TelemetryAdapter {
   parseLines(filename: string, totalBytes: number, onProgress?: (p: ParseProgress) => void) {
     let headerParsed = false;
     let colIdx: Record<string, number> = {};
+    let headerCols: string[] = [];
+    let regYearCols: Array<{ col: string; year: string }> = [];
+    let extraCandidateCols: string[] = [];
+    const extraDiscovery = createDynamicChannelDiscovery();
+    const extraRawByLap = new Map<number, Record<string, number[]>>();
     let bytesRead = 0;
     let rowsProcessed = 0;
     let validRows = 0;
@@ -1005,9 +574,20 @@ export class F1SrtAdapter implements TelemetryAdapter {
       if (!line) return;
 
       if (!headerParsed) {
-        const cols = line.split("\t").map((c) => c.trim());
-        cols.forEach((c, i) => {
+        headerCols = line.split("\t").map((c) => c.trim());
+        headerCols.forEach((c, i) => {
           colIdx[c] = i;
+          const rm = /^regulations_(20\d{2})$/i.exec(c);
+          if (rm) {
+            regYearCols.push({ col: c, year: rm[1] });
+            if (!allCounters.has(c)) {
+              allCounters.set(c, new ModeCounter());
+              postSyncCounters.set(c, new ModeCounter());
+              trackCols.push(c);
+            }
+          } else if (shouldConsiderExtraChannel(c)) {
+            extraCandidateCols.push(c);
+          }
         });
         headerParsed = true;
         return;
@@ -1036,6 +616,30 @@ export class F1SrtAdapter implements TelemetryAdapter {
           if (v !== "") {
             allCounters.get(c)!.add(v);
             if (validRows > 250) postSyncCounters.get(c)!.add(v);
+          }
+        }
+      }
+
+      // Discover unseen future-game columns (e.g., F1 27+ channels)
+      if (extraCandidateCols.length > 0) {
+        let lapExtra = extraRawByLap.get(lapNum);
+        if (!lapExtra) {
+          lapExtra = {};
+          extraRawByLap.set(lapNum, lapExtra);
+        }
+        for (const col of extraCandidateCols) {
+          const raw = getVal(parts, col);
+          if (!raw) continue;
+          const nv = Number(raw);
+          if (!Number.isFinite(nv)) continue;
+          recordExtraChannelSample(extraDiscovery, col, nv, raw, false);
+          if (extraDiscovery.candidates.size <= 16) {
+            let arr = lapExtra[col];
+            if (!arr) {
+              arr = [];
+              lapExtra[col] = arr;
+            }
+            arr.push(round3(nv));
           }
         }
       }
@@ -1409,14 +1013,40 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const trackLengthM = Math.round(Number(getDominant("trackLength") ?? 0)) || 0;
       const carId = getDominant("carId") ?? "Unknown";
 
-      const regVal = Math.round(Number(getDominant("regulations_2026", new Set(["-1"])) ?? 0));
+      const fnMatch = RAW_SRT_FILENAME_RE.exec(filename);
+      const filenameYear = fnMatch ? fnMatch[1] : null;
       const carUpper = carId.toUpperCase();
       let regulationYear: RegulationYear = "2025";
-      if (regVal === 1 || carUpper.includes("'26") || carUpper.includes(" 26")) {
-        regulationYear = "2026";
-      } else if (carUpper.includes("'24") || carUpper.includes("APXGP") || carUpper.includes(" 24")) {
+
+      // Dynamically honor any regulations_20XX column (e.g., regulations_2026, regulations_2027)
+      let matchedRegColYear: string | null = null;
+      for (const rc of regYearCols.sort((a, b) => Number(b.year) - Number(a.year))) {
+        const rv = Math.round(Number(getDominant(rc.col, new Set(["-1"])) ?? 0));
+        if (rv === 1) {
+          matchedRegColYear = rc.year;
+          break;
+        }
+      }
+      const carYearMatch = /(?:'|\s)(2[4-9]|[3-9]\d)\b/.exec(carUpper);
+
+      if (matchedRegColYear) {
+        regulationYear = matchedRegColYear;
+      } else if (carYearMatch) {
+        regulationYear = `20${carYearMatch[1]}`;
+      } else if (carUpper.includes("APXGP")) {
+        regulationYear = "2024";
+      } else if (filenameYear && Number(filenameYear) >= 2027) {
+        regulationYear = filenameYear;
+      } else if (filenameYear && Number(filenameYear) === 2024) {
         regulationYear = "2024";
       }
+
+      const gameDisplayName =
+        filenameYear && Number(filenameYear) >= 2027
+          ? `EA Sports F1 ${filenameYear.slice(2)} (SRT)`
+          : filenameYear && Number(filenameYear) === 2024
+            ? "EA Sports F1 24 (SRT)"
+            : this.displayName;
 
       const gameMode = Math.round(Number(getDominant("gameMode", new Set(["0"])) ?? 0));
       const ruleSet = Math.round(Number(getDominant("ruleSet", new Set(["-1"])) ?? -1));
@@ -1477,6 +1107,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
         else if (kind === "kg") setup[label] = `${kgToLbs(num).toFixed(1)} lbs`;
       }
 
+      const discovered = selectExtraChannels(extraDiscovery, 8);
+      const extraMeta: ExtraChannelMeta[] = discovered.dynamic;
+      const regYearNum = Number.parseInt(regulationYear, 10);
+
       // Build Session & Rules constants
       const sessionRules: Record<string, string> = {
         "Game Mode": gameModeLabel,
@@ -1485,7 +1119,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
         "Track Temp": `${cToF(trackTempC)} °F`,
         "Air Temp": `${cToF(airTempC)} °F`,
         "Starting Compound": tyreLabel || "Unknown",
-        "2026 Regulations": regulationYear === "2026" ? "Yes (Active Aero + Overtake)" : `No (${regulationYear} DRS Era)`,
+        "Regulations":
+          Number.isFinite(regYearNum) && regYearNum >= 2026
+            ? `${regulationYear} (Active Aero + Overtake)`
+            : `${regulationYear} DRS Era`,
       };
       const ersLimitRaw = Number(getDominant("ers_harv_limit", new Set(["0"])) ?? 0);
       if (ersLimitRaw > 0) {
@@ -1499,6 +1136,35 @@ export class F1SrtAdapter implements TelemetryAdapter {
         Assists: assists,
         "Session & Rules": sessionRules,
       };
+      if (Object.keys(discovered.constants).length > 0) {
+        constantGroups["Auto-Discovered Parameters"] = discovered.constants;
+      }
+
+      const capabilities: SessionCapabilities = {
+        has_ers: true,
+        has_aero_drs: true,
+        has_overtake: Number.isFinite(regYearNum) && regYearNum >= 2026,
+        has_abs_tc_channels: false,
+        has_clutch: false,
+        has_handbrake: false,
+        has_tyre_temps: true,
+        has_tyre_pressures: false,
+        has_tyre_wear: true,
+        has_brake_temps: false,
+        has_suspension: false,
+        has_slip: true,
+        has_terrain: true,
+        has_fuel: true,
+        fuel_unit: "kg",
+        has_gps: true,
+        has_elevation: false,
+        has_yaw: false,
+        max_gear: 8,
+        ...(extraMeta.length > 0 ? { extra_channels: extraMeta } : {}),
+      };
+
+      const surfaceType =
+        weather.includes("Rain") || weather === "Storm" ? "wet_tarmac" : "tarmac";
 
       // Build Laps, 60 Hz Input/Corner Diagnostics, Adaptive UI Traces, and Full 60 Hz Bundles
       const laps: LapSummary[] = [];
@@ -1520,9 +1186,51 @@ export class F1SrtAdapter implements TelemetryAdapter {
           }
         }
 
+        // Attach auto-discovered extra channels to full60 and sparse TracePoints
+        const lapExtra = extraRawByLap.get(acc.lapNum);
+        if (extraMeta.length > 0 && lapExtra) {
+          const pickedExtras: Record<string, number[]> = {};
+          for (const ec of extraMeta) {
+            const arr = lapExtra[ec.key];
+            if (arr && arr.length === acc.full60.sample_count) {
+              pickedExtras[ec.key] = arr;
+            }
+          }
+          if (Object.keys(pickedExtras).length > 0) {
+            acc.full60.extra_channels = pickedExtras;
+            acc.full60.version = 2;
+            acc.full60.sample_rate_hz = 60;
+            // Sample matching extra values onto rawPoints by nearest distance
+            for (const pt of acc.rawPoints) {
+              let bestIdx = 0;
+              let bestDiff = Infinity;
+              const dArr = acc.full60.d;
+              for (let k = 0; k < dArr.length; k++) {
+                const df = Math.abs(dArr[k] - pt.d);
+                if (df < bestDiff) {
+                  bestDiff = df;
+                  bestIdx = k;
+                } else if (dArr[k] > pt.d) {
+                  break;
+                }
+              }
+              const exObj: Record<string, number> = {};
+              for (const [ek, earr] of Object.entries(pickedExtras)) {
+                exObj[ek] = earr[bestIdx] ?? 0;
+              }
+              pt.extra = exObj;
+            }
+          }
+        }
+
         const downsampled = downsampleLapTrace(acc.rawPoints, 650);
         const inputMetrics = computeLapInputMetricsFrom60Hz(acc.full60);
-        const corners = isPartial ? [] : detectLapCorners60Hz(acc.full60, denomLen, trackCity);
+        const corners = isPartial
+          ? []
+          : detectLapCorners60Hz(acc.full60, denomLen, trackCity, {
+              discipline: "formula",
+              capabilities,
+            });
 
         laps.push({
           lap_number: acc.lapNum,
@@ -1570,7 +1278,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       // Build compact 3-tier Race Engineer Preamble (Imperial units + mm:ss.xxx + meter track markers)
       const preambleLines: string[] = [
-        `SESSION: ${this.displayName} | ${regulationYear} Regs | ${carId} @ ${trackCity} (${trackLengthM}m) | ${sessionType}`,
+        `SESSION: ${gameDisplayName} | ${regulationYear} Regs | ${carId} @ ${trackCity} (${trackLengthM}m) | ${sessionType}`,
         `Date: ${recordedAt} | Weather: ${weather} (Track ${cToF(trackTempC)}°F / Air ${cToF(airTempC)}°F) | Mode: ${gameModeLabel}`,
         "",
         "[CAR SETUP]",
@@ -1600,13 +1308,19 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       const payload: ParsedSessionPayload = {
         sim: "ea_f1",
-        game_display_name: this.displayName,
+        game_display_name: gameDisplayName,
         filename,
         car_id: carId,
         track_raw: trackRaw,
         track_city: trackCity,
         track_length_m: trackLengthM,
         regulation_year: regulationYear,
+        discipline: "formula",
+        car_class: `F1 ${regulationYear}`,
+        session_format: "circuit",
+        surface_type: surfaceType,
+        sample_rate_hz: 60,
+        capabilities,
         session_type: sessionType,
         session_confidence: confidence,
         session_reason: reason,
