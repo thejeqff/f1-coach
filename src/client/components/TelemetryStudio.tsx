@@ -14,14 +14,18 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { formatSimShortName } from "../../shared/disciplineReferenceData";
 import {
-  inferSessionCapabilities,
-  type SessionDetail,
-  type SessionListItem,
-  type SessionPatch,
+  getStatGridClass,
+  getVisibleStatCardIds,
+  resolveSimUiConfig,
+  type StatCardId,
+} from "../../shared/simUiConfig";
+import type {
+  SessionDetail,
+  SessionListItem,
+  SessionPatch,
 } from "../../shared/types";
-import { cToF, kphToMph } from "../../shared/units";
+import { cToF, kgToLbs, kphToMph } from "../../shared/units";
 import { formatLapTime } from "../api";
 import { SessionBrowser } from "./SessionBrowser";
 import { SessionEditModal } from "./SessionEditModal";
@@ -66,21 +70,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
   const [browserOpen, setBrowserOpen] = useState(false);
   const [editingSession, setEditingSession] = useState<SessionListItem | SessionDetail | null>(null);
 
-  const caps = useMemo(
-    () =>
-      activeSession
-        ? inferSessionCapabilities({
-            sim: activeSession.sim,
-            discipline: activeSession.discipline,
-            regulation_year: activeSession.regulation_year,
-            capabilities: activeSession.capabilities,
-          })
-        : null,
-    [activeSession]
-  );
-
   const isStage = activeSession?.session_format === "stage";
-  const unitLabel = isStage ? "Run" : "Lap";
 
   const primaryLap = useMemo(
     () => activeSession?.laps.find((l) => l.lap_number === primaryLapNum) ?? activeSession?.laps[0] ?? null,
@@ -108,6 +98,37 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
         : undefined,
     [activeSession, compareLap]
   );
+
+  const ui = useMemo(
+    () =>
+      activeSession
+        ? resolveSimUiConfig(activeSession, primaryTrace, compareTrace)
+        : null,
+    [activeSession, primaryTrace, compareTrace]
+  );
+
+  const caps = ui?.capabilities ?? null;
+  const unitLabel = ui?.unitLabel ?? "Lap";
+
+  const visibleStatIds = useMemo(
+    () =>
+      activeSession && primaryLap && caps
+        ? getVisibleStatCardIds(activeSession, primaryLap, caps)
+        : [],
+    [activeSession, primaryLap, caps]
+  );
+
+  const dedupedConstantGroups = useMemo(() => {
+    if (!activeSession) return [];
+    const hasSetup = Object.keys(activeSession.setup).length > 0;
+    const hasAssists = Object.keys(activeSession.assists).length > 0;
+    return Object.entries(activeSession.constant_groups).filter(([group, kv]) => {
+      if (!kv || Object.keys(kv).length === 0) return false;
+      if (hasSetup && group === "Car Setup") return false;
+      if (hasAssists && group === "Assists") return false;
+      return true;
+    });
+  }, [activeSession]);
 
   if (!activeSession && !loadingSession) {
     return (
@@ -145,9 +166,190 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
   }
 
   const dm = primaryLap?.discipline_metrics;
-  const simShort = activeSession
-    ? formatSimShortName(activeSession.sim, activeSession.game_display_name)
-    : "";
+
+  const renderStatCard = (id: StatCardId) => {
+    if (!activeSession || !primaryLap || !caps) return null;
+    switch (id) {
+      case "top_speed":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Top Speed</div>
+            <div className="font-mono font-semibold text-zinc-100">
+              {kphToMph(primaryLap.max_speed_kph)} mph
+            </div>
+          </div>
+        );
+      case "tyre_temp":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Tyre Temp</div>
+            <div className="font-mono font-semibold text-zinc-100">
+              {cToF(primaryLap.avg_tyre_temp_c)}°F{" "}
+              <span className="text-zinc-500">(max {cToF(primaryLap.max_tyre_temp_c)}°)</span>
+            </div>
+          </div>
+        );
+      case "hot_psi":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Hot PSI (FL/FR/RL/RR)</div>
+            <div className="font-mono font-semibold text-emerald-300">
+              {dm?.avg_tyre_psi?.map((p) => p.toFixed(1)).join("/")}
+            </div>
+          </div>
+        );
+      case "tyre_wear":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Tyre Wear (F/R)</div>
+            <div className="font-mono font-semibold text-zinc-100">
+              {Math.max(primaryLap.wear_fl_pct, primaryLap.wear_fr_pct)}% /{" "}
+              {Math.max(primaryLap.wear_rl_pct, primaryLap.wear_rr_pct)}%
+            </div>
+          </div>
+        );
+      case "abs_tc":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">ABS / TC Active</div>
+            <div className="font-mono font-semibold text-amber-300">
+              {dm?.abs_active_pct ?? 0}% / {dm?.tc_active_pct ?? 0}%
+            </div>
+          </div>
+        );
+      case "max_brake_temp":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Max Brake Temp</div>
+            <div className="font-mono font-semibold text-rose-300">
+              {cToF(dm?.max_brake_temp_c ?? 0)}°F
+            </div>
+          </div>
+        );
+      case "ers_end":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">ERS End</div>
+            <div className="font-mono font-semibold text-violet-300">{primaryLap.ers_end_pct}%</div>
+          </div>
+        );
+      case "fuel":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Fuel</div>
+            <div className="font-mono font-semibold text-zinc-100">
+              {caps.fuel_unit === "L"
+                ? `${primaryLap.fuel_start_kg.toFixed(1)} → ${primaryLap.fuel_end_kg.toFixed(1)} L`
+                : `${kgToLbs(primaryLap.fuel_start_kg)} → ${kgToLbs(primaryLap.fuel_end_kg)} lbs`}
+            </div>
+          </div>
+        );
+      case "handbrake":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Handbrake</div>
+            <div className="font-mono font-semibold text-amber-300">
+              {dm?.handbrake_events ?? 0}x
+              {dm?.handbrake_ms ? ` (${(dm.handbrake_ms / 1000).toFixed(1)}s)` : ""}
+            </div>
+          </div>
+        );
+      case "jumps":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Jumps / Air</div>
+            <div className="font-mono font-semibold text-sky-300">
+              {dm?.jump_count ?? 0} ({((dm?.airtime_ms ?? 0) / 1000).toFixed(1)}s)
+            </div>
+          </div>
+        );
+      case "elevation":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Elevation Δ</div>
+            <div className="font-mono font-semibold text-emerald-300">
+              +{Math.round(dm?.elevation_gain_m ?? 0)} / -{Math.round(dm?.elevation_loss_m ?? 0)}m
+            </div>
+          </div>
+        );
+      case "slip_angle":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Max Slip Angle</div>
+            <div className="font-mono font-semibold text-purple-300">
+              {dm?.max_slip_angle_deg ?? 0}°
+            </div>
+          </div>
+        );
+      case "lockups_spin":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Lockups / Spin</div>
+            <div className="font-mono font-semibold text-zinc-100">
+              {primaryLap.lockup_events} / {primaryLap.wheelspin_events}
+            </div>
+          </div>
+        );
+      case "pedal_overlap": {
+        const im = primaryLap.input_metrics;
+        const extras: string[] = [];
+        if (im?.brake_drag_ms) extras.push(`Brake drag: ${im.brake_drag_ms}ms`);
+        if (im?.downshift_blips) extras.push(`Downshift blips: ${im.downshift_blips}`);
+        return (
+          <div
+            key={id}
+            title={extras.length > 0 ? extras.join(" · ") : undefined}
+            className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5"
+          >
+            <div className="text-zinc-500">
+              {activeSession.discipline === "rally" ? "LFB / Overlap" : "Pedal Overlap"}
+            </div>
+            {im ? (
+              (() => {
+                const blips = im.downshift_blips ?? 0;
+                return (
+                  <>
+                    <div
+                      className={`font-mono font-semibold ${
+                        activeSession.discipline === "rally"
+                          ? "text-sky-300"
+                          : im.pedal_overlap_ms > 0
+                            ? "text-amber-300"
+                            : "text-emerald-300"
+                      }`}
+                    >
+                      {im.pedal_overlap_ms}ms{" "}
+                      <span className="text-zinc-500">(pk {im.peak_overlap_pct}%)</span>
+                    </div>
+                    {(im.brake_drag_ms > 0 || blips > 0) && (
+                      <div className="mt-0.5 text-[10px] text-zinc-500">
+                        {im.brake_drag_ms > 0 ? `Drag ${im.brake_drag_ms}ms` : ""}
+                        {im.brake_drag_ms > 0 && blips > 0 ? " · " : ""}
+                        {blips > 0 ? `${blips} blip${blips === 1 ? "" : "s"}` : ""}
+                      </div>
+                    )}
+                  </>
+                );
+              })()
+            ) : (
+              <div className="font-mono text-zinc-500">—</div>
+            )}
+          </div>
+        );
+      }
+      case "coast_time":
+        return (
+          <div key={id} className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
+            <div className="text-zinc-500">Coast Time</div>
+            <div className="font-mono font-semibold text-zinc-100">
+              {primaryLap.input_metrics
+                ? `${(primaryLap.input_metrics.coast_ms / 1000).toFixed(2)}s`
+                : "—"}
+            </div>
+          </div>
+        );
+    }
+  };
 
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto pr-1">
@@ -160,10 +362,10 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
         >
           <div className="flex min-w-0 items-center gap-2">
             <ListFilter className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            {activeSession ? (
+            {activeSession && ui ? (
               <span className="truncate font-medium text-zinc-100">
-                {activeSession.track_city} · {activeSession.car_id} ({simShort}{" "}
-                {activeSession.session_type}) — Best {formatLapTime(activeSession.best_lap_s)}
+                {activeSession.track_city} · {activeSession.car_id} ({ui.sessionHeaderTag}) — Best{" "}
+                {formatLapTime(activeSession.best_lap_s)}
               </span>
             ) : (
               <span className="text-zinc-400">Browse {sessions.length} telemetry sessions...</span>
@@ -179,7 +381,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
           </div>
         </button>
 
-        {activeSession && (
+        {activeSession && ui && (
           <div className="flex flex-wrap items-center gap-1.5">
             {activeSession.user_notes && (
               <span className="rounded-md bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300">
@@ -187,7 +389,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
               </span>
             )}
             <span className="rounded-md bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300">
-              {simShort}
+              {ui.simShort}
             </span>
             {activeSession.car_class && (
               <span className="rounded-md bg-violet-500/15 px-2 py-1 text-[11px] font-semibold text-violet-300">
@@ -199,9 +401,9 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                 {activeSession.surface_type.replace("_", " ")}
               </span>
             )}
-            {activeSession.sim === "ea_f1" && (
+            {ui.regYearBadgeText && (
               <span className="rounded-md bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200">
-                {activeSession.regulation_year} Regs
+                {ui.regYearBadgeText}
               </span>
             )}
             {activeSession.trace_resolution === "60hz" && (
@@ -254,7 +456,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
         />
       )}
 
-      {loadingSession || !activeSession ? (
+      {loadingSession || !activeSession || !ui ? (
         <div className="flex h-64 items-center justify-center text-sm text-zinc-400">
           Loading telemetry session...
         </div>
@@ -302,147 +504,9 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
               </select>
             </div>
 
-            {primaryLap && caps && (
-              <div className="col-span-full mt-1 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4 lg:grid-cols-7">
-                <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                  <div className="text-zinc-500">Top Speed</div>
-                  <div className="font-mono font-semibold text-zinc-100">
-                    {kphToMph(primaryLap.max_speed_kph)} mph
-                  </div>
-                </div>
-
-                {caps.has_tyre_temps && primaryLap.avg_tyre_temp_c > 0 && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Tyre Temp</div>
-                    <div className="font-mono font-semibold text-zinc-100">
-                      {cToF(primaryLap.avg_tyre_temp_c)}°F{" "}
-                      <span className="text-zinc-500">(max {cToF(primaryLap.max_tyre_temp_c)}°)</span>
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_tyre_pressures && dm?.avg_tyre_psi && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Hot PSI (FL/FR/RL/RR)</div>
-                    <div className="font-mono font-semibold text-emerald-300">
-                      {dm.avg_tyre_psi.map((p) => p.toFixed(1)).join("/")}
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_tyre_wear && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Tyre Wear (F/R)</div>
-                    <div className="font-mono font-semibold text-zinc-100">
-                      {Math.max(primaryLap.wear_fl_pct, primaryLap.wear_fr_pct)}% /{" "}
-                      {Math.max(primaryLap.wear_rl_pct, primaryLap.wear_rr_pct)}%
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_abs_tc_channels && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">ABS / TC Active</div>
-                    <div className="font-mono font-semibold text-amber-300">
-                      {dm?.abs_active_pct ?? 0}% / {dm?.tc_active_pct ?? 0}%
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_brake_temps && dm?.max_brake_temp_c && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Max Brake Temp</div>
-                    <div className="font-mono font-semibold text-rose-300">
-                      {cToF(dm.max_brake_temp_c)}°F
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_ers && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">ERS End</div>
-                    <div className="font-mono font-semibold text-violet-300">{primaryLap.ers_end_pct}%</div>
-                  </div>
-                )}
-
-                {caps.has_handbrake && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Handbrake</div>
-                    <div className="font-mono font-semibold text-amber-300">
-                      {dm?.handbrake_events ?? 0}x
-                      {dm?.handbrake_ms ? ` (${(dm.handbrake_ms / 1000).toFixed(1)}s)` : ""}
-                    </div>
-                  </div>
-                )}
-
-                {activeSession.discipline === "rally" && (dm?.jump_count ?? 0) > 0 && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Jumps / Air</div>
-                    <div className="font-mono font-semibold text-sky-300">
-                      {dm!.jump_count} ({((dm!.airtime_ms ?? 0) / 1000).toFixed(1)}s)
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_elevation && (dm?.elevation_gain_m || dm?.elevation_loss_m) && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Elevation Δ</div>
-                    <div className="font-mono font-semibold text-emerald-300">
-                      +{Math.round(dm?.elevation_gain_m ?? 0)} / -{Math.round(dm?.elevation_loss_m ?? 0)}m
-                    </div>
-                  </div>
-                )}
-
-                {caps.has_yaw && dm?.max_slip_angle_deg !== undefined && dm.max_slip_angle_deg > 0 && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Max Slip Angle</div>
-                    <div className="font-mono font-semibold text-purple-300">
-                      {dm.max_slip_angle_deg}°
-                    </div>
-                  </div>
-                )}
-
-                {!caps.has_abs_tc_channels && activeSession.discipline !== "rally" && (
-                  <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                    <div className="text-zinc-500">Lockups / Spin</div>
-                    <div className="font-mono font-semibold text-zinc-100">
-                      {primaryLap.lockup_events} / {primaryLap.wheelspin_events}
-                    </div>
-                  </div>
-                )}
-
-                <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                  <div className="text-zinc-500">
-                    {activeSession.discipline === "rally" ? "LFB / Overlap" : "Pedal Overlap"}
-                  </div>
-                  {primaryLap.input_metrics ? (
-                    <div
-                      className={`font-mono font-semibold ${
-                        activeSession.discipline === "rally"
-                          ? "text-sky-300"
-                          : primaryLap.input_metrics.pedal_overlap_ms > 0
-                            ? "text-amber-300"
-                            : "text-emerald-300"
-                      }`}
-                    >
-                      {primaryLap.input_metrics.pedal_overlap_ms}ms{" "}
-                      <span className="text-zinc-500">
-                        (pk {primaryLap.input_metrics.peak_overlap_pct}%)
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="font-mono text-zinc-500">—</div>
-                  )}
-                </div>
-
-                <div className="rounded-lg bg-zinc-950/80 px-2.5 py-1.5">
-                  <div className="text-zinc-500">Coast Time</div>
-                  <div className="font-mono font-semibold text-zinc-100">
-                    {primaryLap.input_metrics
-                      ? `${(primaryLap.input_metrics.coast_ms / 1000).toFixed(2)}s`
-                      : "—"}
-                  </div>
-                </div>
+            {primaryLap && visibleStatIds.length > 0 && (
+              <div className={`col-span-full mt-1 grid gap-2 text-[11px] ${getStatGridClass(visibleStatIds.length)}`}>
+                {visibleStatIds.map(renderStatCard)}
               </div>
             )}
           </div>
@@ -482,6 +546,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                 trackCity={activeSession.track_city}
                 sessionFormat={activeSession.session_format}
                 capabilities={caps ?? undefined}
+                uiConfig={ui}
               />
               <TelemetryCharts
                 primaryPoints={primaryTrace}
@@ -490,8 +555,10 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                 compareLabel={compareLap ? `${unitLabel} ${compareLap.lap_number}` : undefined}
                 trackLengthM={activeSession.track_length_m}
                 regulationYear={activeSession.regulation_year}
+                sim={activeSession.sim}
                 discipline={activeSession.discipline}
                 capabilities={caps ?? undefined}
+                uiConfig={ui}
                 hoverDist={hoverDist}
                 onHoverDist={setHoverDist}
               />
@@ -673,7 +740,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
                   </dl>
                 </div>
               )}
-              {Object.entries(activeSession.constant_groups).map(([group, kv]) => (
+              {dedupedConstantGroups.map(([group, kv]) => (
                 <div key={group} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
                   <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
                     {group}
@@ -690,7 +757,7 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
               ))}
               {Object.keys(activeSession.setup).length === 0 &&
                 Object.keys(activeSession.assists).length === 0 &&
-                Object.keys(activeSession.constant_groups).length === 0 && (
+                dedupedConstantGroups.length === 0 && (
                   <div className="col-span-full rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-center text-xs text-zinc-500">
                     No static setup or assist channels were emitted by this game/format.
                   </div>

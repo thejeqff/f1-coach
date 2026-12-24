@@ -8,7 +8,7 @@ import type {
 import { GenericCsvAdapter } from "./genericCsvParser";
 import { MotecLdAdapter } from "./motecParser";
 import { MultiSrtAdapter } from "./multiSrtParser";
-import { parseSrtStreamWithFullTraces } from "./srtParser";
+import { isF1SrtHeader, parseSrtStreamWithFullTraces } from "./srtParser";
 import { WrcCsvAdapter } from "./wrcParser";
 
 export class F1SrtAdapter implements TelemetryFileAdapter {
@@ -20,12 +20,7 @@ export class F1SrtAdapter implements TelemetryFileAdapter {
     const firstLine = probe.headerText.replace(/^\uFEFF/, "").split(/\r?\n/)[0] ?? "";
     if (!firstLine.includes("\t")) return false;
     const cols = new Set(firstLine.split("\t").map((s) => s.trim()));
-    return (
-      cols.has("ers_store_energy") ||
-      cols.has("activeAero_mode") ||
-      cols.has("drs_allowed") ||
-      (cols.has("drs") && cols.has("ers_deploy_mode"))
-    );
+    return isF1SrtHeader(cols);
   }
 
   async parseFile(

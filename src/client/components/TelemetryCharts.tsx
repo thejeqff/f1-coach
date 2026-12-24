@@ -1,11 +1,14 @@
 import React, { useMemo, useState } from "react";
+import {
+  resolveSimUiConfig,
+  type ResolvedSimUiConfig,
+} from "../../shared/simUiConfig";
 import type {
   RacingDiscipline,
   RegulationYear,
   SessionCapabilities,
   TracePoint,
 } from "../../shared/types";
-import { inferSessionCapabilities } from "../../shared/types";
 import { cToF, kphToMph } from "../../shared/units";
 
 interface TelemetryChartsProps {
@@ -15,8 +18,10 @@ interface TelemetryChartsProps {
   compareLabel?: string;
   trackLengthM: number;
   regulationYear: RegulationYear;
+  sim?: string;
   discipline?: RacingDiscipline;
   capabilities?: SessionCapabilities;
+  uiConfig?: ResolvedSimUiConfig;
   hoverDist: number | null;
   onHoverDist: (d: number | null) => void;
 }
@@ -60,15 +65,32 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
   compareLabel,
   trackLengthM,
   regulationYear,
+  sim,
   discipline = "formula",
   capabilities,
+  uiConfig,
   hoverDist,
   onHoverDist,
 }) => {
-  const caps = useMemo(
-    () => capabilities ?? inferSessionCapabilities({ discipline, regulation_year: regulationYear }),
-    [capabilities, discipline, regulationYear]
+  const ui = useMemo(
+    () =>
+      uiConfig ??
+      resolveSimUiConfig(
+        {
+          sim,
+          discipline,
+          regulation_year: regulationYear,
+          capabilities,
+        },
+        primaryPoints,
+        comparePoints
+      ),
+    [uiConfig, sim, discipline, regulationYear, capabilities, primaryPoints, comparePoints]
   );
+
+  const caps = ui.capabilities;
+  const { charts } = ui;
+  const p4 = charts.panel4;
 
   const [activeExtras, setActiveExtras] = useState<Record<string, boolean>>({});
   const toggleExtra = (id: string) =>
@@ -89,6 +111,13 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
     return Math.max(100, Math.ceil((mphMax + 12) / 25) * 25);
   }, [primaryPoints, comparePoints]);
 
+  const rpmCeiling = useMemo(() => {
+    let mx = 0;
+    for (const p of primaryPoints) if (p.rpm > mx) mx = p.rpm;
+    if (comparePoints) for (const p of comparePoints) if (p.rpm > mx) mx = p.rpm;
+    return Math.max(8000, Math.ceil((mx + 500) / 1000) * 1000);
+  }, [primaryPoints, comparePoints]);
+
   const speedTicks = useMemo(() => {
     const step = speedCeilingMph <= 150 ? 25 : 50;
     const out: number[] = [];
@@ -96,13 +125,10 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
     return out;
   }, [speedCeilingMph]);
 
-  const maxGear = Math.max(5, caps.max_gear || 6);
-  const regNum = Number.parseInt(String(regulationYear || "2026"), 10);
-  const isActiveAero = Number.isFinite(regNum) && regNum >= 2026 && caps.has_aero_drs;
   const W = 720;
 
   const elevRange = useMemo(() => {
-    if (!caps.has_elevation) return { min: 0, max: 100 };
+    if (!p4.showElevation) return { min: 0, max: 100 };
     let mn = Infinity;
     let mx = -Infinity;
     for (const p of primaryPoints) {
@@ -113,7 +139,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
     }
     if (!Number.isFinite(mn)) return { min: 0, max: 100 };
     return { min: mn - 2, max: Math.max(mn + 5, mx + 2) };
-  }, [caps.has_elevation, primaryPoints]);
+  }, [p4.showElevation, primaryPoints]);
 
   const deltaSeries = useMemo(() => {
     if (!comparePoints || comparePoints.length < 10) return [];
@@ -139,73 +165,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
   };
 
   const hoverX = hoverDist !== null ? (hoverDist / maxDist) * W : null;
-
-  const extraOptions = useMemo(() => {
-    const opts: Array<{ id: string; label: string; color: string }> = [
-      { id: "steer", label: "Steering", color: "#38bdf8" },
-      { id: "gforce", label: "G-Forces", color: "#f97316" },
-    ];
-    if (caps.has_tyre_pressures) opts.push({ id: "psi", label: "Tyre PSI", color: "#34d399" });
-    if (caps.has_brake_temps) opts.push({ id: "brktemp", label: "Brake Temp (°F)", color: "#fb7185" });
-    if (caps.has_yaw) opts.push({ id: "yaw", label: "Slip Angle (°)", color: "#c084fc" });
-    if (caps.extra_channels) {
-      for (const ec of caps.extra_channels) {
-        opts.push({ id: `ext:${ec.key}`, label: ec.unit ? `${ec.label} (${ec.unit})` : ec.label, color: "#facc15" });
-      }
-    }
-    return opts;
-  }, [caps]);
-
-  const renderPanel4Header = () => {
-    if (caps.has_ers) {
-      return {
-        title: `Gear, ERS Battery & ${isActiveAero ? "Active Aero (X-Mode)" : "DRS"}`,
-        legend: (
-          <div className="flex items-center gap-3 text-[10px]">
-            <span className="text-sky-400">Gear (1-{maxGear})</span>
-            <span className="text-violet-400">ERS %</span>
-            <span className="text-amber-300">{isActiveAero ? "X-Mode" : "DRS"}</span>
-          </div>
-        ),
-      };
-    }
-    if (caps.has_abs_tc_channels) {
-      return {
-        title: `Gear (1-${maxGear}) & Electronics (ABS / TC Intervention)`,
-        legend: (
-          <div className="flex items-center gap-3 text-[10px]">
-            <span className="text-sky-400">Gear (1-{maxGear})</span>
-            <span className="text-rose-400">ABS Active</span>
-            <span className="text-amber-400">TC Active</span>
-          </div>
-        ),
-      };
-    }
-    if (discipline === "rally" && caps.has_elevation) {
-      return {
-        title: `Gear (1-${maxGear}) & Stage Elevation Profile`,
-        legend: (
-          <div className="flex items-center gap-3 text-[10px]">
-            <span className="text-sky-400">Gear (1-{maxGear})</span>
-            <span className="text-emerald-300">
-              Elev ({Math.round(elevRange.min)}–{Math.round(elevRange.max)}m)
-            </span>
-          </div>
-        ),
-      };
-    }
-    return {
-      title: `Gear (1-${maxGear}) & Steering Input`,
-      legend: (
-        <div className="flex items-center gap-3 text-[10px]">
-          <span className="text-sky-400">Gear (1-{maxGear})</span>
-          <span className="text-violet-400">Steering</span>
-        </div>
-      ),
-    };
-  };
-
-  const p4 = renderPanel4Header();
+  const extraOptions = charts.extraChannelOptions;
 
   return (
     <div className="space-y-2.5">
@@ -218,12 +178,15 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
           {hoveredPrimary && (
             <span className="text-emerald-400">
               {primaryLabel}: {kphToMph(hoveredPrimary.spd)} mph · Thr {hoveredPrimary.thr}% · Brk {hoveredPrimary.brk}% · G{hoveredPrimary.g}
+              {charts.hasRpmData && hoveredPrimary.rpm > 0 ? ` · ${hoveredPrimary.rpm.toLocaleString()} rpm` : ""}
+              {p4.showAero && hoveredPrimary.aero > 0 ? ` · ${p4.aeroShortLabel}` : ""}
+              {p4.showOvertake && hoveredPrimary.ot > 0 ? " · OT" : ""}
               {caps.has_abs_tc_channels && (hoveredPrimary.abs ?? 0) > 0.01 ? " · ABS" : ""}
               {caps.has_abs_tc_channels && (hoveredPrimary.tc ?? 0) > 0.01 ? " · TC" : ""}
-              {caps.has_handbrake && (hoveredPrimary.hb ?? 0) >= 10 ? ` · HB ${hoveredPrimary.hb}%` : ""}
+              {charts.showHandbrake && (hoveredPrimary.hb ?? 0) >= 10 ? ` · HB ${hoveredPrimary.hb}%` : ""}
               {caps.has_yaw && hoveredPrimary.yaw !== undefined ? ` · Slip ${hoveredPrimary.yaw}°` : ""}
-              {caps.has_tyre_pressures && hoveredPrimary.tp !== undefined ? ` · ${hoveredPrimary.tp} PSI` : ""}
-              {caps.has_brake_temps && hoveredPrimary.bt !== undefined && hoveredPrimary.bt > 0 ? ` · Brk ${cToF(hoveredPrimary.bt)}°F` : ""}
+              {charts.hasTpData && hoveredPrimary.tp !== undefined && hoveredPrimary.tp > 0 ? ` · ${hoveredPrimary.tp} PSI` : ""}
+              {charts.hasBtData && hoveredPrimary.bt !== undefined && hoveredPrimary.bt > 0 ? ` · Brk ${cToF(hoveredPrimary.bt)}°F` : ""}
             </span>
           )}
         </div>
@@ -321,17 +284,17 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
         </div>
       )}
 
-      {/* 3. Pedals (Throttle, Brake + optional Clutch / Handbrake) */}
+      {/* 3. Pedals (Throttle, Brake + active Clutch / Handbrake) */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-2.5">
         <div className="mb-1 flex items-center justify-between text-[11px]">
           <span className="font-semibold text-zinc-200">
-            Pedals{caps.has_handbrake ? ", Handbrake" : ""}{caps.has_clutch ? " & Clutch" : ""} (%)
+            Pedals{charts.showHandbrake ? ", Handbrake" : ""}{charts.showClutch ? " & Clutch" : ""} (%)
           </span>
           <div className="flex items-center gap-3 text-[10px]">
             <span className="text-emerald-400">Throttle</span>
             <span className="text-rose-400">Brake</span>
-            {caps.has_clutch && <span className="text-sky-300">Clutch</span>}
-            {caps.has_handbrake && <span className="text-amber-300">Handbrake</span>}
+            {charts.showClutch && <span className="text-sky-300">Clutch</span>}
+            {charts.showHandbrake && <span className="text-amber-300">Handbrake</span>}
           </div>
         </div>
         <svg
@@ -361,7 +324,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
               />
             </>
           )}
-          {caps.has_clutch && (
+          {charts.showClutch && (
             <path
               d={buildPath(primaryPoints, maxDist, W, 84, (p) => p.clt ?? 0, 0, 100)}
               fill="none"
@@ -370,7 +333,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
               opacity={0.8}
             />
           )}
-          {caps.has_handbrake && (
+          {charts.showHandbrake && (
             <path
               d={buildPath(primaryPoints, maxDist, W, 84, (p) => p.hb ?? 0, 0, 100)}
               fill="none"
@@ -395,11 +358,19 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
         </svg>
       </div>
 
-      {/* 4. Discipline-Adaptive Panel 4 */}
+      {/* 4. Capability-Adaptive Panel 4 */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-2.5">
-        <div className="mb-1 flex items-center justify-between text-[11px]">
-          <span className="font-semibold text-zinc-200">{p4.title}</span>
-          {p4.legend}
+        <div className="mb-1 flex items-center justify-between text-[11px] gap-2">
+          <span className="truncate font-semibold text-zinc-200">{p4.title}</span>
+          <div className="flex shrink-0 flex-wrap items-center gap-3 text-[10px]">
+            {p4.legendItems.map((item) => (
+              <span key={item.label} className={item.colorClass}>
+                {item.label === "Elevation"
+                  ? `Elev (${Math.round(elevRange.min)}–${Math.round(elevRange.max)}m)`
+                  : item.label}
+              </span>
+            ))}
+          </div>
         </div>
         <svg
           viewBox={`0 0 ${W} 76`}
@@ -407,7 +378,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
           onMouseMove={handlePointer}
           onMouseLeave={() => onHoverDist(null)}
         >
-          {caps.has_aero_drs &&
+          {p4.showAero &&
             primaryPoints.map((p, i) => {
               if (p.aero <= 0) return null;
               const x = (p.d / maxDist) * W;
@@ -416,7 +387,16 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
               return <rect key={`a-${i}`} x={x} y={0} width={bw} height={76} fill="#f59e0b" opacity={0.14} />;
             })}
 
-          {caps.has_abs_tc_channels &&
+          {p4.showOvertake &&
+            primaryPoints.map((p, i) => {
+              if (p.ot <= 0) return null;
+              const x = (p.d / maxDist) * W;
+              const nextD = primaryPoints[i + 1]?.d ?? p.d + 10;
+              const bw = Math.max(1.5, ((nextD - p.d) / maxDist) * W);
+              return <rect key={`ot-${i}`} x={x} y={0} width={bw} height={76} fill="#22d3ee" opacity={0.14} />;
+            })}
+
+          {p4.showAbsTc &&
             primaryPoints.map((p, i) => {
               const x = (p.d / maxDist) * W;
               const nextD = primaryPoints[i + 1]?.d ?? p.d + 10;
@@ -432,7 +412,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
               );
             })}
 
-          {caps.has_ers && (
+          {p4.showErs && (
             <path
               d={buildPath(primaryPoints, maxDist, W, 76, (p) => p.ers, 0, 100)}
               fill="none"
@@ -441,7 +421,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
             />
           )}
 
-          {!caps.has_ers && !caps.has_abs_tc_channels && discipline === "rally" && caps.has_elevation && (
+          {p4.showElevation && (
             <path
               d={buildPath(primaryPoints, maxDist, W, 76, (p) => p.z ?? elevRange.min, elevRange.min, elevRange.max)}
               fill="none"
@@ -450,7 +430,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
             />
           )}
 
-          {!caps.has_ers && !caps.has_abs_tc_channels && !(discipline === "rally" && caps.has_elevation) && (
+          {p4.showSteeringFallback && (
             <path
               d={buildPath(primaryPoints, maxDist, W, 76, (p) => p.str, -1, 1)}
               fill="none"
@@ -459,8 +439,18 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
             />
           )}
 
+          {p4.showRpmFallback && (
+            <path
+              d={buildPath(primaryPoints, maxDist, W, 76, (p) => p.rpm, 0, rpmCeiling)}
+              fill="none"
+              stroke="#f59e0b"
+              strokeWidth={1.3}
+              opacity={0.85}
+            />
+          )}
+
           <path
-            d={buildPath(primaryPoints, maxDist, W, 76, (p) => p.g, 0, maxGear)}
+            d={buildPath(primaryPoints, maxDist, W, 76, (p) => p.g, 0, p4.maxGear)}
             fill="none"
             stroke="#38bdf8"
             strokeWidth={1.8}
@@ -470,26 +460,28 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
       </div>
 
       {/* Toggleable Extra & Auto-Discovered Channel Pills */}
-      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mr-1">Channels:</span>
-        {extraOptions.map((opt) => {
-          const on = Boolean(activeExtras[opt.id]);
-          return (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => toggleExtra(opt.id)}
-              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium transition ${
-                on
-                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
+      {extraOptions.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mr-1">Channels:</span>
+          {extraOptions.map((opt) => {
+            const on = Boolean(activeExtras[opt.id]);
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => toggleExtra(opt.id)}
+                className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium transition ${
+                  on
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Rendered Toggleable Extra Charts */}
       {extraOptions
@@ -502,6 +494,10 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
             getter = (p) => p.str;
             minY = -1;
             maxY = 1;
+          } else if (opt.id === "rpm") {
+            getter = (p) => p.rpm;
+            minY = 0;
+            maxY = rpmCeiling;
           } else if (opt.id === "gforce") {
             getter = (p) => p.gx;
             minY = -4;

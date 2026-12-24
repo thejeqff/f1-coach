@@ -57,33 +57,14 @@ interface CoachChatProps {
   isMobileKeyboardOpen?: boolean;
 }
 
-import { formatSimShortName } from "../../shared/disciplineReferenceData";
+import { resolveSimUiConfig } from "../../shared/simUiConfig";
 
-function getQuickPrompts(session: SessionDetail | null): string[] {
-  const disc = session?.discipline ?? "formula";
-  if (disc === "gt") {
-    return [
-      "Debrief this GT stint — what went well and my top 2 focus areas?",
-      "Check my ABS/TC intervention %, hot tyre PSI, and brake temps.",
-      "Compare my selected laps for trail braking and corner exit traction.",
-      "What setup tweak (bias, TC, or pressures) should I test next?",
-    ];
-  }
-  if (disc === "rally") {
-    return [
-      "Debrief this stage run — where was my rhythm best and what can I tighten up?",
-      "How do my left-foot braking, handbrake hairpins, and drift slip angles look?",
-      "Analyze my corner entries, elevation changes, and jump control.",
-      "Suggest one fun stage-consistency drill for my next run.",
-    ];
-  }
-  return [
-    "Debrief this session — what went well and what are my top 2 focus areas?",
-    "Compare my selected laps and tell me where I'm leaving the most time.",
-    "How are my braking, tyre temps, and pedal inputs looking?",
-    "Based on my current assists and goals, what's a fun next skill drill to try?",
-  ];
-}
+const DEFAULT_QUICK_PROMPTS = [
+  "Debrief my latest session — what went well and what are my top 2 focus areas?",
+  "Compare my recent laps or runs and tell me where I'm leaving the most time.",
+  "How are my braking, tyre temps, and pedal inputs looking?",
+  "Based on my current assists and goals, what's a fun next skill drill to try?",
+];
 
 export const CoachChat: React.FC<CoachChatProps> = ({
   messages,
@@ -118,6 +99,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   const [stalledBusy, setStalledBusy] = useState(false);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const ui = activeSession ? resolveSimUiConfig(activeSession) : null;
   const hasInitialScrolledRef = useRef(false);
   const wasNearBottomRef = useRef(true);
   const prevVisibleRef = useRef(isVisible);
@@ -482,7 +464,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           isMobileKeyboardOpen ? "hidden lg:flex" : "flex"
         } shrink-0 gap-1.5 overflow-x-auto border-t border-zinc-800/70 bg-zinc-950/40 px-3 py-2`}
       >
-        {getQuickPrompts(activeSession).map((q) => (
+        {(ui ? ui.quickPrompts : DEFAULT_QUICK_PROMPTS).map((q) => (
           <button
             key={q}
             disabled={sending}
@@ -564,10 +546,10 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               <span className="truncate">
                 Prioritize{" "}
                 <strong className="text-emerald-400">
-                  {activeSession.track_city} ({formatSimShortName(activeSession.sim, activeSession.game_display_name)})
+                  {activeSession.track_city} ({ui?.chatContextTag ?? activeSession.game_display_name})
                 </strong>
-                {primaryLapNum !== null && ` · ${activeSession.session_format === "stage" ? "Run" : "Lap"} ${primaryLapNum}`}
-                {compareLapNum !== null && ` vs ${activeSession.session_format === "stage" ? "Run" : "Lap"} ${compareLapNum}`}
+                {primaryLapNum !== null && ` · ${ui?.unitLabel ?? "Lap"} ${primaryLapNum}`}
+                {compareLapNum !== null && ` vs ${ui?.unitLabel ?? "Lap"} ${compareLapNum}`}
                 <span className="text-zinc-500"> · all sims searchable</span>
               </span>
             </label>
@@ -593,7 +575,9 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                   handleSubmit(e);
                 }
               }}
-              placeholder="Ask your race engineer about your laps, corners, setup, or next skill..."
+              placeholder={`Ask your race engineer about your ${
+                ui?.unitLabel === "Run" ? "stage runs" : "laps"
+              }, corners, setup, or next skill...`}
               className="col-start-1 row-start-1 h-full max-h-32 min-h-[76px] w-full resize-none overflow-y-auto overscroll-contain break-words [overflow-wrap:anywhere] rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-3 text-base leading-6 text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none sm:max-h-36"
             />
           </div>

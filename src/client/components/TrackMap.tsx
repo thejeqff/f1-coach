@@ -1,4 +1,5 @@
 import React, { useMemo } from "react";
+import type { ResolvedSimUiConfig } from "../../shared/simUiConfig";
 import type { CornerMetric, SessionCapabilities, SessionFormat, TracePoint } from "../../shared/types";
 import { kphToMph } from "../../shared/units";
 
@@ -10,6 +11,7 @@ interface TrackMapProps {
   trackCity: string;
   sessionFormat?: SessionFormat;
   capabilities?: SessionCapabilities;
+  uiConfig?: ResolvedSimUiConfig;
 }
 
 function speedToColor(spd: number, minSpd: number, maxSpd: number): string {
@@ -27,9 +29,19 @@ export const TrackMap: React.FC<TrackMapProps> = ({
   trackCity,
   sessionFormat = "circuit",
   capabilities,
+  uiConfig,
 }) => {
   const isStage = sessionFormat === "stage";
-  const isReconstructed = Boolean(capabilities?.gps_reconstructed);
+  const isReconstructed = Boolean((uiConfig?.capabilities ?? capabilities)?.gps_reconstructed);
+  const readoutMode =
+    uiConfig?.trackMapReadout ??
+    (capabilities?.has_ers
+      ? "ers"
+      : capabilities?.has_abs_tc_channels
+        ? "abs_tc"
+        : capabilities?.has_elevation
+          ? "elevation"
+          : "throttle");
 
   const geom = useMemo(() => {
     const valid = points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && (p.x !== 0 || p.y !== 0));
@@ -204,15 +216,17 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           <span>Dist: {Math.round(activePoint.d)}m</span>
           <span className="text-emerald-400">{kphToMph(activePoint.spd)} mph</span>
           <span>G{activePoint.g}</span>
-          {capabilities?.has_ers ? (
+          {readoutMode === "ers" ? (
             <span>ERS {activePoint.ers}%</span>
-          ) : capabilities?.has_abs_tc_channels ? (
+          ) : readoutMode === "abs_tc" ? (
             <span>
               {(activePoint.abs ?? 0) > 0.01 ? "ABS " : ""}
               {(activePoint.tc ?? 0) > 0.01 ? "TC" : (activePoint.abs ?? 0) <= 0.01 ? "Clean" : ""}
             </span>
-          ) : capabilities?.has_elevation && activePoint.z !== undefined ? (
+          ) : readoutMode === "elevation" && activePoint.z !== undefined ? (
             <span>Elev {Math.round(activePoint.z)}m</span>
+          ) : readoutMode === "rpm" && activePoint.rpm > 0 ? (
+            <span>{activePoint.rpm.toLocaleString()} rpm</span>
           ) : (
             <span>Thr {activePoint.thr}%</span>
           )}

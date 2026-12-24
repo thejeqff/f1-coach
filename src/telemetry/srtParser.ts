@@ -36,6 +36,27 @@ const MS_TO_KPH = 3.6;
 const STARTUP_SYNC_WINDOW = 300;
 const RAW_SRT_FILENAME_RE = /^F1(\d{4})-(\d{13})\.csv$/i;
 
+export function isF1SrtHeader(cols: Set<string>): boolean {
+  if (
+    cols.has("tc_lvl") ||
+    cols.has("abs_lvl") ||
+    cols.has("tyre_tempCore_0") ||
+    cols.has("track_grip_status") ||
+    cols.has("brake_pad_thick_0")
+  ) {
+    return false;
+  }
+  return (
+    cols.has("ers_store_energy") ||
+    cols.has("ers_store") ||
+    cols.has("activeAero_mode") ||
+    cols.has("regulations_2026") ||
+    cols.has("drs_allowed") ||
+    cols.has("ruleSet") ||
+    (cols.has("drs") && (cols.has("ers_deploy_mode") || cols.has("ers_deployMode")))
+  );
+}
+
 export const TRACK_ID_TO_CITY: Record<string, string> = {
   sakhir: "Sakhir",
   bahrain: "Sakhir",
@@ -528,6 +549,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
     let fuelMax = 0;
     let todMin = Infinity;
     let maxLapNum = 0;
+    let maxGearObserved = 0;
 
     // Lap accumulators (preserve chronological insertion order)
     const lapsMap = new Map<number, RawLapAcc>();
@@ -666,6 +688,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const brake = getNum(parts, "brake", 0);
       const steering = getNum(parts, "steering", 0);
       const gear = Math.round(getNum(parts, "gear", 0));
+      if (gear > maxGearObserved && gear <= 10) maxGearObserved = gear;
       const rpm = Math.round(getNum(parts, "rpm", 0));
       const ersStorePct = (getNum(parts, "ers_store", 0) / 4_000_000) * 100;
       const activeAero = Math.round(getNum(parts, "activeAero_mode", 0));
@@ -1140,26 +1163,27 @@ export class F1SrtAdapter implements TelemetryAdapter {
         constantGroups["Auto-Discovered Parameters"] = discovered.constants;
       }
 
+      const hasCol = (name: string) => colIdx[name] !== undefined;
       const capabilities: SessionCapabilities = {
-        has_ers: true,
-        has_aero_drs: true,
-        has_overtake: Number.isFinite(regYearNum) && regYearNum >= 2026,
+        has_ers: hasCol("ers_store") || hasCol("ers_deployMode"),
+        has_aero_drs: hasCol("activeAero_mode") || hasCol("drs"),
+        has_overtake: hasCol("overtake") || (Number.isFinite(regYearNum) && regYearNum >= 2026),
         has_abs_tc_channels: false,
         has_clutch: false,
         has_handbrake: false,
-        has_tyre_temps: true,
+        has_tyre_temps: hasCol("tyre_temp_0"),
         has_tyre_pressures: false,
-        has_tyre_wear: true,
+        has_tyre_wear: hasCol("tyre_wear_0"),
         has_brake_temps: false,
         has_suspension: false,
-        has_slip: true,
-        has_terrain: true,
-        has_fuel: true,
+        has_slip: hasCol("wheel_slip_ratio_0"),
+        has_terrain: hasCol("terrain_0"),
+        has_fuel: hasCol("fuel"),
         fuel_unit: "kg",
-        has_gps: true,
+        has_gps: hasCol("world_position_X") && hasCol("world_position_Y"),
         has_elevation: false,
         has_yaw: false,
-        max_gear: 8,
+        max_gear: Math.max(8, maxGearObserved),
         ...(extraMeta.length > 0 ? { extra_channels: extraMeta } : {}),
       };
 

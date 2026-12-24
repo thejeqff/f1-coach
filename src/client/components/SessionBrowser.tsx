@@ -1,6 +1,12 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ArrowUpDown, Calendar, Pencil, Search, Trash2, X } from "lucide-react";
-import { formatSimShortName } from "../../shared/disciplineReferenceData";
+import {
+  formatSessionTypeLabel,
+  getAvailableBrowserTypeFilters,
+  matchesBrowserTypeFilter,
+  resolveSimUiConfig,
+  type BrowserTypeFilter,
+} from "../../shared/simUiConfig";
 import type { SessionListItem } from "../../shared/types";
 import { formatLapTime } from "../api";
 
@@ -14,16 +20,6 @@ interface SessionBrowserProps {
 }
 
 type SortKey = "date" | "best_lap" | "track";
-type TypeFilter = "ALL" | "GP" | "RACE" | "SPRINT" | "QUALI" | "FP" | "STAGE" | "TIME TRIAL";
-
-function matchesTypeFilter(sessionType: string, filter: TypeFilter): boolean {
-  if (filter === "ALL") return true;
-  const st = sessionType.toUpperCase();
-  if (filter === "QUALI") return st === "Q" || st.startsWith("Q") || st.startsWith("SQ");
-  if (filter === "FP") return st.startsWith("FP") || st === "PRACTICE";
-  if (filter === "TIME TRIAL") return st === "TIME TRIAL" || st === "TIME_TRIAL";
-  return st === filter;
-}
 
 export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   sessions,
@@ -36,38 +32,101 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   const [query, setQuery] = useState("");
   const [simFilter, setSimFilter] = useState<string>("ALL");
   const [discFilter, setDiscFilter] = useState<string>("ALL");
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>("ALL");
+  const [regFilter, setRegFilter] = useState<string>("ALL");
+  const [typeFilter, setTypeFilter] = useState<BrowserTypeFilter>("ALL");
   const [trackFilter, setTrackFilter] = useState<string>("ALL");
   const [sortBy, setSortBy] = useState<SortKey>("date");
 
-  const uniqueSims = useMemo(
-    () =>
-      [...new Map(sessions.map((s) => [s.sim, formatSimShortName(s.sim, s.game_display_name)])).entries()].sort(
-        (a, b) => a[1].localeCompare(b[1])
-      ),
+  const enriched = useMemo(
+    () => sessions.map((s) => ({ session: s, ui: resolveSimUiConfig(s) })),
     [sessions]
   );
 
-  const uniqueDisciplines = useMemo(
-    () => [...new Set(sessions.map((s) => s.discipline || "formula"))].sort(),
-    [sessions]
+  const uniqueSims = useMemo(
+    () =>
+      [...new Map(enriched.map(({ ui }) => [ui.effectiveSim, ui.simShort])).entries()].sort(
+        (a, b) => a[1].localeCompare(b[1])
+      ),
+    [enriched]
+  );
+
+  const scopedBySim = useMemo(
+    () =>
+      simFilter === "ALL"
+        ? enriched
+        : enriched.filter(({ ui }) => ui.effectiveSim === simFilter),
+    [enriched, simFilter]
+  );
+
+  const uniqueDisciplines = useMemo<string[]>(
+    () =>
+      [...new Set(scopedBySim.map(({ session }) => String(session.discipline || "formula")))].sort(),
+    [scopedBySim]
   );
 
   const uniqueTracks = useMemo(
-    () => [...new Set(sessions.map((s) => s.track_city).filter(Boolean))].sort(),
-    [sessions]
+    () => [...new Set(scopedBySim.map(({ session }) => session.track_city).filter(Boolean))].sort(),
+    [scopedBySim]
   );
+
+  const uniqueRegYears = useMemo(
+    () =>
+      [
+        ...new Set(
+          scopedBySim
+            .filter(({ session, ui }) => ui.hasRegulationYear && Boolean(session.regulation_year?.trim()))
+            .map(({ session }) => session.regulation_year.trim())
+        ),
+      ].sort((a, b) => b.localeCompare(a)),
+    [scopedBySim]
+  );
+
+  const availableTypeFilters = useMemo(
+    () => getAvailableBrowserTypeFilters(scopedBySim.map(({ session }) => session)),
+    [scopedBySim]
+  );
+
+  useEffect(() => {
+    if (simFilter !== "ALL" && !uniqueSims.some(([id]) => id === simFilter)) {
+      setSimFilter("ALL");
+    }
+    if (discFilter !== "ALL" && !uniqueDisciplines.includes(discFilter)) {
+      setDiscFilter("ALL");
+    }
+    if (trackFilter !== "ALL" && !uniqueTracks.includes(trackFilter)) {
+      setTrackFilter("ALL");
+    }
+    if (regFilter !== "ALL" && !uniqueRegYears.includes(regFilter)) {
+      setRegFilter("ALL");
+    }
+    if (typeFilter !== "ALL" && !availableTypeFilters.some((f) => f.id === typeFilter)) {
+      setTypeFilter("ALL");
+    }
+  }, [
+    simFilter,
+    discFilter,
+    trackFilter,
+    regFilter,
+    typeFilter,
+    uniqueSims,
+    uniqueDisciplines,
+    uniqueTracks,
+    uniqueRegYears,
+    availableTypeFilters,
+  ]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = sessions.filter((s) => {
-      if (simFilter !== "ALL" && s.sim !== simFilter) return false;
+    const list = scopedBySim.filter(({ session: s, ui }) => {
       if (discFilter !== "ALL" && (s.discipline || "formula") !== discFilter) return false;
-      if (!matchesTypeFilter(s.session_type, typeFilter)) return false;
+      if (regFilter !== "ALL" && (!ui.hasRegulationYear || s.regulation_year !== regFilter)) return false;
+      if (!matchesBrowserTypeFilter(s.session_type, typeFilter)) return false;
       if (trackFilter !== "ALL" && s.track_city !== trackFilter) return false;
       if (!q) return true;
       const haystack = [
         s.sim,
+        ui.effectiveSim,
+        ui.simShort,
         s.game_display_name,
         s.discipline ?? "",
         s.car_class ?? "",
@@ -75,8 +134,8 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
         s.track_city,
         s.track_raw,
         s.car_id,
-        s.session_type,
-        s.regulation_year,
+        formatSessionTypeLabel(s.session_type),
+        ui.hasRegulationYear ? s.regulation_year : "",
         s.weather,
         s.filename,
         s.user_notes ?? "",
@@ -88,16 +147,22 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
     return [...list].sort((a, b) => {
       if (sortBy === "best_lap") {
-        const la = a.best_lap_s ?? Number.POSITIVE_INFINITY;
-        const lb = b.best_lap_s ?? Number.POSITIVE_INFINITY;
+        const la = a.session.best_lap_s ?? Number.POSITIVE_INFINITY;
+        const lb = b.session.best_lap_s ?? Number.POSITIVE_INFINITY;
         return la - lb;
       }
       if (sortBy === "track") {
-        return a.track_city.localeCompare(b.track_city) || b.recorded_at.localeCompare(a.recorded_at);
+        return (
+          a.session.track_city.localeCompare(b.session.track_city) ||
+          b.session.recorded_at.localeCompare(a.session.recorded_at)
+        );
       }
-      return b.recorded_at.localeCompare(a.recorded_at) || b.created_at.localeCompare(a.created_at);
+      return (
+        b.session.recorded_at.localeCompare(a.session.recorded_at) ||
+        b.session.created_at.localeCompare(a.session.created_at)
+      );
     });
-  }, [sessions, query, simFilter, discFilter, typeFilter, trackFilter, sortBy]);
+  }, [scopedBySim, query, discFilter, regFilter, typeFilter, trackFilter, sortBy]);
 
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3 shadow-lg">
@@ -147,6 +212,19 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
           </select>
         )}
 
+        {uniqueRegYears.length > 1 && (
+          <select
+            value={regFilter}
+            onChange={(e) => setRegFilter(e.target.value)}
+            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500 focus:outline-none"
+          >
+            <option value="ALL">All Regs</option>
+            {uniqueRegYears.map((yr) => (
+              <option key={yr} value={yr}>{yr} Regs</option>
+            ))}
+          </select>
+        )}
+
         <select
           value={trackFilter}
           onChange={(e) => setTrackFilter(e.target.value)}
@@ -182,18 +260,18 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1">
-          {(["ALL", "GP", "RACE", "SPRINT", "QUALI", "FP", "STAGE", "TIME TRIAL"] as TypeFilter[]).map((tf) => (
+          {availableTypeFilters.map((tf) => (
             <button
-              key={tf}
+              key={tf.id}
               type="button"
-              onClick={() => setTypeFilter(tf)}
+              onClick={() => setTypeFilter(tf.id)}
               className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                typeFilter === tf
+                typeFilter === tf.id
                   ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
                   : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              {tf === "ALL" ? "All Types" : tf}
+              {tf.label}
             </button>
           ))}
         </div>
@@ -208,9 +286,8 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
             No telemetry sessions match your filters.
           </div>
         ) : (
-          filtered.map((s) => {
+          filtered.map(({ session: s, ui }) => {
             const isActive = s.id === activeSessionId;
-            const simShort = formatSimShortName(s.sim, s.game_display_name);
             return (
               <div
                 key={s.id}
@@ -228,11 +305,16 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-xs font-semibold text-zinc-100">{s.track_city}</span>
                     <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                      {simShort}
+                      {ui.simShort}
                     </span>
                     <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-200">
-                      {s.session_type}
+                      {formatSessionTypeLabel(s.session_type)}
                     </span>
+                    {ui.regYearBadgeText && (
+                      <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                        {ui.regYearBadgeText}
+                      </span>
+                    )}
                     {s.car_class && (
                       <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300">
                         {s.car_class}

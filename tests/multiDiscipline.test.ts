@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
-import { parseTelemetryFile } from "../src/telemetry/registry";
+import { F1SrtAdapter, parseTelemetryFile } from "../src/telemetry/registry";
+import { isF1SrtHeader } from "../src/telemetry/srtParser";
 import {
   computeDownshiftBlipMask,
   computeLapInputMetricsFrom60Hz,
@@ -127,6 +128,7 @@ describe("Multi-discipline telemetry & future-proofing", () => {
 
     expect(payload.sim).toBe("acc");
     expect(payload.discipline).toBe("gt");
+    expect(payload.regulation_year).toBe("");
     expect(payload.car_id).toBe("BMW M4 GT3");
     expect(payload.car_class).toBe("GT3");
     expect(payload.track_city).toBe("Imola");
@@ -607,5 +609,30 @@ describe("Multi-discipline telemetry & future-proofing", () => {
       env
     );
     expect(await dupRes.json()).toEqual({ id: "legacy-acc-id", status: "duplicate", skipped: true });
+  });
+
+  it("unifies F1 SRT header detection to recognize real F1 24/25/26/27 exports and reject ACC headers", () => {
+    const adapter = new F1SrtAdapter();
+    const probe = (filename: string, cols: string[]) => {
+      const headerText = cols.join("\t") + "\n";
+      return {
+        filename,
+        ext: ".csv",
+        headerText,
+        magicBytes: new TextEncoder().encode(headerText),
+      };
+    };
+
+    expect(isF1SrtHeader(new Set(["ers_store", "ers_deployMode", "gear", "throttle"]))).toBe(true);
+    expect(isF1SrtHeader(new Set(["regulations_2026", "throttle", "brake"]))).toBe(true);
+    expect(isF1SrtHeader(new Set(["ruleSet", "throttle", "brake"]))).toBe(true);
+    expect(isF1SrtHeader(new Set(["drs", "ers_deployMode"]))).toBe(true);
+    expect(isF1SrtHeader(new Set(["ers_store", "tc_lvl", "abs_lvl"]))).toBe(false);
+    expect(isF1SrtHeader(new Set(["drs", "tyre_tempCore_0", "track_grip_status"]))).toBe(false);
+
+    expect(adapter.canHandle(probe("F12025-1746605532257.csv", ["lap_number", "ers_store", "drs"]))).toBe(true);
+    expect(adapter.canHandle(probe("F12026-1746605532257.csv", ["lap_number", "activeAero_mode", "regulations_2026"]))).toBe(true);
+    expect(adapter.canHandle(probe("F12027-1800000000000.csv", ["lap_number", "ers_store_energy"]))).toBe(true);
+    expect(adapter.canHandle(probe("ACC-1746605532257.csv", ["lapNum", "tc_lvl", "abs_lvl", "ers_store"]))).toBe(false);
   });
 });

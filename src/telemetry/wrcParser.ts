@@ -264,7 +264,6 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
         ? surfaceRaw
         : "gravel";
     const recordedAt = meta["recorded_at"] || new Date().toISOString();
-    const regYear = recordedAt.slice(0, 4);
 
     const caps: SessionCapabilities = {
       has_ers: false,
@@ -428,7 +427,7 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
       track_raw: stageName,
       track_city: stageName,
       track_length_m: Math.round(stageLengthHint || (laps[0]?.discipline_metrics?.stage_distance_m ?? 0)),
-      regulation_year: regYear,
+      regulation_year: "",
       discipline: "rally",
       car_class: carClass,
       session_format: "stage",

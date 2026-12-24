@@ -29,6 +29,7 @@ import {
   selectExtraChannels,
   shouldConsiderExtraChannel,
 } from "./analysisCore";
+import { isF1SrtHeader } from "./srtParser";
 import type {
   ParseOutput,
   ParseProgress,
@@ -133,19 +134,7 @@ function detectSimFromFile(filename: string, headerCols: Set<string>): {
     sim = prefix.toLowerCase();
   }
 
-  const yearMatch = recordedAt.match(/^(\d{4})/);
-  const regYear = yearMatch ? yearMatch[1] : String(new Date().getUTCFullYear());
-
-  return { sim, display, recordedAt, regYear };
-}
-
-function isF1SrtHeader(cols: Set<string>): boolean {
-  return (
-    cols.has("ers_store_energy") ||
-    cols.has("activeAero_mode") ||
-    cols.has("drs_allowed") ||
-    (cols.has("drs") && cols.has("ers_deploy_mode"))
-  );
+  return { sim, display, recordedAt, regYear: "" };
 }
 
 interface RawSrtRow {
@@ -792,7 +781,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       has_aero_drs: false,
       has_overtake: false,
       has_abs_tc_channels: hasAbsCol || hasTcCol || hasAbsActive || hasTcActive,
-      has_clutch: hasClutchCol && (isAcc || hasClutchActive),
+      has_clutch: hasClutchCol && hasClutchActive,
       has_handbrake: hasHandbrakeCol && hasHandbrakeActive,
       has_tyre_temps: hasTyreTempCol,
       has_tyre_pressures: hasTyrePressCol && rawPressSamples.length > 0,
@@ -846,6 +835,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       const isValid = !isPartial && !anyInvalid && lapTimeS > 10;
 
       const full = createEmptyFullLapTrace(lapNumber, sampleRateHz, caps);
+      if (hasClutchCol && !full.clt) full.clt = [];
       let reconX: number[] | null = null;
       let reconY: number[] | null = null;
       if (!hasGps) {
@@ -1072,7 +1062,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         : modeLabel === "Race"
           ? "RACE"
           : modeLabel === "Hotlap" || modeLabel === "Time Attack"
-            ? "TIME_TRIAL"
+            ? "TIME TRIAL"
             : "PRACTICE";
 
     const validCount = laps.filter((l) => l.is_valid).length;

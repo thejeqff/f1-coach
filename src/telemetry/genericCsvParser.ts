@@ -575,7 +575,7 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       track_raw: meta["venue"] || meta["track"] || trackCity,
       track_city: trackCity,
       track_length_m: trackLengthM,
-      regulation_year: recordedAt.slice(0, 4),
+      regulation_year: "",
       discipline,
       session_format: sessionFormat,
       surface_type: "tarmac",

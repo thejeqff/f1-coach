@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { formatSimShortName } from "../../shared/disciplineReferenceData";
+import { resolveBaseSimUiProfile } from "../../shared/simUiConfig";
 import {
   inferSessionCapabilities,
   type KnownTelemetryFile,
@@ -48,6 +49,8 @@ function hydrateSessionCapabilities(row: Record<string, unknown>): SessionCapabi
   const parsedCaps = parseJsonObject<Partial<SessionCapabilities>>(row.capabilities_json);
   return inferSessionCapabilities({
     sim: String(row.sim || "ea_f1"),
+    filename: row.filename ? String(row.filename) : undefined,
+    game_display_name: row.game_display_name ? String(row.game_display_name) : undefined,
     discipline: row.discipline ? String(row.discipline) : undefined,
     regulation_year: row.regulation_year ? String(row.regulation_year) : undefined,
     capabilities: parsedCaps,
@@ -367,10 +370,20 @@ telemetryRoutes.post("/", async (c) => {
   const sessionFormat: SessionFormat = payload.session_format || "circuit";
   const surfaceType: SurfaceType = payload.surface_type || "tarmac";
   const sampleRateHz = Number(payload.sample_rate_hz || 60);
-  const capabilities = inferSessionCapabilities({
+  const uiProfile = resolveBaseSimUiProfile(
     sim,
     discipline,
-    regulation_year: payload.regulation_year,
+    sessionFormat,
+    payload.filename,
+    payload.game_display_name
+  );
+  const normalizedRegYear = uiProfile.hasRegulationYear ? payload.regulation_year || "" : "";
+  const capabilities = inferSessionCapabilities({
+    sim,
+    filename: payload.filename,
+    game_display_name: payload.game_display_name,
+    discipline,
+    regulation_year: normalizedRegYear,
     capabilities: payload.capabilities,
   });
   const incomingFileSize = Math.max(0, Math.round(Number(payload.source_file_size || 0)));
@@ -386,6 +399,8 @@ telemetryRoutes.post("/", async (c) => {
        AND (
          recorded_at = ?
          OR track_city = ?
+         OR capabilities_json = '{}'
+         OR capabilities_json IS NULL
        )
      ORDER BY created_at DESC
      LIMIT 1`
@@ -429,7 +444,11 @@ telemetryRoutes.post("/", async (c) => {
     const keptReason = isManual ? String(existing.session_reason || "Manually edited by user") : payload.session_reason;
     const keptTrackCity = isManual ? String(existing.track_city || payload.track_city) : payload.track_city;
     const keptCarId = isManual ? String(existing.car_id || payload.car_id) : payload.car_id;
-    const keptRegYear = isManual ? String(existing.regulation_year || payload.regulation_year) : payload.regulation_year;
+    const keptRegYear = uiProfile.hasRegulationYear
+      ? isManual
+        ? String(existing.regulation_year || normalizedRegYear)
+        : normalizedRegYear
+      : "";
 
     await putTraceBundle(c.env.TELEMETRY_BUCKET, r2Key, payload.traces ?? []);
 
@@ -528,7 +547,7 @@ telemetryRoutes.post("/", async (c) => {
       payload.track_raw,
       payload.track_city,
       payload.track_length_m,
-      payload.regulation_year,
+      normalizedRegYear,
       discipline,
       payload.car_class?.trim() || "",
       sessionFormat,
@@ -561,7 +580,11 @@ telemetryRoutes.post("/", async (c) => {
     await c.env.DB.batch(buildLapInsertStatements(c.env.DB, sessionId, payload.laps));
   }
 
-  await updateProfileStats(c.env.DB, { ...payload, sim, discipline }, sessionId);
+  await updateProfileStats(
+    c.env.DB,
+    { ...payload, sim, discipline, regulation_year: normalizedRegYear },
+    sessionId
+  );
 
   return c.json({ id: sessionId, status: "saved" }, 201);
 });
@@ -605,9 +628,13 @@ const VALID_SURFACES = new Set<string>(["tarmac", "wet_tarmac", "gravel", "snow"
 
 telemetryRoutes.patch("/:id", async (c) => {
   const id = c.req.param("id");
-  const existing = await c.env.DB.prepare("SELECT id FROM sessions WHERE id = ?")
+  const existing = await c.env.DB.prepare(
+    `SELECT id, sim, game_display_name, filename, discipline,
+            session_format, regulation_year, capabilities_json
+     FROM sessions WHERE id = ?`
+  )
     .bind(id)
-    .first<{ id: string }>();
+    .first<Record<string, unknown>>();
   if (!existing) {
     return c.json({ error: "Session not found" }, 404);
   }
@@ -616,6 +643,34 @@ telemetryRoutes.patch("/:id", async (c) => {
   const sets: string[] = [];
   const params: unknown[] = [];
 
+  const oldSim = String(existing.sim || "ea_f1");
+  const oldDiscipline = String(existing.discipline || (oldSim === "ea_f1" ? "formula" : "other"));
+  const oldFormat = String(existing.session_format || "circuit");
+  const oldDisplayName = String(existing.game_display_name || "");
+  const oldRegYear = String(existing.regulation_year || "");
+  const filename = String(existing.filename || "");
+
+  let nextSim = oldSim;
+  let nextDisplayName = oldDisplayName;
+  let nextDiscipline = oldDiscipline;
+  let nextFormat = oldFormat;
+  let nextRegYear = oldRegYear;
+  let simChanged = false;
+  let disciplineChanged = false;
+
+  if (typeof body.sim === "string" && body.sim.trim()) {
+    const cleanSim = body.sim.trim().toLowerCase().slice(0, 48);
+    sets.push("sim = ?");
+    params.push(cleanSim);
+    nextSim = cleanSim;
+    simChanged = cleanSim !== oldSim;
+  }
+  if (typeof body.game_display_name === "string" && body.game_display_name.trim()) {
+    const cleanDisplay = body.game_display_name.trim().slice(0, 80);
+    sets.push("game_display_name = ?");
+    params.push(cleanDisplay);
+    nextDisplayName = cleanDisplay;
+  }
   if (typeof body.session_type === "string" && body.session_type.trim()) {
     sets.push("session_type = ?", "session_confidence = ?", "session_reason = ?");
     params.push(body.session_type.trim(), "manual", "Manually edited by user");
@@ -628,13 +683,11 @@ telemetryRoutes.patch("/:id", async (c) => {
     sets.push("car_id = ?");
     params.push(body.car_id.trim());
   }
-  if (typeof body.regulation_year === "string" && body.regulation_year.trim()) {
-    sets.push("regulation_year = ?");
-    params.push(body.regulation_year.trim().slice(0, 16));
-  }
   if (typeof body.discipline === "string" && VALID_DISCIPLINES.has(body.discipline)) {
     sets.push("discipline = ?");
     params.push(body.discipline);
+    nextDiscipline = body.discipline;
+    disciplineChanged = body.discipline !== oldDiscipline;
   }
   if (typeof body.car_class === "string") {
     sets.push("car_class = ?");
@@ -643,6 +696,7 @@ telemetryRoutes.patch("/:id", async (c) => {
   if (typeof body.session_format === "string" && VALID_FORMATS.has(body.session_format)) {
     sets.push("session_format = ?");
     params.push(body.session_format);
+    nextFormat = body.session_format;
   }
   if (typeof body.surface_type === "string" && VALID_SURFACES.has(body.surface_type)) {
     sets.push("surface_type = ?");
@@ -651,6 +705,43 @@ telemetryRoutes.patch("/:id", async (c) => {
   if (typeof body.user_notes === "string") {
     sets.push("user_notes = ?");
     params.push(body.user_notes.trim());
+  }
+
+  const uiProfile = resolveBaseSimUiProfile(
+    nextSim,
+    nextDiscipline,
+    nextFormat,
+    filename,
+    nextDisplayName
+  );
+  if (uiProfile.hasRegulationYear) {
+    if (typeof body.regulation_year === "string" && body.regulation_year.trim()) {
+      const cleanYear = body.regulation_year.trim().slice(0, 16);
+      sets.push("regulation_year = ?");
+      params.push(cleanYear);
+      nextRegYear = cleanYear;
+    }
+  } else if (simChanged || disciplineChanged || oldRegYear !== "") {
+    sets.push("regulation_year = ?");
+    params.push("");
+    nextRegYear = "";
+  }
+
+  const parsedCaps = parseJsonObject<Partial<SessionCapabilities>>(existing.capabilities_json);
+  const existingCapsEmpty = !parsedCaps || Object.keys(parsedCaps).length === 0;
+  if (simChanged || disciplineChanged || existingCapsEmpty) {
+    const recomputedCaps = inferSessionCapabilities({
+      sim: nextSim,
+      filename,
+      game_display_name: nextDisplayName,
+      discipline: nextDiscipline,
+      regulation_year: nextRegYear,
+      // When sim or discipline changes on a misclassified row, re-infer defaults from scratch
+      // rather than keeping stale F1/non-F1 flags from the previous classification.
+      capabilities: simChanged || disciplineChanged ? undefined : parsedCaps,
+    });
+    sets.push("capabilities_json = ?");
+    params.push(JSON.stringify(recomputedCaps));
   }
 
   if (sets.length === 0) {

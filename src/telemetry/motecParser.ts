@@ -675,6 +675,11 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
         full.x.push(round1(xyX[i] ?? 0));
         full.y.push(round1(xyY[i] ?? 0));
 
+        let psiSum = 0;
+        let psiCount = 0;
+        let btSum = 0;
+        let btCount = 0;
+
         for (let w = 0; w < 4; w++) {
           const sl = chSlip[w] ? sampleAt(chSlip[w], ts) : 0;
           const tt = chTyreT[w] ? convertUnit(sampleAt(chTyreT[w], ts), chTyreT[w]!.unit, "c") : 0;
@@ -687,12 +692,22 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
             if (tt > maxTyreTemp) maxTyreTemp = tt;
           }
           if (full.tyre_p && chTyreP[w]) {
-            full.tyre_p[w].push(round1(convertUnit(sampleAt(chTyreP[w], ts), chTyreP[w]!.unit, "psi")));
+            const pPsi = round1(convertUnit(sampleAt(chTyreP[w], ts), chTyreP[w]!.unit, "psi"));
+            full.tyre_p[w].push(pPsi);
+            if (pPsi > 0) {
+              psiSum += pPsi;
+              psiCount++;
+            }
           } else if (full.tyre_p) {
             full.tyre_p[w].push(0);
           }
           if (full.brake_t && chBrakeT[w]) {
-            full.brake_t[w].push(round1(convertUnit(sampleAt(chBrakeT[w], ts), chBrakeT[w]!.unit, "c")));
+            const btC = round1(convertUnit(sampleAt(chBrakeT[w], ts), chBrakeT[w]!.unit, "c"));
+            full.brake_t[w].push(btC);
+            if (btC > 0) {
+              btSum += btC;
+              btCount++;
+            }
           } else if (full.brake_t) {
             full.brake_t[w].push(0);
           }
@@ -720,6 +735,8 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
           }
         }
 
+        const avgPsi = caps.has_tyre_pressures && psiCount > 0 ? round1(psiSum / psiCount) : undefined;
+        const avgBt = caps.has_brake_temps && btCount > 0 ? round1(btSum / btCount) : undefined;
         const isHi = brk >= 5 || Math.abs(str) >= 0.08 || Math.abs(gy) >= 0.9 || absV > 0.01 || tcV > 0.01 ? 1 : 0;
         tracePoints.push({
           d: round1(ld.d[i]),
@@ -743,6 +760,8 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
           ...(caps.has_abs_tc_channels ? { abs: round2(absV), tc: round2(tcV) } : {}),
           ...(caps.has_elevation ? { z: round1(zV) } : {}),
           ...(caps.has_yaw ? { yaw: round1(yawDeg) } : {}),
+          ...(avgPsi !== undefined ? { tp: avgPsi } : {}),
+          ...(avgBt !== undefined ? { bt: avgBt } : {}),
           ...(Object.keys(extraPt).length > 0 ? { extra: extraPt } : {}),
         });
       }
@@ -798,7 +817,6 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
     if (bestLapIdx >= 0) laps[bestLapIdx].is_best = true;
 
     const recordedAt = parseMotecDate(parsed.date, parsed.time);
-    const regYear = recordedAt.slice(0, 4);
     const constantGroups: Record<string, Record<string, string>> = {};
     if (Object.keys(autoConstants).length > 0) {
       constantGroups["Auto-Discovered Parameters"] = autoConstants;
@@ -812,7 +830,7 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
       track_raw: parsed.venue || trackCity,
       track_city: trackCity,
       track_length_m: trackLengthM,
-      regulation_year: regYear,
+      regulation_year: "",
       discipline,
       car_class: carClass || undefined,
       session_format: sessionFormat,

@@ -95,7 +95,10 @@ function createMockTelemetryD1() {
             for (const s of sessions.values()) {
               if (
                 String(s.filename).toLowerCase() === filename.toLowerCase() &&
-                (s.recorded_at === recordedAt || s.track_city === trackCity)
+                (s.recorded_at === recordedAt ||
+                  s.track_city === trackCity ||
+                  s.capabilities_json === "{}" ||
+                  s.capabilities_json == null)
               ) {
                 return { ...s } as T;
               }
@@ -205,7 +208,10 @@ function createMockTelemetryD1() {
             const [id] = params as [string];
             const s = sessions.get(id);
             if (s) s.trace_resolution = "60hz";
-          } else if (sql.startsWith("UPDATE sessions") && sql.includes("SET sim = ?, game_display_name = ?")) {
+          } else if (
+            sql.startsWith("UPDATE sessions") &&
+            sql.includes("trace_resolution = 'adaptive_650'")
+          ) {
             const [
               sim,
               game_display_name,
@@ -754,5 +760,170 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
     const delRes = await telemetryRoutes.request(`/${created.id}`, { method: "DELETE" }, env);
     expect(await delRes.json()).toEqual({ deleted: true });
     expect(store.size).toBe(0);
+  });
+
+  it("PATCH /api/sessions/:id recomputes capabilities_json and clears regulation_year when reclassifying legacy ACC", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    db.sessions.set("legacy-acc-patch", {
+      id: "legacy-acc-patch",
+      sim: "ea_f1",
+      game_display_name: "EA Sports F1",
+      filename: "ACC-1746605532257.csv",
+      car_id: "BMW M4 GT3",
+      track_raw: "imola",
+      track_city: "Imola",
+      track_length_m: 4959,
+      regulation_year: "2026",
+      discipline: "formula",
+      car_class: "",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      capabilities_json: JSON.stringify({ has_ers: true, has_aero_drs: true, max_gear: 8 }),
+      session_type: "PRACTICE",
+      session_confidence: "medium",
+      session_reason: "legacy",
+      game_mode_label: "Practice",
+      recorded_at: "2025-05-07T08:12:12.257Z",
+      weather: "Dry",
+      track_temp_c: 26,
+      air_temp_c: 21,
+      best_lap_s: 109.4,
+      valid_lap_count: 2,
+      total_lap_count: 2,
+      constant_groups_json: "{}",
+      assists_json: "{}",
+      setup_json: "{}",
+      events_json: "[]",
+      preamble_text: "",
+      r2_trace_key: "traces/legacy-acc-patch.json",
+      trace_resolution: "60hz",
+      source_file_size: 27000,
+      user_notes: "",
+      created_at: "2025-05-07T08:15:00.000Z",
+    });
+
+    const patchRes = await telemetryRoutes.request(
+      "/legacy-acc-patch",
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sim: "acc",
+          game_display_name: "Assetto Corsa Competizione",
+          discipline: "gt",
+          regulation_year: "2026",
+        }),
+      },
+      env
+    );
+    expect(patchRes.status).toBe(200);
+
+    const updated = db.sessions.get("legacy-acc-patch")!;
+    expect(updated.sim).toBe("acc");
+    expect(updated.discipline).toBe("gt");
+    expect(updated.regulation_year).toBe("");
+    const caps = JSON.parse(String(updated.capabilities_json));
+    expect(caps.has_ers).toBe(false);
+    expect(caps.has_aero_drs).toBe(false);
+    expect(caps.has_abs_tc_channels).toBe(true);
+    expect(caps.max_gear).toBe(6);
+  });
+
+  it("upgrades legacy empty-capabilities row in place even when recorded_at and track_city differ", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    db.sessions.set("legacy-acc-reup", {
+      id: "legacy-acc-reup",
+      sim: "ea_f1",
+      game_display_name: "EA Sports F1",
+      filename: "ACC-1746605532257.csv",
+      car_id: "Unknown Car",
+      track_raw: "unknown",
+      track_city: "Unknown Track",
+      track_length_m: 0,
+      regulation_year: "2026",
+      discipline: "formula",
+      car_class: "",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      capabilities_json: "{}",
+      session_type: "PRACTICE",
+      session_confidence: "low",
+      session_reason: "legacy",
+      game_mode_label: "Practice",
+      recorded_at: "2025-01-01T00:00:00.000Z",
+      weather: "Dry",
+      track_temp_c: 0,
+      air_temp_c: 0,
+      best_lap_s: 110.0,
+      valid_lap_count: 1,
+      total_lap_count: 1,
+      constant_groups_json: "{}",
+      assists_json: "{}",
+      setup_json: "{}",
+      events_json: "[]",
+      preamble_text: "",
+      r2_trace_key: "traces/legacy-acc-reup.json",
+      trace_resolution: "60hz",
+      source_file_size: 27000,
+      user_notes: "Keep my note",
+      created_at: "2025-01-01T00:05:00.000Z",
+    });
+
+    const accPayload: ParsedSessionPayload = {
+      sim: "acc",
+      game_display_name: "Assetto Corsa Competizione",
+      filename: "ACC-1746605532257.csv",
+      car_id: "BMW M4 GT3",
+      track_raw: "imola",
+      track_city: "Imola",
+      track_length_m: 4959,
+      regulation_year: "2025",
+      discipline: "gt",
+      car_class: "GT3",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 52.6,
+      session_type: "PRACTICE",
+      session_confidence: "high",
+      session_reason: "re-parsed",
+      game_mode_label: "Practice",
+      recorded_at: "2025-05-07T08:12:12.257Z",
+      weather: "Dry",
+      track_temp_c: 26,
+      air_temp_c: 21,
+      best_lap_s: 109.415,
+      valid_lap_count: 6,
+      total_lap_count: 6,
+      constant_groups: {},
+      assists: {},
+      setup: {},
+      events: [],
+      preamble_text: "",
+      laps: [],
+      traces: [],
+      source_file_size: 27000,
+    };
+
+    const res = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(accPayload) },
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ id: "legacy-acc-reup", status: "upgraded", upgraded: true });
+
+    const saved = db.sessions.get("legacy-acc-reup")!;
+    expect(saved.sim).toBe("acc");
+    expect(saved.track_city).toBe("Imola");
+    expect(saved.regulation_year).toBe("");
+    expect(saved.user_notes).toBe("Keep my note");
   });
 });

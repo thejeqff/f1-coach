@@ -167,6 +167,7 @@ describe("MoTeC .ld + .ldx parser", () => {
 
     expect(payload.sim).toBe("acc");
     expect(payload.discipline).toBe("gt");
+    expect(payload.regulation_year).toBe("");
     expect(payload.track_city).toBe("Imola");
     expect(payload.car_id).toBe("BMW M4 GT3");
     expect(payload.car_class).toBe("GT3");
@@ -176,6 +177,7 @@ describe("MoTeC .ld + .ldx parser", () => {
     expect(payload.capabilities?.has_tyre_pressures).toBe(true);
     expect(payload.capabilities?.extra_channels?.some((e) => e.key === "Turbo Boost")).toBe(true);
     expect(payload.laps[0].discipline_metrics?.avg_tyre_psi?.[0]).toBeCloseTo(26.8, 0);
+    expect(payload.traces[0].points.some((p) => (p.tp ?? 0) > 20)).toBe(true);
     expect(payload.session_reason).toContain("+ .ldx");
     expect(fullLaps60Hz[0].version).toBe(2);
   });

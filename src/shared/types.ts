@@ -48,8 +48,13 @@ export function inferSessionCapabilities(sess: {
   sim?: string;
   discipline?: string;
   regulation_year?: string;
+  filename?: string;
+  game_display_name?: string;
   capabilities?: Partial<SessionCapabilities> | null;
 }): SessionCapabilities {
+  const sim = (sess.sim || "ea_f1").toLowerCase();
+  const fn = (sess.filename || "").toLowerCase();
+  const gdn = (sess.game_display_name || "").toLowerCase();
   const existing = sess.capabilities;
   if (existing && typeof existing === "object" && Object.keys(existing).length > 0) {
     return {
@@ -67,23 +72,89 @@ export function inferSessionCapabilities(sess: {
       has_slip: Boolean(existing.has_slip),
       has_terrain: Boolean(existing.has_terrain),
       has_fuel: Boolean(existing.has_fuel),
-      fuel_unit: existing.fuel_unit ?? (sess.sim === "ea_f1" ? "kg" : "L"),
+      fuel_unit: existing.fuel_unit ?? (sim === "ea_f1" ? "kg" : "L"),
       has_gps: Boolean(existing.has_gps),
       gps_reconstructed: Boolean(existing.gps_reconstructed),
       has_elevation: Boolean(existing.has_elevation),
       has_yaw: Boolean(existing.has_yaw),
-      max_gear: Number.isFinite(existing.max_gear) && (existing.max_gear ?? 0) > 0 ? Number(existing.max_gear) : 8,
+      max_gear:
+        Number.isFinite(existing.max_gear) && (existing.max_gear ?? 0) > 0
+          ? Number(existing.max_gear)
+          : sim === "ea_f1"
+            ? 8
+            : 6,
       ...(Array.isArray(existing.extra_channels) && existing.extra_channels.length > 0
         ? { extra_channels: existing.extra_channels }
         : {}),
     };
   }
 
-  const sim = (sess.sim || "ea_f1").toLowerCase();
   const disc = (sess.discipline || (sim === "ea_f1" ? "formula" : "other")).toLowerCase();
   const regNum = Number.parseInt(String(sess.regulation_year || "2026"), 10);
+  const isDefaultOrLegacySim =
+    sim === "" || sim === "ea_f1" || sim === "generic" || sim === "srt_other";
+  const looksAcc =
+    sim === "acc" ||
+    (isDefaultOrLegacySim &&
+      (/^acc[-_]/i.test(fn) ||
+        gdn.includes("assetto corsa competizione") ||
+        /\bacc\b/.test(gdn)));
+  const looksMotec = fn.endsWith(".ld");
+  const explicitNonFormula = Boolean(sess.discipline) && sess.discipline !== "formula";
 
-  if (sim === "ea_f1" || (disc === "formula" && sim === "")) {
+  if (looksAcc || disc === "gt") {
+    return {
+      has_ers: false,
+      has_aero_drs: false,
+      has_overtake: false,
+      has_abs_tc_channels: true,
+      has_clutch: false,
+      has_handbrake: false,
+      has_tyre_temps: true,
+      has_tyre_pressures: true,
+      has_tyre_wear: false,
+      has_brake_temps: true,
+      has_suspension: true,
+      has_slip: true,
+      has_terrain: false,
+      has_fuel: true,
+      fuel_unit: "L",
+      has_gps: true,
+      has_elevation: false,
+      has_yaw: true,
+      max_gear: 6,
+    };
+  }
+
+  if (sim === "ea_wrc" || sim === "rbr" || disc === "rally") {
+    return {
+      has_ers: false,
+      has_aero_drs: false,
+      has_overtake: false,
+      has_abs_tc_channels: false,
+      has_clutch: true,
+      has_handbrake: true,
+      has_tyre_temps: false,
+      has_tyre_pressures: false,
+      has_tyre_wear: false,
+      has_brake_temps: true,
+      has_suspension: true,
+      has_slip: true,
+      has_terrain: false,
+      has_fuel: false,
+      has_gps: true,
+      has_elevation: true,
+      has_yaw: true,
+      max_gear: 6,
+    };
+  }
+
+  if (
+    (sim === "ea_f1" || (disc === "formula" && sim === "")) &&
+    !explicitNonFormula &&
+    !looksAcc &&
+    !looksMotec
+  ) {
     return {
       has_ers: true,
       has_aero_drs: true,
@@ -104,53 +175,6 @@ export function inferSessionCapabilities(sess: {
       has_elevation: false,
       has_yaw: false,
       max_gear: 8,
-    };
-  }
-
-  if (sim === "acc" || disc === "gt") {
-    return {
-      has_ers: false,
-      has_aero_drs: false,
-      has_overtake: false,
-      has_abs_tc_channels: true,
-      has_clutch: true,
-      has_handbrake: false,
-      has_tyre_temps: true,
-      has_tyre_pressures: true,
-      has_tyre_wear: false,
-      has_brake_temps: true,
-      has_suspension: true,
-      has_slip: true,
-      has_terrain: false,
-      has_fuel: true,
-      fuel_unit: "L",
-      has_gps: true,
-      has_elevation: false,
-      has_yaw: true,
-      max_gear: 6,
-    };
-  }
-
-  if (sim === "ea_wrc" || disc === "rally") {
-    return {
-      has_ers: false,
-      has_aero_drs: false,
-      has_overtake: false,
-      has_abs_tc_channels: false,
-      has_clutch: true,
-      has_handbrake: true,
-      has_tyre_temps: false,
-      has_tyre_pressures: false,
-      has_tyre_wear: false,
-      has_brake_temps: true,
-      has_suspension: true,
-      has_slip: true,
-      has_terrain: false,
-      has_fuel: false,
-      has_gps: true,
-      has_elevation: true,
-      has_yaw: true,
-      max_gear: 6,
     };
   }
 
@@ -453,6 +477,8 @@ export interface SessionListItem {
 }
 
 export interface SessionPatch {
+  sim?: string;
+  game_display_name?: string;
   session_type?: string;
   track_city?: string;
   car_id?: string;
