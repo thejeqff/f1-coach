@@ -37,9 +37,10 @@ export function getPendingReplyStatus(
   messages: ReadonlyArray<Pick<ChatMessage, "role" | "created_at">>,
   sending: boolean,
   nowMs: number = Date.now(),
-  staleMs: number = PENDING_REPLY_STALE_MS
+  staleMs: number = PENDING_REPLY_STALE_MS,
+  hasPendingAction = false
 ): PendingReplyStatus {
-  if (sending || messages.length === 0) {
+  if (sending || hasPendingAction || messages.length === 0) {
     return "none";
   }
 

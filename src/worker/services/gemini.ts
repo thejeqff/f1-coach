@@ -96,6 +96,10 @@ function isThinkingConfigBadRequest(errText: string): boolean {
   return /thinking[\s_-]*(config|level|budget)|thinkingLevel|thinking_level/i.test(errText);
 }
 
+function isUrlContextToolBadRequest(errText: string): boolean {
+  return /url[_\s-]?context/i.test(errText);
+}
+
 function isGoogleSearchToolBadRequest(errText: string): boolean {
   return /google[_\s-]?search|search\s+grounding|web\s+search.*not\s+supported|tools?.*not\s+supported/i.test(
     errText
@@ -388,9 +392,24 @@ export interface GeminiFunctionDeclaration {
   };
 }
 
+export interface GeminiSuspendedState {
+  actionType: "web_search" | "save_knowledge";
+  payload: unknown;
+  workingContents: GeminiMessage[];
+  modelParts: GeminiPart[];
+  pendingCall: GeminiFunctionCall;
+  remainingCalls: GeminiFunctionCall[];
+  completedResponses: GeminiFunctionResponse[];
+  roundsUsed: number;
+}
+
 export interface GeminiToolExecutionResult {
   response: Record<string, unknown>;
   sources?: GroundingSource[];
+  suspend?: {
+    actionType: "web_search" | "save_knowledge";
+    payload: unknown;
+  };
 }
 
 export type GeminiToolExecutor = (
@@ -418,6 +437,7 @@ export interface GeminiCallOptions {
   systemInstruction: string;
   contents: GeminiMessage[];
   enableGoogleSearch?: boolean;
+  enableUrlContext?: boolean;
   functionDeclarations?: readonly GeminiFunctionDeclaration[];
   toolExecutor?: GeminiToolExecutor;
   maxToolRounds?: number;
@@ -434,6 +454,7 @@ export interface GeminiResult {
   toolSources?: GroundingSource[];
   modelUsed: string;
   usage?: GeminiUsage;
+  suspended?: GeminiSuspendedState;
 }
 
 const FAIL_FAST_CODES = new Set<GeminiErrorCode>([
@@ -496,6 +517,7 @@ async function attemptGeminiCall(
   systemInstruction: string,
   contents: GeminiMessage[],
   enableGoogleSearch: boolean,
+  enableUrlContext: boolean,
   functionDeclarations: readonly GeminiFunctionDeclaration[] | undefined,
   toolExecutor: GeminiToolExecutor | undefined,
   maxToolRounds: number,
@@ -529,6 +551,9 @@ async function attemptGeminiCall(
   const tools: Array<Record<string, unknown>> = [];
   if (enableGoogleSearch) {
     tools.push({ google_search: {} });
+  }
+  if (enableUrlContext) {
+    tools.push({ urlContext: {} });
   }
   if (functionDeclarations && functionDeclarations.length > 0) {
     tools.push({ functionDeclarations });
@@ -571,6 +596,9 @@ async function attemptGeminiCall(
         content?: { parts?: GeminiPart[] };
         groundingMetadata?: {
           groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
+        urlContextMetadata?: {
+          urlMetadata?: Array<{ retrievedUrl?: string; urlRetrievalStatus?: string }>;
         };
       }>;
       usageMetadata?: GeminiUsage;
@@ -617,6 +645,21 @@ async function attemptGeminiCall(
       }
     }
 
+    const urlMetadata = candidate?.urlContextMetadata?.urlMetadata ?? [];
+    for (const entry of urlMetadata) {
+      const retrievedUrl = entry?.retrievedUrl?.trim();
+      const status = String(entry?.urlRetrievalStatus ?? "");
+      if (!retrievedUrl || /FAILED|UNSAFE|ERROR/i.test(status)) continue;
+      if (!seenUrls.has(retrievedUrl)) {
+        seenUrls.add(retrievedUrl);
+        webSources.push({
+          type: "web",
+          title: retrievedUrl,
+          url: retrievedUrl,
+        });
+      }
+    }
+
     const parts = candidate?.content?.parts ?? [];
     const functionCallParts = hasFunctions
       ? parts.filter((p) => Boolean(p.functionCall?.name))
@@ -640,30 +683,20 @@ async function attemptGeminiCall(
       return { ok: true, result };
     }
 
-    // CRITICAL for Gemini 3+/4/helium: preserve exact model parts (thought, thoughtSignature, functionCall.id)
-    workingContents.push({
-      role: "model",
-      parts,
-    });
+    const completedResponses: GeminiFunctionResponse[] = [];
+    for (let idx = 0; idx < functionCallParts.length; idx++) {
+      const fc = functionCallParts[idx].functionCall!;
+      let exec: GeminiToolExecutionResult;
+      try {
+        exec = await toolExecutor(fc);
+      } catch (toolErr) {
+        exec = {
+          response: {
+            error: toolErr instanceof Error ? toolErr.message : String(toolErr),
+          },
+        };
+      }
 
-    const execResults = await Promise.all(
-      functionCallParts.map(async (p) => {
-        const fc = p.functionCall!;
-        try {
-          return await toolExecutor(fc);
-        } catch (toolErr) {
-          return {
-            response: {
-              error: toolErr instanceof Error ? toolErr.message : String(toolErr),
-            },
-          } satisfies GeminiToolExecutionResult;
-        }
-      })
-    );
-
-    const responseParts: GeminiPart[] = functionCallParts.map((p, idx) => {
-      const fc = p.functionCall!;
-      const exec = execResults[idx];
       if (exec.sources) {
         for (const src of exec.sources) {
           const key = `${src.type}:${src.title}:${src.url ?? ""}`;
@@ -673,18 +706,51 @@ async function attemptGeminiCall(
           }
         }
       }
-      return {
-        functionResponse: {
-          ...(fc.id ? { id: fc.id } : {}),
-          name: fc.name,
-          response: exec.response,
-        },
-      };
+
+      if (exec.suspend) {
+        const remainingCalls = functionCallParts
+          .slice(idx + 1)
+          .map((p) => p.functionCall!);
+        const suspendedResult: GeminiResult = {
+          text: "",
+          webSources,
+          modelUsed: model,
+          suspended: {
+            actionType: exec.suspend.actionType,
+            payload: exec.suspend.payload,
+            workingContents,
+            modelParts: parts,
+            pendingCall: fc,
+            remainingCalls,
+            completedResponses,
+            roundsUsed: round + 1,
+          },
+        };
+        if (toolSources.length > 0) {
+          suspendedResult.toolSources = toolSources;
+        }
+        if (totalUsage) {
+          suspendedResult.usage = totalUsage;
+        }
+        return { ok: true, result: suspendedResult };
+      }
+
+      completedResponses.push({
+        ...(fc.id ? { id: fc.id } : {}),
+        name: fc.name,
+        response: exec.response,
+      });
+    }
+
+    // CRITICAL for Gemini 3+/4/helium: preserve exact model parts (thought, thoughtSignature, functionCall.id)
+    workingContents.push({
+      role: "model",
+      parts,
     });
 
     workingContents.push({
       role: "user",
-      parts: responseParts,
+      parts: completedResponses.map((functionResponse) => ({ functionResponse })),
     });
   }
 
@@ -696,7 +762,8 @@ async function attemptGeminiCall(
  * - Resolves model-compatible thinking levels (omits on legacy models, clamps unsupported MINIMAL/XHIGH).
  * - Omits deprecated sampling parameters like temperature on Gemini 3+ / element-named models.
  * - Executes multi-turn Function Calling preserving thought/thoughtSignature parts & functionCall IDs.
- * - Self-heals once per model if a future model rejects thinkingConfig or google_search (or multi-tool search) with HTTP 400.
+ * - Supports mid-turn suspension when a tool requests interactive user approval.
+ * - Self-heals once per model if a future model rejects thinkingConfig, urlContext, or google_search (or multi-tool search) with HTTP 400.
  * - If Google Search Grounding hits 429, retries without search tool while keeping functionDeclarations.
  * - If a model hits 429/503/404/500/502/504, falls back down the model chain within the total budget.
  * - Fails fast with a classified GeminiApiError for non-retryable errors like spend_cap or auth_error.
@@ -709,6 +776,7 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
     systemInstruction,
     contents,
     enableGoogleSearch = true,
+    enableUrlContext = false,
     functionDeclarations,
     toolExecutor,
     maxToolRounds = 4,
@@ -737,7 +805,9 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
   for (const candidateModel of modelOrder) {
     let modelThinkingLevel = resolveThinkingLevelForModel(candidateModel, thinkingLevel);
     let modelUseSearch = searchAllowed;
+    let modelUseUrlContext = enableUrlContext;
     let retriedWithoutThinking = false;
+    let retriedWithoutUrlContext = false;
     let retriedWithoutSearch = false;
 
     while (true) {
@@ -750,6 +820,7 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
         systemInstruction,
         contents,
         modelUseSearch,
+        modelUseUrlContext,
         functionDeclarations,
         toolExecutor,
         maxToolRounds,
@@ -782,7 +853,26 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
         continue;
       }
 
-      // Self-heal 2: model rejects google_search tool (alone or combined with functionDeclarations) with HTTP 400
+      // Self-heal 2: model rejects urlContext with HTTP 400
+      if (
+        lastError.code === "bad_request" &&
+        modelUseUrlContext &&
+        !retriedWithoutUrlContext &&
+        isUrlContextToolBadRequest(attempt.errText)
+      ) {
+        console.warn(
+          JSON.stringify({
+            event: "gemini_url_context_fallback",
+            model: candidateModel,
+            raw: lastError.rawMessage,
+          })
+        );
+        modelUseUrlContext = false;
+        retriedWithoutUrlContext = true;
+        continue;
+      }
+
+      // Self-heal 3: model rejects google_search tool (alone or combined with functionDeclarations) with HTTP 400
       if (
         lastError.code === "bad_request" &&
         modelUseSearch &&

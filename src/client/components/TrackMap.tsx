@@ -1,6 +1,11 @@
-import React, { useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import type { ResolvedSimUiConfig } from "../../shared/simUiConfig";
-import type { CornerMetric, SessionCapabilities, SessionFormat, TracePoint } from "../../shared/types";
+import type {
+  CornerMetric,
+  SessionCapabilities,
+  SessionFormat,
+  TracePoint,
+} from "../../shared/types";
 import { kphToMph } from "../../shared/units";
 
 interface TrackMapProps {
@@ -21,7 +26,7 @@ function speedToColor(spd: number, minSpd: number, maxSpd: number): string {
   return "#f59e0b";
 }
 
-export const TrackMap: React.FC<TrackMapProps> = ({
+const TrackMapInner: React.FC<TrackMapProps> = ({
   points,
   corners,
   hoverDist,
@@ -43,8 +48,22 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           ? "elevation"
           : "throttle");
 
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingDistRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        window.cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
+    };
+  }, []);
+
   const geom = useMemo(() => {
-    const valid = points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && (p.x !== 0 || p.y !== 0));
+    const valid = points.filter(
+      (p) => Number.isFinite(p.x) && Number.isFinite(p.y) && (p.x !== 0 || p.y !== 0)
+    );
     if (valid.length < 10) return null;
 
     let minX = Infinity,
@@ -72,14 +91,59 @@ export const TrackMap: React.FC<TrackMapProps> = ({
     const offsetX = (width - spanX * scale) / 2;
     const offsetY = (height - spanY * scale) / 2;
 
-    const project = (x: number, y: number) => ({
-      sx: offsetX + (x - minX) * scale,
-      sy: height - (offsetY + (y - minY) * scale),
-    });
+    const projected = valid.map((p) => ({
+      ...p,
+      sx: offsetX + (p.x - minX) * scale,
+      sy: height - (offsetY + (p.y - minY) * scale),
+    }));
 
-    const projected = valid.map((p) => ({ ...p, ...project(p.x, p.y) }));
-    return { projected, width, height, minSpd, maxSpd };
+    const outlinePoints = projected
+      .map((p) => `${p.sx.toFixed(1)},${p.sy.toFixed(1)}`)
+      .join(" ");
+
+    // Group consecutive same-color speed segments into batched <path> strings (~20 nodes instead of ~650 <line>s)
+    const colorPaths: Array<{ color: string; d: string }> = [];
+    let currentColor = "";
+    let currentParts: string[] = [];
+    for (let i = 1; i < projected.length; i++) {
+      const prev = projected[i - 1];
+      const curr = projected[i];
+      const color = speedToColor(curr.spd, minSpd, maxSpd);
+      if (color !== currentColor) {
+        if (currentParts.length > 0) {
+          colorPaths.push({ color: currentColor, d: currentParts.join(" ") });
+        }
+        currentColor = color;
+        currentParts = [
+          `M${prev.sx.toFixed(1)},${prev.sy.toFixed(1)}`,
+          `L${curr.sx.toFixed(1)},${curr.sy.toFixed(1)}`,
+        ];
+      } else {
+        currentParts.push(`L${curr.sx.toFixed(1)},${curr.sy.toFixed(1)}`);
+      }
+    }
+    if (currentParts.length > 0) {
+      colorPaths.push({ color: currentColor, d: currentParts.join(" ") });
+    }
+
+    return { projected, outlinePoints, colorPaths, width, height, minSpd, maxSpd };
   }, [points]);
+
+  const cornerMarkers = useMemo(() => {
+    if (!geom) return [];
+    return corners.slice(0, 18).map((c) => {
+      let best = geom.projected[0];
+      let bestDiff = Math.abs(best.d - c.apex_dist_m);
+      for (const p of geom.projected) {
+        const diff = Math.abs(p.d - c.apex_dist_m);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          best = p;
+        }
+      }
+      return { cornerIndex: c.corner_index, apexDist: c.apex_dist_m, sx: best.sx, sy: best.sy };
+    });
+  }, [geom, corners]);
 
   const activePoint = useMemo(() => {
     if (!geom || hoverDist === null) return null;
@@ -95,6 +159,45 @@ export const TrackMap: React.FC<TrackMapProps> = ({
     return best;
   }, [geom, hoverDist]);
 
+  const handleSvgMouseMove = useCallback(
+    (e: React.MouseEvent<SVGSVGElement>) => {
+      if (!geom) return;
+      const svg = e.currentTarget;
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mx = ((e.clientX - rect.left) / rect.width) * geom.width;
+      const my = ((e.clientY - rect.top) / rect.height) * geom.height;
+
+      let bestDist = geom.projected[0].d;
+      let bestD2 = Infinity;
+      for (const p of geom.projected) {
+        const dx = p.sx - mx;
+        const dy = p.sy - my;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestDist = p.d;
+        }
+      }
+      pendingDistRef.current = bestD2 <= 22 * 22 ? bestDist : null;
+      if (hoverRafRef.current === null) {
+        hoverRafRef.current = window.requestAnimationFrame(() => {
+          hoverRafRef.current = null;
+          onHoverDist(pendingDistRef.current);
+        });
+      }
+    },
+    [geom, onHoverDist]
+  );
+
+  const handleSvgLeave = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      window.cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    onHoverDist(null);
+  }, [onHoverDist]);
+
   if (!geom) {
     return (
       <div className="flex h-52 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/50 text-xs text-zinc-500">
@@ -108,7 +211,7 @@ export const TrackMap: React.FC<TrackMapProps> = ({
   return (
     <div className="relative rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
       <div className="mb-1 flex items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-semibold tracking-wide text-zinc-200">
             {trackCity} {isStage ? "Stage Map" : "Circuit Map"}
           </span>
@@ -119,16 +222,26 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           )}
         </div>
         <div className="flex items-center gap-2 text-[10px] text-zinc-400">
-          <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-sky-400" />Slow</span>
-          <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-emerald-500" />Mid</span>
-          <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-amber-500" />Fast</span>
+          <span className="flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-sky-400" />
+            Slow
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+            Mid
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-amber-500" />
+            Fast
+          </span>
         </div>
       </div>
 
       <svg
         viewBox={`0 0 ${geom.width} ${geom.height}`}
-        className="h-48 w-full select-none"
-        onMouseLeave={() => onHoverDist(null)}
+        className="h-48 w-full cursor-crosshair select-none"
+        onMouseMove={handleSvgMouseMove}
+        onMouseLeave={handleSvgLeave}
       >
         <polyline
           fill="none"
@@ -136,26 +249,20 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           strokeWidth={7}
           strokeLinejoin="round"
           strokeLinecap="round"
-          points={geom.projected.map((p) => `${p.sx.toFixed(1)},${p.sy.toFixed(1)}`).join(" ")}
+          points={geom.outlinePoints}
         />
 
-        {geom.projected.slice(1).map((p, i) => {
-          const prev = geom.projected[i];
-          return (
-            <line
-              key={i}
-              x1={prev.sx}
-              y1={prev.sy}
-              x2={p.sx}
-              y2={p.sy}
-              stroke={speedToColor(p.spd, geom.minSpd, geom.maxSpd)}
-              strokeWidth={3}
-              strokeLinecap="round"
-              className="cursor-pointer"
-              onMouseEnter={() => onHoverDist(p.d)}
-            />
-          );
-        })}
+        {geom.colorPaths.map((seg, i) => (
+          <path
+            key={i}
+            d={seg.d}
+            fill="none"
+            stroke={seg.color}
+            strokeWidth={3}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ))}
 
         {/* Start marker */}
         <circle
@@ -181,20 +288,16 @@ export const TrackMap: React.FC<TrackMapProps> = ({
           />
         )}
 
-        {corners.slice(0, 18).map((c) => {
-          const pt = geom.projected.reduce((best, p) =>
-            Math.abs(p.d - c.apex_dist_m) < Math.abs(best.d - c.apex_dist_m) ? p : best
-          );
-          return (
-            <g
-              key={c.corner_index}
-              className="cursor-pointer"
-              onMouseEnter={() => onHoverDist(c.apex_dist_m)}
-            >
-              <circle cx={pt.sx} cy={pt.sy} r={2.3} fill="#e4e4e7" opacity={0.85} />
-            </g>
-          );
-        })}
+        {cornerMarkers.map((cm) => (
+          <circle
+            key={cm.cornerIndex}
+            cx={cm.sx}
+            cy={cm.sy}
+            r={2.3}
+            fill="#e4e4e7"
+            opacity={0.85}
+          />
+        ))}
 
         {activePoint && (
           <g>
@@ -212,7 +315,7 @@ export const TrackMap: React.FC<TrackMapProps> = ({
       </svg>
 
       {activePoint && (
-        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400">
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-zinc-400">
           <span>Dist: {Math.round(activePoint.d)}m</span>
           <span className="text-emerald-400">{kphToMph(activePoint.spd)} mph</span>
           <span>G{activePoint.g}</span>
@@ -235,3 +338,6 @@ export const TrackMap: React.FC<TrackMapProps> = ({
     </div>
   );
 };
+
+export const TrackMap = React.memo(TrackMapInner);
+TrackMap.displayName = "TrackMap";

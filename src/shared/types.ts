@@ -555,6 +555,20 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export const KNOWLEDGE_CATEGORIES = [
+  "Notebook Import",
+  "Calendar & Career",
+  "Sim Reference / Rules",
+  "Track / Stage Guide",
+  "Car Setup",
+  "Driving Technique",
+] as const;
+
+export interface KnowledgeSourceUrl {
+  title: string;
+  url: string;
+}
+
 export interface KnowledgeDoc {
   id: string;
   title: string;
@@ -563,4 +577,84 @@ export interface KnowledgeDoc {
   content_preview: string;
   chunk_count: number;
   created_at: string;
+  source_type?: "user" | "coach";
+  source_urls?: KnowledgeSourceUrl[];
+  updated_at?: string;
 }
+
+export interface KnowledgeDocDetail extends KnowledgeDoc {
+  content: string;
+}
+
+export interface WebSearchActionPayload {
+  queries: string[];
+  reason: string;
+  urls?: string[];
+  focus_domains?: string[];
+}
+
+export interface SaveKnowledgeActionPayload {
+  mode: "create" | "update";
+  doc_id?: string;
+  title: string;
+  category: string;
+  content: string;
+  reason: string;
+  change_summary?: string;
+  source_urls?: KnowledgeSourceUrl[];
+  existing_doc?: {
+    id: string;
+    title: string;
+    category: string;
+    content: string;
+    updated_at: string;
+  };
+}
+
+export type PendingCoachAction =
+  | {
+      id: string;
+      user_message_id: string;
+      action_type: "web_search";
+      payload: WebSearchActionPayload;
+      created_at: string;
+    }
+  | {
+      id: string;
+      user_message_id: string;
+      action_type: "save_knowledge";
+      payload: SaveKnowledgeActionPayload;
+      created_at: string;
+    };
+
+export interface ChatCursor {
+  created_at: string;
+  id: string;
+}
+
+export interface ChatPageResponse {
+  messages: ChatMessage[];
+  has_more: boolean;
+  oldest_cursor: ChatCursor | null;
+  memory_summary_count: number;
+  pending_action: PendingCoachAction | null;
+  sync_token: string;
+  server_time: string;
+}
+
+export type ChatSyncResponse =
+  | {
+      unchanged: true;
+      sync_token: string;
+      server_time: string;
+    }
+  | ({ unchanged?: false } & ChatPageResponse);
+
+export interface ChatSendResponse {
+  user_message?: ChatMessage;
+  message: ChatMessage | null;
+  pending_action?: PendingCoachAction | null;
+  knowledge_changed?: boolean;
+  sync_token?: string;
+}
+

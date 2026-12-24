@@ -1628,3 +1628,760 @@ describe("Gemini multi-turn Function Calling & 60Hz telemetry tools", () => {
     expect(titles.some((t) => t.startsWith("Trace (650pt fallback): Monza FP"))).toBe(true);
   });
 });
+
+import { detectExplicitWebSearchIntent } from "../src/worker/services/webSearch";
+import type { ChatPageResponse, ChatSendResponse, ChatSyncResponse } from "../src/shared/types";
+
+interface FullMockPendingRow {
+  id: string;
+  user_message_id: string;
+  action_type: "web_search" | "save_knowledge";
+  status: "pending" | "approved" | "declined" | "expired";
+  payload_json: string;
+  continuation_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FullMockDocRow {
+  id: string;
+  title: string;
+  category: string;
+  source_filename: string;
+  content_preview: string;
+  chunk_count: number;
+  source_type: "user" | "coach";
+  full_content: string;
+  source_urls_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function createFullMockCoachD1(initial?: {
+  messages?: Array<Partial<ChatRow>>;
+  docs?: FullMockDocRow[];
+  memoryCount?: number;
+}) {
+  let nextRowId = 1;
+  const messages: ChatRow[] = (initial?.messages ?? []).map((r) => ({
+    rowid: nextRowId++,
+    id: r.id ?? crypto.randomUUID(),
+    role: r.role ?? "user",
+    content: r.content ?? "",
+    attached_session_id: r.attached_session_id ?? null,
+    attached_lap_numbers_json: r.attached_lap_numbers_json ?? "[]",
+    grounding_sources_json: r.grounding_sources_json ?? "[]",
+    is_summarized: r.is_summarized ?? 0,
+    created_at: r.created_at ?? new Date().toISOString(),
+  }));
+  const pendingActions: FullMockPendingRow[] = [];
+  const docs: FullMockDocRow[] = [...(initial?.docs ?? [])];
+  const chunks: Array<{
+    id: string;
+    doc_id: string;
+    doc_title: string;
+    chunk_index: number;
+    content: string;
+  }> = [];
+  const memoryCount = initial?.memoryCount ?? 0;
+
+  const sortDesc = (list: ChatRow[]) =>
+    [...list].sort((a, b) => {
+      if (a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1;
+      return b.rowid - a.rowid;
+    });
+
+  const makeStmt = (sql: string) => {
+    let params: unknown[] = [];
+    const stmt = {
+      bind(...args: unknown[]) {
+        params = args;
+        return stmt;
+      },
+      async first<T = Record<string, unknown>>() {
+        if (sql.includes("FROM pending_coach_actions") && sql.includes("WHERE id = ?")) {
+          return (
+            pendingActions.find((p) => p.id === params[0] && p.status === "pending") ?? null
+          ) as T | null;
+        }
+        if (sql.includes("FROM pending_coach_actions") && sql.includes("WHERE status = 'pending'")) {
+          const active = pendingActions
+            .filter((p) => p.status === "pending")
+            .sort((a, b) => b.created_at.localeCompare(a.created_at));
+          return (active[0] ?? null) as T | null;
+        }
+        if (sql.includes("SELECT id, created_at FROM chat_messages")) {
+          const top = sortDesc(messages)[0] ?? null;
+          return (top ? { id: top.id, created_at: top.created_at } : null) as T | null;
+        }
+        if (sql.includes("SELECT id, role FROM chat_messages")) {
+          const top = sortDesc(messages)[0] ?? null;
+          return (top ? { id: top.id, role: top.role } : null) as T | null;
+        }
+        if (sql.includes("COUNT(*) as cnt FROM memory_summaries")) {
+          return { cnt: memoryCount } as T;
+        }
+        if (sql.includes("COUNT(*) as cnt FROM chat_messages")) {
+          return { cnt: messages.filter((m) => m.is_summarized === 0).length } as T;
+        }
+        if (sql.includes("FROM driver_profile")) {
+          return {
+            id: 1,
+            display_name: "Jeff",
+            rig_notes: "Wheel",
+            goals: "Fun hobby sim racing",
+            coaching_tone: "Friendly",
+            latest_assists_json: "{}",
+            track_pbs_json: "{}",
+          } as T;
+        }
+        if (sql.includes("FROM knowledge_docs") && sql.includes("WHERE id = ?")) {
+          return (docs.find((d) => d.id === params[0]) ?? null) as T | null;
+        }
+        if (sql.includes("FROM knowledge_docs") && sql.includes("LOWER(title) = LOWER(?)")) {
+          const needle = String(params[0] ?? "").toLowerCase();
+          return (docs.find((d) => d.title.toLowerCase() === needle) ?? null) as T | null;
+        }
+        return null;
+      },
+      async all<T = Record<string, unknown>>() {
+        if (sql.includes("FROM chat_messages") && sql.includes("(created_at < ?)")) {
+          const [beforeCreatedAt, , beforeId, limitPlus] = params as [string, string, string, number];
+          const filtered = sortDesc(messages).filter(
+            (m) =>
+              m.created_at < beforeCreatedAt ||
+              (m.created_at === beforeCreatedAt && m.id < beforeId)
+          );
+          return { results: filtered.slice(0, limitPlus) as unknown as T[] };
+        }
+        if (sql.includes("FROM chat_messages") && sql.includes("WHERE is_summarized = 0")) {
+          const unsummarized = sortDesc(messages.filter((m) => m.is_summarized === 0)).slice(0, 20);
+          return {
+            results: unsummarized.map((m) => ({ role: m.role, content: m.content })) as T[],
+          };
+        }
+        if (sql.includes("FROM chat_messages")) {
+          const limitPlus = typeof params[0] === "number" ? params[0] : 31;
+          return { results: sortDesc(messages).slice(0, limitPlus) as unknown as T[] };
+        }
+        if (sql.includes("FROM knowledge_docs")) {
+          return { results: [...docs] as unknown as T[] };
+        }
+        if (sql.includes("FROM knowledge_chunks") && sql.includes("WHERE doc_id = ?")) {
+          return {
+            results: chunks
+              .filter((c) => c.doc_id === params[0])
+              .sort((a, b) => a.chunk_index - b.chunk_index) as unknown as T[],
+          };
+        }
+        return { results: [] as T[] };
+      },
+      async run() {
+        if (sql.startsWith("INSERT INTO chat_messages") && sql.includes("'user'")) {
+          const [id, content, attachedSessionId, lapNumbersJson, createdAt] = params as [
+            string,
+            string,
+            string | null,
+            string,
+            string,
+          ];
+          messages.push({
+            rowid: nextRowId++,
+            id,
+            role: "user",
+            content,
+            attached_session_id: attachedSessionId,
+            attached_lap_numbers_json: lapNumbersJson,
+            grounding_sources_json: "[]",
+            is_summarized: 0,
+            created_at: createdAt,
+          });
+        } else if (sql.startsWith("INSERT INTO chat_messages") && sql.includes("'assistant'")) {
+          const [id, content, attachedSessionId, lapNumbersJson, sourcesJson, createdAt] =
+            params as [string, string, string | null, string, string, string];
+          messages.push({
+            rowid: nextRowId++,
+            id,
+            role: "assistant",
+            content,
+            attached_session_id: attachedSessionId,
+            attached_lap_numbers_json: lapNumbersJson,
+            grounding_sources_json: sourcesJson,
+            is_summarized: 0,
+            created_at: createdAt,
+          });
+        } else if (sql.startsWith("DELETE FROM chat_messages WHERE id = ?")) {
+          const idx = messages.findIndex((m) => m.id === params[0]);
+          if (idx >= 0) messages.splice(idx, 1);
+        } else if (sql.startsWith("INSERT INTO pending_coach_actions")) {
+          const [id, user_message_id, action_type, payload_json, continuation_json, created_at, updated_at] =
+            params as [string, string, "web_search" | "save_knowledge", string, string, string, string];
+          pendingActions.push({
+            id,
+            user_message_id,
+            action_type,
+            status: "pending",
+            payload_json,
+            continuation_json,
+            created_at,
+            updated_at,
+          });
+        } else if (sql.startsWith("UPDATE pending_coach_actions SET status = 'expired'") && sql.includes("user_message_id")) {
+          const [updatedAt, userMsgId] = params as [string, string];
+          for (const p of pendingActions) {
+            if (p.user_message_id === userMsgId && p.status === "pending") {
+              p.status = "expired";
+              p.updated_at = updatedAt;
+            }
+          }
+        } else if (sql.startsWith("UPDATE pending_coach_actions SET status = 'expired'")) {
+          const [updatedAt] = params as [string];
+          for (const p of pendingActions) {
+            if (p.status === "pending") {
+              p.status = "expired";
+              p.updated_at = updatedAt;
+            }
+          }
+        } else if (sql.startsWith("UPDATE pending_coach_actions SET status = 'pending'")) {
+          const [updatedAt, id] = params as [string, string];
+          const p = pendingActions.find((x) => x.id === id);
+          if (p) {
+            p.status = "pending";
+            p.updated_at = updatedAt;
+          }
+        } else if (sql.startsWith("UPDATE pending_coach_actions SET status = ?")) {
+          const [status, updatedAt, id] = params as ["approved" | "declined", string, string];
+          const p = pendingActions.find((x) => x.id === id);
+          if (p) {
+            p.status = status;
+            p.updated_at = updatedAt;
+          }
+        } else if (sql.startsWith("INSERT INTO knowledge_docs")) {
+          const [
+            id,
+            title,
+            category,
+            source_filename,
+            content_preview,
+            chunk_count,
+            source_type,
+            full_content,
+            source_urls_json,
+            created_at,
+            updated_at,
+          ] = params as [
+            string,
+            string,
+            string,
+            string,
+            string,
+            number,
+            "user" | "coach",
+            string,
+            string,
+            string,
+            string,
+          ];
+          docs.push({
+            id,
+            title,
+            category,
+            source_filename,
+            content_preview,
+            chunk_count,
+            source_type,
+            full_content,
+            source_urls_json,
+            created_at,
+            updated_at,
+          });
+        } else if (sql.startsWith("UPDATE knowledge_docs")) {
+          const [
+            title,
+            category,
+            content_preview,
+            chunk_count,
+            full_content,
+            source_urls_json,
+            updated_at,
+            id,
+          ] = params as [string, string, string, number, string, string, string, string];
+          const target = docs.find((d) => d.id === id);
+          if (target) {
+            target.title = title;
+            target.category = category;
+            target.content_preview = content_preview;
+            target.chunk_count = chunk_count;
+            target.full_content = full_content;
+            target.source_urls_json = source_urls_json;
+            target.updated_at = updatedAt;
+          }
+        } else if (sql.startsWith("INSERT INTO knowledge_chunks")) {
+          const [id, doc_id, doc_title, chunk_index, content] = params as [
+            string,
+            string,
+            string,
+            number,
+            string,
+          ];
+          chunks.push({ id, doc_id, doc_title, chunk_index, content });
+        } else if (sql.startsWith("DELETE FROM knowledge_chunks WHERE doc_id = ?")) {
+          for (let i = chunks.length - 1; i >= 0; i--) {
+            if (chunks[i].doc_id === params[0]) chunks.splice(i, 1);
+          }
+        }
+        return { success: true };
+      },
+    };
+    return stmt;
+  };
+
+  return {
+    messages,
+    pendingActions,
+    docs,
+    chunks,
+    prepare: makeStmt,
+    async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
+  } as unknown as D1Database & {
+    messages: ChatRow[];
+    pendingActions: FullMockPendingRow[];
+    docs: FullMockDocRow[];
+  };
+}
+
+describe("Web search intent detection & Gemini URL Context", () => {
+  it("detects explicit search phrases, extracts sanitized URLs, and skips plain factual questions", () => {
+    expect(detectExplicitWebSearchIntent("Can you look up the F1 25 calendar?").isExplicitSearch).toBe(true);
+    expect(detectExplicitWebSearchIntent("Please google ACC career event order").isExplicitSearch).toBe(true);
+    expect(detectExplicitWebSearchIntent("Check online for the latest patch notes").isExplicitSearch).toBe(true);
+    expect(detectExplicitWebSearchIntent("What is the F1 25 calendar?").isExplicitSearch).toBe(false);
+
+    const urlRes = detectExplicitWebSearchIntent(
+      "Check https://www.formula1.com/en/racing/2026.html, and https://example.com/patch)."
+    );
+    expect(urlRes.pastedUrls).toEqual([
+      "https://www.formula1.com/en/racing/2026.html",
+      "https://example.com/patch",
+    ]);
+  });
+
+  it("enables urlContext tool, extracts valid urlContextMetadata sources, and self-heals on HTTP 400", async () => {
+    const bodies: Array<{ tools?: Array<Record<string, unknown>> }> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      if (bodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: { parts: [{ text: "Verified patch notes." }] },
+                urlContextMetadata: {
+                  urlMetadata: [
+                    { retrievedUrl: "https://example.com/good", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_SUCCESS" },
+                    { retrievedUrl: "https://example.com/bad", urlRetrievalStatus: "URL_RETRIEVAL_STATUS_FAILED" },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (bodies.length === 2) {
+        return new Response(
+          JSON.stringify({
+            error: { code: 400, message: "urlContext tool is not supported on this model", status: "INVALID_ARGUMENT" },
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "Recovered without urlContext." }] } }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const okRes = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-helium",
+      systemInstruction: "research",
+      contents: [{ role: "user", parts: [{ text: "check url" }] }],
+      enableGoogleSearch: true,
+      enableUrlContext: true,
+    });
+    expect(bodies[0].tools).toEqual([{ google_search: {} }, { urlContext: {} }]);
+    expect(okRes.webSources).toEqual([
+      { type: "web", title: "https://example.com/good", url: "https://example.com/good" },
+    ]);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fallbackRes = await callGemini({
+      apiKey: "test-key",
+      model: "gemini-future",
+      systemInstruction: "research",
+      contents: [{ role: "user", parts: [{ text: "check url" }] }],
+      enableGoogleSearch: true,
+      enableUrlContext: true,
+    });
+    expect(fallbackRes.text).toBe("Recovered without urlContext.");
+    expect(bodies[2].tools).toEqual([{ google_search: {} }]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Permission-gated web search, chained save resource, pagination & quiet sync", () => {
+  it("pauses on Coach-initiated web_search, approves isolated grounded search, chains save_knowledge_resource, and suppresses stalled status", async () => {
+    const db = createFullMockCoachD1();
+    const env = {
+      DB: db,
+      GEMINI_API_KEY: "real-key",
+      GEMINI_MODEL: "gemini-helium",
+    } as unknown as Env;
+
+    const capturedBodies: Array<{ tools?: Array<Record<string, unknown>>; contents?: unknown[] }> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      capturedBodies.push(body);
+      const callNum = capturedBodies.length;
+
+      if (callNum === 1) {
+        // Initial Coach turn calls web_search -> should suspend!
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: "ws-1",
+                        name: "web_search",
+                        args: {
+                          queries: ["ACC career event order official"],
+                          reason: "Verify exact ACC career mode track order",
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (callNum === 2) {
+        // Isolated grounded search call MUST NOT include functionDeclarations
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: "**Verified Facts**\n- Round 1: Monza\n- Round 2: Zolder\n\nVERIFICATION_STATUS: verified",
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingChunks: [
+                    { web: { uri: "https://assettocorsa.gg/career", title: "ACC Official" } },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (callNum === 3) {
+        // Resumed Coach turn gets search results, proposes saving to Knowledge Library -> chains modal!
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: "sk-1",
+                        name: "save_knowledge_resource",
+                        args: {
+                          mode: "create",
+                          title: "ACC Career Event Order",
+                          category: "Calendar & Career",
+                          content: "1. Monza\n2. Zolder",
+                          reason: "Keep this verified career order handy for future debriefs",
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      // Final reply after save approval
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Saved **ACC Career Event Order** to your Knowledge Library!" }],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. User sends non-explicit message
+    const postRes = await chatRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "What is the ACC career event order?" }),
+      },
+      env,
+      createMockExecutionCtx()
+    );
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as ChatSendResponse;
+    expect(postBody.message).toBeNull();
+    expect(postBody.pending_action?.action_type).toBe("web_search");
+
+    // Stalled status must be suppressed while approval modal is pending
+    expect(
+      getPendingReplyStatus([postBody.user_message!], false, Date.now() + 999_999, 90_000, true)
+    ).toBe("none");
+
+    // 2. Approve web search with edited query
+    const wsActionId = postBody.pending_action!.id;
+    const approveWsRes = await chatRoutes.request(
+      `/actions/${wsActionId}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: "approve",
+          edited_web_search: { queries: ["ACC career event list 2026"] },
+        }),
+      },
+      env,
+      createMockExecutionCtx()
+    );
+    expect(approveWsRes.status).toBe(200);
+    const wsBody = (await approveWsRes.json()) as ChatSendResponse;
+
+    // Verify isolated search call had ONLY google_search (no functionDeclarations)
+    expect(capturedBodies[1].tools).toEqual([{ google_search: {} }]);
+    expect(wsBody.pending_action?.action_type).toBe("save_knowledge");
+
+    // 3. Approve saving Knowledge Library resource
+    const skActionId = wsBody.pending_action!.id;
+    const approveSkRes = await chatRoutes.request(
+      `/actions/${skActionId}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: "approve",
+          edited_knowledge: {
+            title: "ACC Career Event Order (Edited)",
+            category: "Calendar & Career",
+            content: "1. Monza\n2. Zolder\n3. Brands Hatch",
+          },
+        }),
+      },
+      env,
+      createMockExecutionCtx()
+    );
+    expect(approveSkRes.status).toBe(200);
+    const finalBody = (await approveSkRes.json()) as ChatSendResponse;
+    expect(finalBody.knowledge_changed).toBe(true);
+    expect(finalBody.pending_action).toBeNull();
+    expect(finalBody.message?.content).toContain("Saved **ACC Career Event Order**");
+    expect(db.docs).toHaveLength(1);
+    expect(db.docs[0].source_type).toBe("coach");
+    expect(db.docs[0].title).toBe("ACC Career Event Order (Edited)");
+  });
+
+  it("blocks Coach updates to user-uploaded docs and enforces the 2-search-per-turn cap", async () => {
+    const db = createFullMockCoachD1({
+      docs: [
+        {
+          id: "user-manual-1",
+          title: "F1 Driver Development Manual",
+          category: "Driving Technique",
+          source_filename: "manual.pdf",
+          content_preview: "User upload",
+          chunk_count: 1,
+          source_type: "user",
+          full_content: "Original uploaded manual",
+          source_urls_json: "[]",
+          created_at: "2026-10-01T00:00:00.000Z",
+          updated_at: "2026-10-01T00:00:00.000Z",
+        },
+      ],
+    });
+    const env = {
+      DB: db,
+      GEMINI_API_KEY: "real-key",
+      GEMINI_MODEL: "gemini-helium",
+    } as unknown as Env;
+
+    let step = 0;
+    const toolResponsesSeen: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      step++;
+      if (step === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: "bad-edit",
+                        name: "save_knowledge_resource",
+                        args: {
+                          mode: "update",
+                          doc_id: "user-manual-1",
+                          title: "Hacked",
+                          category: "Driving Technique",
+                          content: "Overwritten",
+                          reason: "Try editing upload",
+                        },
+                      },
+                    },
+                    { functionCall: { id: "s1", name: "web_search", args: { queries: ["q1"], reason: "r1" } } },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (step === 2 || step === 4) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: "Verified.\nVERIFICATION_STATUS: partial" }] } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (step === 3) {
+        const lastUser = parsed.contents[parsed.contents.length - 1];
+        for (const p of lastUser.parts) {
+          if (p.functionResponse) toolResponsesSeen.push(p.functionResponse.response);
+        }
+        // Request a 2nd refinement search (allowed) and a 3rd search (must be blocked by cap!)
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { functionCall: { id: "s2", name: "web_search", args: { queries: ["q2"], reason: "r2" } } },
+                    { functionCall: { id: "s3", name: "web_search", args: { queries: ["q3"], reason: "r3" } } },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      const lastUser = parsed.contents[parsed.contents.length - 1];
+      for (const p of lastUser.parts) {
+        if (p.functionResponse) toolResponsesSeen.push(p.functionResponse.response);
+      }
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: "Done without guessing." }] } }] }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Explicit search auto-runs s1 without suspending
+    const res = await chatRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Please look up the 2026 F1 rules",
+          allow_web_search: true,
+        }),
+      },
+      env,
+      createMockExecutionCtx()
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ChatSendResponse;
+    expect(body.pending_action).toBeNull();
+    expect(db.docs[0].full_content).toBe("Original uploaded manual");
+    expect(toolResponsesSeen.some((r) => String(r.error ?? "").includes("Cannot edit user-uploaded document"))).toBe(true);
+    expect(toolResponsesSeen.some((r) => String(r.error ?? "").includes("Search limit reached"))).toBe(true);
+  });
+
+  it("paginates GET /api/chat and returns { unchanged: true } when sync_token matches", async () => {
+    const msgs = Array.from({ length: 35 }, (_, i) => ({
+      id: `m-${String(i + 1).padStart(2, "0")}`,
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: `Message ${i + 1}`,
+      created_at: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
+    }));
+    const db = createFullMockCoachD1({ messages: msgs, memoryCount: 2 });
+    const env = { DB: db } as unknown as Env;
+
+    const firstRes = await chatRoutes.request("/?limit=30", { method: "GET" }, env);
+    expect(firstRes.status).toBe(200);
+    const page1 = (await firstRes.json()) as ChatPageResponse;
+    expect(page1.messages).toHaveLength(30);
+    expect(page1.has_more).toBe(true);
+    expect(page1.messages[0].id).toBe("m-06");
+    expect(page1.messages[29].id).toBe("m-35");
+    expect(page1.memory_summary_count).toBe(2);
+
+    // Quiet sync check with matching token returns unchanged: true and zero messages
+    const syncRes = await chatRoutes.request(
+      `/?limit=30&sync_token=${encodeURIComponent(page1.sync_token)}`,
+      { method: "GET" },
+      env
+    );
+    const syncBody = (await syncRes.json()) as ChatSyncResponse;
+    expect(syncBody.unchanged).toBe(true);
+
+    // Page back for older 5 messages using cursor
+    const olderRes = await chatRoutes.request(
+      `/?limit=30&before_created_at=${encodeURIComponent(page1.oldest_cursor!.created_at)}&before_id=${encodeURIComponent(page1.oldest_cursor!.id)}`,
+      { method: "GET" },
+      env
+    );
+    const page2 = (await olderRes.json()) as ChatPageResponse;
+    expect(page2.messages).toHaveLength(5);
+    expect(page2.has_more).toBe(false);
+    expect(page2.messages[0].id).toBe("m-01");
+    expect(page2.messages[4].id).toBe("m-05");
+  });
+});

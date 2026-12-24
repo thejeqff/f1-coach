@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -18,12 +18,19 @@ import {
   getStatGridClass,
   getVisibleStatCardIds,
   resolveSimUiConfig,
+  type ResolvedSimUiConfig,
   type StatCardId,
 } from "../../shared/simUiConfig";
 import type {
+  CornerMetric,
+  RacingDiscipline,
+  RegulationYear,
+  SessionCapabilities,
   SessionDetail,
+  SessionFormat,
   SessionListItem,
   SessionPatch,
+  TracePoint,
 } from "../../shared/types";
 import { cToF, kgToLbs, kphToMph } from "../../shared/units";
 import { formatLapTime } from "../api";
@@ -50,7 +57,73 @@ interface TelemetryStudioProps {
 
 type StudioTab = "traces" | "corners" | "setup" | "events";
 
-export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
+interface TracesAndMapPanelProps {
+  primaryTrace: TracePoint[];
+  compareTrace?: TracePoint[];
+  corners: CornerMetric[];
+  primaryLabel: string;
+  compareLabel?: string;
+  trackCity: string;
+  trackLengthM: number;
+  regulationYear: RegulationYear;
+  sim?: string;
+  discipline?: RacingDiscipline;
+  sessionFormat?: SessionFormat;
+  capabilities?: SessionCapabilities;
+  uiConfig: ResolvedSimUiConfig;
+}
+
+const TracesAndMapPanel: React.FC<TracesAndMapPanelProps> = React.memo(
+  ({
+    primaryTrace,
+    compareTrace,
+    corners,
+    primaryLabel,
+    compareLabel,
+    trackCity,
+    trackLengthM,
+    regulationYear,
+    sim,
+    discipline,
+    sessionFormat,
+    capabilities,
+    uiConfig,
+  }) => {
+    const [hoverDist, setHoverDist] = useState<number | null>(null);
+    return (
+      <div className="space-y-3">
+        <TrackMap
+          points={primaryTrace}
+          corners={corners}
+          hoverDist={hoverDist}
+          onHoverDist={setHoverDist}
+          trackCity={trackCity}
+          sessionFormat={sessionFormat}
+          capabilities={capabilities}
+          uiConfig={uiConfig}
+        />
+        <TelemetryCharts
+          primaryPoints={primaryTrace}
+          comparePoints={compareTrace}
+          primaryLabel={primaryLabel}
+          compareLabel={compareLabel}
+          trackLengthM={trackLengthM}
+          regulationYear={regulationYear}
+          sim={sim}
+          discipline={discipline}
+          capabilities={capabilities}
+          uiConfig={uiConfig}
+          hoverDist={hoverDist}
+          onHoverDist={setHoverDist}
+        />
+      </div>
+    );
+  }
+);
+
+TracesAndMapPanel.displayName = "TracesAndMapPanel";
+
+const TelemetryStudioInner: React.FC<TelemetryStudioProps> = ({
   sessions,
   activeSession,
   loadingSession,
@@ -66,9 +139,10 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
   onAskCoach,
 }) => {
   const [tab, setTab] = useState<StudioTab>("traces");
-  const [hoverDist, setHoverDist] = useState<number | null>(null);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [editingSession, setEditingSession] = useState<SessionListItem | SessionDetail | null>(null);
+  const handleCloseBrowser = useCallback(() => setBrowserOpen(false), []);
+  const handleCloseEditor = useCallback(() => setEditingSession(null), []);
 
   const isStage = activeSession?.session_format === "stage";
 
@@ -444,14 +518,14 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
           onSelect={onSelectSession}
           onEdit={(s) => setEditingSession(s)}
           onDelete={onDeleteSession}
-          onClose={() => setBrowserOpen(false)}
+          onClose={handleCloseBrowser}
         />
       )}
 
       {editingSession && (
         <SessionEditModal
           session={editingSession}
-          onClose={() => setEditingSession(null)}
+          onClose={handleCloseEditor}
           onSave={onUpdateSession}
         />
       )}
@@ -537,32 +611,21 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
           </div>
 
           {tab === "traces" && primaryLap && (
-            <div className="space-y-3">
-              <TrackMap
-                points={primaryTrace}
-                corners={primaryLap.corner_metrics}
-                hoverDist={hoverDist}
-                onHoverDist={setHoverDist}
-                trackCity={activeSession.track_city}
-                sessionFormat={activeSession.session_format}
-                capabilities={caps ?? undefined}
-                uiConfig={ui}
-              />
-              <TelemetryCharts
-                primaryPoints={primaryTrace}
-                comparePoints={compareTrace}
-                primaryLabel={`${unitLabel} ${primaryLap.lap_number}`}
-                compareLabel={compareLap ? `${unitLabel} ${compareLap.lap_number}` : undefined}
-                trackLengthM={activeSession.track_length_m}
-                regulationYear={activeSession.regulation_year}
-                sim={activeSession.sim}
-                discipline={activeSession.discipline}
-                capabilities={caps ?? undefined}
-                uiConfig={ui}
-                hoverDist={hoverDist}
-                onHoverDist={setHoverDist}
-              />
-            </div>
+            <TracesAndMapPanel
+              primaryTrace={primaryTrace}
+              compareTrace={compareTrace}
+              corners={primaryLap.corner_metrics}
+              primaryLabel={`${unitLabel} ${primaryLap.lap_number}`}
+              compareLabel={compareLap ? `${unitLabel} ${compareLap.lap_number}` : undefined}
+              trackCity={activeSession.track_city}
+              trackLengthM={activeSession.track_length_m}
+              regulationYear={activeSession.regulation_year}
+              sim={activeSession.sim}
+              discipline={activeSession.discipline}
+              sessionFormat={activeSession.session_format}
+              capabilities={caps ?? undefined}
+              uiConfig={ui}
+            />
           )}
 
           {tab === "corners" && primaryLap && (
@@ -795,3 +858,6 @@ export const TelemetryStudio: React.FC<TelemetryStudioProps> = ({
     </div>
   );
 };
+
+export const TelemetryStudio = React.memo(TelemetryStudioInner);
+TelemetryStudio.displayName = "TelemetryStudio";

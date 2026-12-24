@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Award, CheckCircle2, Circle, Lock, Save, Trophy, User } from "lucide-react";
 import { formatSimShortName } from "../../shared/disciplineReferenceData";
 import type { DriverProfile, SkillMilestone } from "../../shared/types";
@@ -8,7 +8,10 @@ interface DriverHubProps {
   profile: DriverProfile | null;
   skills: SkillMilestone[];
   onSaveProfile: (patch: Partial<DriverProfile>) => Promise<void>;
-  onUpdateSkill: (id: string, patch: { status?: SkillMilestone["status"]; coach_notes?: string }) => Promise<void>;
+  onUpdateSkill: (
+    id: string,
+    patch: { status?: SkillMilestone["status"]; coach_notes?: string }
+  ) => Promise<void>;
 }
 
 const NEXT_STATUS: Record<SkillMilestone["status"], SkillMilestone["status"]> = {
@@ -19,7 +22,7 @@ const NEXT_STATUS: Record<SkillMilestone["status"], SkillMilestone["status"]> = 
 
 type SkillFilter = "all" | "universal" | "formula" | "gt" | "rally";
 
-export const DriverHub: React.FC<DriverHubProps> = ({
+const DriverHubInner: React.FC<DriverHubProps> = ({
   profile,
   skills,
   onSaveProfile,
@@ -32,6 +35,24 @@ export const DriverHub: React.FC<DriverHubProps> = ({
   const [skillFilter, setSkillFilter] = useState<SkillFilter>("all");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const savedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!profile) return;
+    setName(profile.display_name);
+    setRig(profile.rig_notes);
+    setGoals(profile.goals);
+    setTone(profile.coaching_tone);
+  }, [profile]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const filteredSkills = useMemo(() => {
     if (skillFilter === "all") return skills;
@@ -44,7 +65,13 @@ export const DriverHub: React.FC<DriverHubProps> = ({
     try {
       await onSaveProfile({ display_name: name, rig_notes: rig, goals, coaching_tone: tone });
       setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2000);
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      savedTimerRef.current = window.setTimeout(() => {
+        savedTimerRef.current = null;
+        setSavedNotice(false);
+      }, 2000);
     } finally {
       setSaving(false);
     }
@@ -251,7 +278,7 @@ export const DriverHub: React.FC<DriverHubProps> = ({
                     <h3 className="text-sm font-semibold text-zinc-100">{sk.title}</h3>
                   </div>
                   <p className="mt-1 text-xs text-zinc-400">{sk.description}</p>
-                  <div className="mt-1.5 text-[11px] font-mono text-emerald-400/80">
+                  <div className="mt-1.5 font-mono text-[11px] text-emerald-400/80">
                     Target: {sk.target_assist_or_metric}
                   </div>
                 </div>
@@ -271,3 +298,6 @@ export const DriverHub: React.FC<DriverHubProps> = ({
     </div>
   );
 };
+
+export const DriverHub = React.memo(DriverHubInner);
+DriverHub.displayName = "DriverHub";

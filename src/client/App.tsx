@@ -14,13 +14,16 @@ import {
 } from "lucide-react";
 import { getGameFolderName } from "../shared/disciplineReferenceData";
 import type {
+  ChatCursor,
   ChatMessage,
   DriverProfile,
   KnowledgeDoc,
   KnownTelemetryFile,
   ParsedSessionPayload,
+  PendingCoachAction,
   SessionDetail,
   SessionListItem,
+  SessionPatch,
   SkillMilestone,
 } from "../shared/types";
 import type { ParseProgress } from "../telemetry/adapter";
@@ -41,6 +44,7 @@ import {
 } from "./folderSync";
 import { TelemetryStudio } from "./components/TelemetryStudio";
 import { CoachChat, type ChatSendError } from "./components/CoachChat";
+import type { ResolveCoachActionExtra } from "./components/CoachActionModal";
 import { DriverHub } from "./components/DriverHub";
 import { KnowledgeLibrary } from "./components/KnowledgeLibrary";
 import {
@@ -79,7 +83,27 @@ const VALID_TELEMETRY_EXT_RE = /\.(csv|tsv|txt|ld)$/i;
 const COMPANION_EXT_RE = /\.ldx$/i;
 const AUTO_SYNC_INTERVAL_MS = 30_000;
 const CHAT_SYNC_INTERVAL_MS = 15_000;
+const CHAT_PAGE_LIMIT = 30;
+const FOCUS_SYNC_COOLDOWN_MS = 2_000;
+const CLOCK_DRIFT_UPDATE_THRESHOLD_MS = 2_000;
 const AUTO_ORGANIZE_STORAGE_KEY = "pwc-auto-organize";
+
+function mergeIncomingMessages(
+  prev: ChatMessage[],
+  incoming: ChatMessage[]
+): ChatMessage[] {
+  if (incoming.length === 0) return prev;
+  if (prev.length === 0) return incoming;
+  const incomingIds = new Set(incoming.map((m) => m.id));
+  const firstIncoming = incoming[0];
+  const older = prev.filter((m) => {
+    if (incomingIds.has(m.id)) return false;
+    if (m.created_at < firstIncoming.created_at) return true;
+    if (m.created_at === firstIncoming.created_at && m.id < firstIncoming.id) return true;
+    return false;
+  });
+  return older.length > 0 ? [...older, ...incoming] : incoming;
+}
 
 function parseSrtFileInWorker(
   file: File,
@@ -125,7 +149,13 @@ export const App: React.FC = () => {
   const [compareLapNum, setCompareLapNum] = useState<number | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [oldestCursor, setOldestCursor] = useState<ChatCursor | null>(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [memorySummaryCount, setMemorySummaryCount] = useState(0);
+  const [pendingAction, setPendingAction] = useState<PendingCoachAction | null>(null);
+  const [resolvingAction, setResolvingAction] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [sendingChat, setSendingChat] = useState(false);
   const [syncingChat, setSyncingChat] = useState(false);
   const [lastChatSyncAt, setLastChatSyncAt] = useState<Date | null>(null);
@@ -143,15 +173,23 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
-  // Known uploaded files metadata (lowercase filename -> KnownTelemetryFile) for instant skip / backfill / partial-heal checks
   const knownFilesMapRef = useRef<Map<string, KnownTelemetryFile>>(new Map());
   const [knownFilesLoaded, setKnownFilesLoaded] = useState(false);
   const processingBatchRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
+  const sessionLoadSeqRef = useRef(0);
   const sendingChatRef = useRef(false);
   const syncingChatRef = useRef(false);
+  const resolvingActionRef = useRef(false);
+  const loadingOlderRef = useRef(false);
   const messagesRef = useRef<ChatMessage[]>([]);
-  const memorySummaryCountRef = useRef(0);
+  const oldestCursorRef = useRef<ChatCursor | null>(null);
+  const syncTokenRef = useRef<string>("");
+  const serverClockOffsetRef = useRef(0);
+  const lastChatSyncAttemptRef = useRef(0);
+  const lastFolderScanAttemptRef = useRef(0);
+  const folderPermRef = useRef<FolderPermissionState | null>(null);
+  const folderWritePermRef = useRef<FolderPermissionState | null>(null);
 
   // Local folder auto-sync state (Chromium File System Access API)
   const folderSyncSupported = isFolderSyncSupported();
@@ -178,8 +216,16 @@ export const App: React.FC = () => {
   }, [messages]);
 
   useEffect(() => {
-    memorySummaryCountRef.current = memorySummaryCount;
-  }, [memorySummaryCount]);
+    oldestCursorRef.current = oldestCursor;
+  }, [oldestCursor]);
+
+  useEffect(() => {
+    folderPermRef.current = folderPermission;
+  }, [folderPermission]);
+
+  useEffect(() => {
+    folderWritePermRef.current = folderWritePermission;
+  }, [folderWritePermission]);
 
   // Keep mobile root container locked to the visual viewport without rAF lag or mid-typing layout bounce
   useEffect(() => {
@@ -283,10 +329,21 @@ export const App: React.FC = () => {
     setDraftPrompt("");
   }, []);
 
+  const handleUploadClick = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const handleAskCoach = useCallback((prompt: string) => {
+    setDraftPrompt(prompt);
+    setMobilePane("chat");
+  }, []);
+
   const loadSessionDetail = useCallback(async (id: string) => {
+    const seq = ++sessionLoadSeqRef.current;
     setLoadingSession(true);
     try {
       const { session } = await api.getSession(id);
+      if (seq !== sessionLoadSeqRef.current) return;
       setActiveSession(session);
       const best = session.laps.find((l) => l.is_best) ?? session.laps[0] ?? null;
       setPrimaryLapNum(best ? best.lap_number : null);
@@ -295,7 +352,9 @@ export const App: React.FC = () => {
       );
       setCompareLapNum(second ? second.lap_number : null);
     } finally {
-      setLoadingSession(false);
+      if (seq === sessionLoadSeqRef.current) {
+        setLoadingSession(false);
+      }
     }
   }, []);
 
@@ -325,11 +384,14 @@ export const App: React.FC = () => {
     hydrateKnownFiles(res);
   }, [hydrateKnownFiles]);
 
-  const updateServerClockOffset = useCallback((serverTime?: string) => {
+  const updateServerClockOffset = useCallback((serverTime?: string, force = false) => {
     if (!serverTime) return;
     const parsed = Date.parse(serverTime);
-    if (Number.isFinite(parsed)) {
-      setServerClockOffsetMs(parsed - Date.now());
+    if (!Number.isFinite(parsed)) return;
+    const next = parsed - Date.now();
+    if (force || Math.abs(next - serverClockOffsetRef.current) > CLOCK_DRIFT_UPDATE_THRESHOLD_MS) {
+      serverClockOffsetRef.current = next;
+      setServerClockOffsetMs(next);
     }
   }, []);
 
@@ -337,15 +399,21 @@ export const App: React.FC = () => {
     const [sessRes, filenamesRes, chatRes, profRes, kbRes] = await Promise.all([
       api.listSessions(),
       api.listKnownFilenames(),
-      api.getChat(),
+      api.getChat({ limit: CHAT_PAGE_LIMIT }),
       api.getProfile(),
       api.listKnowledge(),
     ]);
     setSessions(sessRes.sessions);
     hydrateKnownFiles(filenamesRes);
-    setMessages(chatRes.messages);
-    setMemorySummaryCount(chatRes.memory_summary_count);
-    updateServerClockOffset(chatRes.server_time);
+    if (!chatRes.unchanged) {
+      setMessages(chatRes.messages);
+      setHasMoreMessages(Boolean(chatRes.has_more));
+      setOldestCursor(chatRes.oldest_cursor);
+      setMemorySummaryCount(chatRes.memory_summary_count);
+      setPendingAction(chatRes.pending_action ?? null);
+      syncTokenRef.current = chatRes.sync_token;
+    }
+    updateServerClockOffset(chatRes.server_time, true);
     setLastChatSyncAt(new Date());
     setProfile(profRes.profile);
     setSkills(profRes.skills);
@@ -396,7 +464,6 @@ export const App: React.FC = () => {
     ) => {
       if (processingBatchRef.current) return;
 
-      // Build paired bundles (supports manual multi-select `.ld` + `.ldx` as well as folder auto-sync bundles)
       let workBundles: Array<{ primaryFile: File; companionFiles: File[]; syncBundle?: TelemetryBundle }> = [];
       let batchInternalDupes = 0;
 
@@ -644,20 +711,34 @@ export const App: React.FC = () => {
   );
 
   const scanWatchedFolder = useCallback(
-    async (handleOverride?: DirectoryHandleLike) => {
+    async (handleOverride?: DirectoryHandleLike, manual = false) => {
       const target = handleOverride ?? folderHandle;
       if (!target || processingBatchRef.current) return;
+      if (!manual && Date.now() - lastFolderScanAttemptRef.current < FOCUS_SYNC_COOLDOWN_MS) {
+        return;
+      }
+      lastFolderScanAttemptRef.current = Date.now();
 
-      setScanningFolder(true);
+      if (manual) setScanningFolder(true);
       try {
         const perm = await getFolderPermission(target, "read");
         const wPerm = await getFolderPermission(target, "readwrite");
-        setFolderPermission(perm);
-        setFolderWritePermission(wPerm);
+        if (perm !== folderPermRef.current) {
+          folderPermRef.current = perm;
+          setFolderPermission(perm);
+        }
+        if (wPerm !== folderWritePermRef.current) {
+          folderWritePermRef.current = wPerm;
+          setFolderWritePermission(wPerm);
+        }
         if (perm !== "granted") return;
 
         const { toUpload, readyToArchive } = await scanFolderForSync(target, knownFilesMapRef.current);
-        setLastFolderScanAt(new Date());
+        const hasWork = toUpload.length > 0 || readyToArchive.length > 0;
+        if (manual || hasWork) {
+          setLastFolderScanAt(new Date());
+          if (!manual && hasWork) setScanningFolder(true);
+        }
 
         if (toUpload.length > 0) {
           await handleSrtFiles([], "auto-sync", toUpload, target);
@@ -692,7 +773,7 @@ export const App: React.FC = () => {
       } catch (err) {
         console.error("Folder auto-sync scan failed:", err);
       } finally {
-        setScanningFolder(false);
+        setScanningFolder((prev) => (prev ? false : prev));
       }
     },
     [autoOrganizeEnabled, folderHandle, handleSrtFiles]
@@ -706,7 +787,7 @@ export const App: React.FC = () => {
       setFolderHandle(handle);
       setFolderPermission("granted");
       setFolderWritePermission(wPerm);
-      await scanWatchedFolder(handle);
+      await scanWatchedFolder(handle, true);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setUploadError(err instanceof Error ? err.message : "Could not access export folder");
@@ -720,7 +801,7 @@ export const App: React.FC = () => {
     setFolderPermission(readPerm);
     setFolderWritePermission(perm);
     if (readPerm === "granted") {
-      await scanWatchedFolder(folderHandle);
+      await scanWatchedFolder(folderHandle, true);
     }
   }, [folderHandle, scanWatchedFolder]);
 
@@ -729,7 +810,7 @@ export const App: React.FC = () => {
     const wPerm = await requestFolderPermission(folderHandle, "readwrite");
     setFolderWritePermission(wPerm);
     if (wPerm === "granted") {
-      await scanWatchedFolder(folderHandle);
+      await scanWatchedFolder(folderHandle, true);
     }
   }, [folderHandle, scanWatchedFolder]);
 
@@ -745,17 +826,17 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!folderHandle || folderPermission !== "granted" || !knownFilesLoaded) return;
 
-    scanWatchedFolder();
+    void scanWatchedFolder(undefined, false);
 
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        scanWatchedFolder();
+        void scanWatchedFolder(undefined, false);
       }
     }, AUTO_SYNC_INTERVAL_MS);
 
-    const onFocus = () => scanWatchedFolder();
+    const onFocus = () => void scanWatchedFolder(undefined, false);
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") scanWatchedFolder();
+      if (document.visibilityState === "visible") void scanWatchedFolder(undefined, false);
     };
 
     window.addEventListener("focus", onFocus);
@@ -768,54 +849,104 @@ export const App: React.FC = () => {
     };
   }, [folderHandle, folderPermission, knownFilesLoaded, scanWatchedFolder]);
 
-  const syncChat = useCallback(async () => {
-    if (sendingChatRef.current || syncingChatRef.current) return;
-    syncingChatRef.current = true;
-    setSyncingChat(true);
-    try {
-      const chatRes = await api.getChat();
-      if (sendingChatRef.current) return;
+  const syncChat = useCallback(
+    async (manual = false) => {
+      if (sendingChatRef.current || syncingChatRef.current || resolvingActionRef.current) return;
+      if (!manual && Date.now() - lastChatSyncAttemptRef.current < FOCUS_SYNC_COOLDOWN_MS) {
+        return;
+      }
+      lastChatSyncAttemptRef.current = Date.now();
+      syncingChatRef.current = true;
+      if (manual) setSyncingChat(true);
 
-      updateServerClockOffset(chatRes.server_time);
-      const prevMsgs = messagesRef.current;
-      const nextMsgs = chatRes.messages;
-      const prevLastId = prevMsgs[prevMsgs.length - 1]?.id ?? null;
-      const nextLastId = nextMsgs[nextMsgs.length - 1]?.id ?? null;
-      const hasChanges =
-        prevMsgs.length !== nextMsgs.length ||
-        prevLastId !== nextLastId ||
-        memorySummaryCountRef.current !== chatRes.memory_summary_count;
+      try {
+        const chatRes = await api.getChat({
+          limit: CHAT_PAGE_LIMIT,
+          sync_token: manual ? undefined : syncTokenRef.current || undefined,
+        });
+        if (sendingChatRef.current || resolvingActionRef.current) return;
 
-      if (hasChanges) {
-        setMessages(nextMsgs);
+        if (chatRes.unchanged) {
+          syncTokenRef.current = chatRes.sync_token;
+          updateServerClockOffset(chatRes.server_time, false);
+          if (manual) setLastChatSyncAt(new Date());
+          return;
+        }
+
+        syncTokenRef.current = chatRes.sync_token;
+        updateServerClockOffset(chatRes.server_time, manual);
+
+        const prevMsgs = messagesRef.current;
+        const merged = mergeIncomingMessages(prevMsgs, chatRes.messages);
+        setMessages(merged);
+        if (prevMsgs.length === 0 || merged.length === chatRes.messages.length) {
+          setHasMoreMessages(Boolean(chatRes.has_more));
+          setOldestCursor(chatRes.oldest_cursor);
+        }
         setMemorySummaryCount(chatRes.memory_summary_count);
-        Promise.all([api.listSessions(), api.getProfile()])
-          .then(([sessRes, profRes]) => {
+        setPendingAction(chatRes.pending_action ?? null);
+        setLastChatSyncAt(new Date());
+
+        Promise.all([api.listSessions(), api.getProfile(), api.listKnowledge()])
+          .then(([sessRes, profRes, kbRes]) => {
             setSessions(sessRes.sessions);
             setProfile(profRes.profile);
+            setDocs(kbRes.docs);
           })
           .catch(() => {});
+      } catch (err) {
+        console.error("Chat sync failed:", err);
+      } finally {
+        syncingChatRef.current = false;
+        if (manual) setSyncingChat(false);
       }
-      setLastChatSyncAt(new Date());
-    } catch (err) {
-      console.error("Chat sync failed:", err);
-    } finally {
-      syncingChatRef.current = false;
-      setSyncingChat(false);
-    }
-  }, [updateServerClockOffset]);
+    },
+    [updateServerClockOffset]
+  );
 
-  // Periodically sync chat when visible + immediately on tab focus/visibility return
+  const handleManualChatSync = useCallback(() => {
+    void syncChat(true);
+  }, [syncChat]);
+
+  const handleLoadEarlierMessages = useCallback(async () => {
+    const cursor = oldestCursorRef.current;
+    if (!cursor || loadingOlderRef.current) return;
+    loadingOlderRef.current = true;
+    setLoadingOlderMessages(true);
+    try {
+      const res = await api.getChat({
+        limit: CHAT_PAGE_LIMIT,
+        before_created_at: cursor.created_at,
+        before_id: cursor.id,
+      });
+      if (!res.unchanged) {
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const uniqueOlder = res.messages.filter((m) => !existingIds.has(m.id));
+          return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
+        });
+        setHasMoreMessages(Boolean(res.has_more));
+        setOldestCursor(res.oldest_cursor);
+      }
+    } catch (err) {
+      console.error("Failed to load earlier messages:", err);
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }, []);
+
+  // Periodically sync chat when visible + immediately on tab focus/visibility return (quiet when unchanged)
   useEffect(() => {
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        syncChat();
+        void syncChat(false);
       }
     }, CHAT_SYNC_INTERVAL_MS);
 
-    const onFocus = () => syncChat();
+    const onFocus = () => void syncChat(false);
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") syncChat();
+      if (document.visibilityState === "visible") void syncChat(false);
     };
 
     window.addEventListener("focus", onFocus);
@@ -832,6 +963,7 @@ export const App: React.FC = () => {
     async (
       text: string,
       attachContext: boolean,
+      allowWebSearch = false,
       contextOverride?: { sessionId: string | null; lapNumbers: number[] }
     ) => {
       const sessionId = contextOverride
@@ -846,6 +978,9 @@ export const App: React.FC = () => {
       }
 
       setChatError(null);
+      setActionError(null);
+      setPendingAction(null);
+
       const tempId = `temp-${Date.now()}`;
       const optimisticUser: ChatMessage = {
         id: tempId,
@@ -861,20 +996,29 @@ export const App: React.FC = () => {
       setSendingChat(true);
 
       try {
-        const { user_message, message } = await api.sendChat({
+        const res = await api.sendChat({
           message: text,
           session_id: sessionId,
           lap_numbers: lapNums,
+          allow_web_search: allowWebSearch,
         });
-        setMessages((prev) => {
-          const replaced = user_message
-            ? prev.map((m) => (m.id === tempId ? user_message : m))
-            : prev;
-          return [...replaced, message];
-        });
-        setLastChatSyncAt(new Date());
-        // Refresh profile in case the coach auto-saved the driver's name
-        api.getProfile().then((res) => setProfile(res.profile)).catch(() => {});
+        if (res.sync_token) {
+          syncTokenRef.current = res.sync_token;
+        }
+        if (res.user_message) {
+          setMessages((prev) => prev.map((m) => (m.id === tempId ? res.user_message! : m)));
+        }
+        if (res.pending_action) {
+          setPendingAction(res.pending_action);
+        } else if (res.message) {
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.id === res.message!.id);
+            return exists ? prev : [...prev, res.message!];
+          });
+          setPendingAction(null);
+          setLastChatSyncAt(new Date());
+          api.getProfile().then((p) => setProfile(p.profile)).catch(() => {});
+        }
       } catch (err) {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         const message =
@@ -891,6 +1035,7 @@ export const App: React.FC = () => {
           retryable,
           failedText: text,
           attachContext,
+          allowWebSearch,
           sessionId,
           lapNumbers: lapNums,
         });
@@ -902,11 +1047,61 @@ export const App: React.FC = () => {
     [activeSession, primaryLapNum, compareLapNum]
   );
 
+  const handleResolveCoachAction = useCallback(
+    async (
+      actionId: string,
+      decision: "approve" | "decline",
+      extra?: ResolveCoachActionExtra
+    ) => {
+      if (resolvingActionRef.current) return;
+      resolvingActionRef.current = true;
+      setResolvingAction(true);
+      setActionError(null);
+      try {
+        const res = await api.resolveChatAction(actionId, {
+          decision,
+          ...extra,
+        });
+        if (res.sync_token) {
+          syncTokenRef.current = res.sync_token;
+        }
+        if (res.knowledge_changed) {
+          api.listKnowledge().then(({ docs: next }) => setDocs(next)).catch(() => {});
+        }
+        if (res.pending_action) {
+          setPendingAction(res.pending_action);
+        } else {
+          setPendingAction(null);
+          if (res.message) {
+            setMessages((prev) => {
+              const exists = prev.some((m) => m.id === res.message!.id);
+              return exists ? prev : [...prev, res.message!];
+            });
+          }
+          setLastChatSyncAt(new Date());
+          api.getProfile().then((p) => setProfile(p.profile)).catch(() => {});
+        }
+      } catch (err) {
+        setActionError(
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : "Could not complete that action. Please try again."
+        );
+      } finally {
+        resolvingActionRef.current = false;
+        setResolvingAction(false);
+      }
+    },
+    []
+  );
+
   const handleRetryChatError = useCallback(() => {
     if (!chatError || sendingChatRef.current) return;
     const err = chatError;
     setChatError(null);
-    void handleSendChat(err.failedText, err.attachContext, {
+    void handleSendChat(err.failedText, err.attachContext, Boolean(err.allowWebSearch), {
       sessionId: err.sessionId,
       lapNumbers: err.lapNumbers,
     });
@@ -927,7 +1122,7 @@ export const App: React.FC = () => {
       if (sendingChatRef.current) return;
       await api.deleteUnansweredMessage(msg.id).catch(() => {});
       setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-      await handleSendChat(msg.content, Boolean(msg.attached_session_id), {
+      await handleSendChat(msg.content, Boolean(msg.attached_session_id), false, {
         sessionId: msg.attached_session_id,
         lapNumbers: msg.attached_lap_numbers,
       });
@@ -941,8 +1136,9 @@ export const App: React.FC = () => {
         const res = await api.deleteUnansweredMessage(msgId);
         if (res.deleted) {
           setMessages((prev) => prev.filter((m) => m.id !== msgId));
+          setPendingAction(null);
         } else {
-          await syncChat();
+          await syncChat(true);
         }
       } catch (err) {
         console.error("Failed to dismiss stalled message:", err);
@@ -950,6 +1146,82 @@ export const App: React.FC = () => {
     },
     [syncChat]
   );
+
+  const handleUpdateSession = useCallback(
+    async (id: string, patch: SessionPatch) => {
+      await api.updateSession(id, patch);
+      const { sessions: next } = await api.listSessions();
+      setSessions(next);
+      if (activeSessionIdRef.current === id) {
+        await loadSessionDetail(id);
+      }
+    },
+    [loadSessionDetail]
+  );
+
+  const handleDeleteSession = useCallback(
+    async (id: string) => {
+      await api.deleteSession(id);
+      const [{ sessions: next }] = await Promise.all([
+        api.listSessions(),
+        refreshKnownFilenames(),
+      ]);
+      setSessions(next);
+      if (next.length > 0) await loadSessionDetail(next[0].id);
+      else setActiveSession(null);
+    },
+    [loadSessionDetail, refreshKnownFilenames]
+  );
+
+  const handleSetDriverName = useCallback(async (name: string) => {
+    await api.updateProfile({ display_name: name });
+    const { profile: updated } = await api.getProfile();
+    setProfile(updated);
+  }, []);
+
+  const handleSaveProfile = useCallback(async (patch: Partial<DriverProfile>) => {
+    await api.updateProfile(patch);
+    const { profile: updated } = await api.getProfile();
+    setProfile(updated);
+  }, []);
+
+  const handleUpdateSkill = useCallback(
+    async (id: string, patch: { status?: SkillMilestone["status"]; coach_notes?: string }) => {
+      await api.updateSkill(id, patch);
+      const { skills: updated } = await api.getProfile();
+      setSkills(updated);
+    },
+    []
+  );
+
+  const handleAddKnowledgeDoc = useCallback(
+    async (doc: {
+      title: string;
+      category: string;
+      source_filename?: string;
+      content: string;
+    }) => {
+      await api.addKnowledge(doc);
+      const { docs: next } = await api.listKnowledge();
+      setDocs(next);
+    },
+    []
+  );
+
+  const handleUpdateKnowledgeDoc = useCallback(
+    async (id: string, patch: { title: string; category: string; content: string }) => {
+      await api.updateKnowledgeDoc(id, patch);
+      const { docs: next } = await api.listKnowledge();
+      setDocs(next);
+    },
+    []
+  );
+
+  const handleDeleteKnowledgeDoc = useCallback(async (id: string) => {
+    await api.deleteKnowledge(id);
+    const { docs: next } = await api.listKnowledge();
+    setDocs(next);
+  }, []);
 
   const pct =
     uploadBatch?.progress && uploadBatch.progress.totalBytes > 0
@@ -970,7 +1242,7 @@ export const App: React.FC = () => {
       onDrop={(e) => {
         e.preventDefault();
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          handleSrtFiles(e.dataTransfer.files, "manual");
+          void handleSrtFiles(e.dataTransfer.files, "manual");
         }
       }}
     >
@@ -987,7 +1259,7 @@ export const App: React.FC = () => {
           <div>
             <h1 className="text-sm font-bold tracking-tight text-zinc-100">Pit Wall Coach</h1>
             <p className="hidden text-[10px] text-zinc-500 sm:block">
-              Multi-Discipline Telemetry Studio & Race Engineer
+              Multi-Discipline Telemetry Studio &amp; Race Engineer
             </p>
           </div>
         </div>
@@ -1081,7 +1353,7 @@ export const App: React.FC = () => {
               )}
               <button
                 disabled={scanningFolder || Boolean(uploadBatch)}
-                onClick={() => scanWatchedFolder()}
+                onClick={() => void scanWatchedFolder(undefined, true)}
                 title="Check folder for new files now"
                 className="border-l border-emerald-500/25 px-2 py-1.5 transition hover:bg-emerald-500/20 disabled:opacity-50"
               >
@@ -1105,14 +1377,14 @@ export const App: React.FC = () => {
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
-                handleSrtFiles(e.target.files, "manual");
+                void handleSrtFiles(e.target.files, "manual");
               }
               e.target.value = "";
             }}
           />
           <button
             disabled={Boolean(uploadBatch)}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={handleUploadClick}
             className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50 sm:px-3.5"
           >
             {uploadBatch ? (
@@ -1255,32 +1527,13 @@ export const App: React.FC = () => {
                 primaryLapNum={primaryLapNum}
                 compareLapNum={compareLapNum}
                 onSelectSession={loadSessionDetail}
-                onUpdateSession={async (id, patch) => {
-                  await api.updateSession(id, patch);
-                  const { sessions: next } = await api.listSessions();
-                  setSessions(next);
-                  if (activeSession?.id === id) {
-                    await loadSessionDetail(id);
-                  }
-                }}
-                onDeleteSession={async (id) => {
-                  await api.deleteSession(id);
-                  const [{ sessions: next }] = await Promise.all([
-                    api.listSessions(),
-                    refreshKnownFilenames(),
-                  ]);
-                  setSessions(next);
-                  if (next.length > 0) await loadSessionDetail(next[0].id);
-                  else setActiveSession(null);
-                }}
+                onUpdateSession={handleUpdateSession}
+                onDeleteSession={handleDeleteSession}
                 onSelectPrimaryLap={setPrimaryLapNum}
                 onSelectCompareLap={setCompareLapNum}
-                onUploadClick={() => fileInputRef.current?.click()}
+                onUploadClick={handleUploadClick}
                 onConnectFolder={folderSyncSupported ? handleConnectFolder : undefined}
-                onAskCoach={(prompt) => {
-                  setDraftPrompt(prompt);
-                  setMobilePane("chat");
-                }}
+                onAskCoach={handleAskCoach}
               />
             </div>
 
@@ -1291,12 +1544,19 @@ export const App: React.FC = () => {
             >
               <CoachChat
                 messages={messages}
+                hasMoreMessages={hasMoreMessages}
+                loadingOlderMessages={loadingOlderMessages}
+                onLoadEarlier={handleLoadEarlierMessages}
                 memorySummaryCount={memorySummaryCount}
                 sending={sendingChat}
                 syncing={syncingChat}
                 lastSyncedAt={lastChatSyncAt}
-                onSync={syncChat}
+                onSync={handleManualChatSync}
                 serverClockOffsetMs={serverClockOffsetMs}
+                pendingAction={pendingAction}
+                resolvingAction={resolvingAction}
+                actionError={actionError}
+                onResolveAction={handleResolveCoachAction}
                 chatError={chatError}
                 onRetryError={handleRetryChatError}
                 onEditError={handleEditChatError}
@@ -1304,11 +1564,7 @@ export const App: React.FC = () => {
                 onRetryStalled={handleRetryStalledMessage}
                 onDismissStalled={handleDismissStalledMessage}
                 driverName={profile?.display_name ?? "Driver"}
-                onSetDriverName={async (name) => {
-                  await api.updateProfile({ display_name: name });
-                  const { profile: updated } = await api.getProfile();
-                  setProfile(updated);
-                }}
+                onSetDriverName={handleSetDriverName}
                 activeSession={activeSession}
                 primaryLapNum={primaryLapNum}
                 compareLapNum={compareLapNum}
@@ -1327,16 +1583,8 @@ export const App: React.FC = () => {
             <DriverHub
               profile={profile}
               skills={skills}
-              onSaveProfile={async (patch) => {
-                await api.updateProfile(patch);
-                const { profile: updated } = await api.getProfile();
-                setProfile(updated);
-              }}
-              onUpdateSkill={async (id, patch) => {
-                await api.updateSkill(id, patch);
-                const { skills: updated } = await api.getProfile();
-                setSkills(updated);
-              }}
+              onSaveProfile={handleSaveProfile}
+              onUpdateSkill={handleUpdateSkill}
             />
           </div>
         )}
@@ -1345,16 +1593,9 @@ export const App: React.FC = () => {
           <div className="h-full overflow-y-auto">
             <KnowledgeLibrary
               docs={docs}
-              onAddDoc={async (doc) => {
-                await api.addKnowledge(doc);
-                const { docs: next } = await api.listKnowledge();
-                setDocs(next);
-              }}
-              onDeleteDoc={async (id) => {
-                await api.deleteKnowledge(id);
-                const { docs: next } = await api.listKnowledge();
-                setDocs(next);
-              }}
+              onAddDoc={handleAddKnowledgeDoc}
+              onUpdateDoc={handleUpdateKnowledgeDoc}
+              onDeleteDoc={handleDeleteKnowledgeDoc}
             />
           </div>
         )}

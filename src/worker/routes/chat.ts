@@ -9,30 +9,94 @@ import {
 import { cToF, formatLapTime, kgToLbs, kphToMph } from "../../shared/units";
 import {
   inferSessionCapabilities,
+  KNOWLEDGE_CATEGORIES,
+  type ChatCursor,
   type ChatMessage,
+  type ChatPageResponse,
+  type ChatSendResponse,
   type CornerMetric,
   type GroundingSource,
+  type KnowledgeDoc,
+  type KnowledgeSourceUrl,
   type LapDisciplineMetrics,
   type LapInputMetrics,
+  type PendingCoachAction,
   type RacingDiscipline,
+  type SaveKnowledgeActionPayload,
   type SessionCapabilities,
   type SurfaceType,
+  type WebSearchActionPayload,
 } from "../../shared/types";
+import {
+  COACH_FUNCTION_DECLARATIONS,
+  createCoachToolExecutor,
+  MAX_WEB_SEARCHES_PER_TURN,
+  runApprovedWebSearch,
+  type CoachToolContext,
+} from "../services/coachTools";
 import {
   callGemini,
   DEFAULT_GEMINI_MODEL,
   GeminiApiError,
+  type GeminiFunctionCall,
+  type GeminiFunctionResponse,
   type GeminiMessage,
+  type GeminiPart,
+  type GeminiToolExecutionResult,
   normalizeThinkingLevel,
   parseFallbackModels,
 } from "../services/gemini";
+import { TELEMETRY_FUNCTION_DECLARATIONS } from "../services/telemetryTools";
+import { detectExplicitWebSearchIntent } from "../services/webSearch";
 import {
-  createTelemetryToolExecutor,
-  TELEMETRY_FUNCTION_DECLARATIONS,
-} from "../services/telemetryTools";
-import { searchKnowledgeChunks } from "./knowledge";
+  createKnowledgeDoc,
+  getKnowledgeDocDetail,
+  listKnowledgeDocs,
+  searchKnowledgeChunks,
+  updateKnowledgeDoc,
+} from "./knowledge";
 
 export const chatRoutes = new Hono<{ Bindings: Env }>();
+
+const DEFAULT_CHAT_PAGE_LIMIT = 30;
+const MAX_CHAT_PAGE_LIMIT = 120;
+const MAX_COACH_TOOL_ROUNDS = 6;
+const PENDING_ACTION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const ACTION_CLEANUP_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface PendingActionRow {
+  id: string;
+  user_message_id: string;
+  action_type: "web_search" | "save_knowledge";
+  status: string;
+  payload_json: string;
+  continuation_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PendingContinuationState {
+  session_id: string | null;
+  lap_numbers: number[];
+  system_instruction: string;
+  grounding_sources: GroundingSource[];
+  collected_web_sources: KnowledgeSourceUrl[];
+  search_approved_for_turn: boolean;
+  allowed_urls: string[];
+  searches_executed: number;
+  knowledge_changed: boolean;
+  working_contents: GeminiMessage[];
+  model_parts: GeminiPart[];
+  pending_call: GeminiFunctionCall;
+  remaining_calls: GeminiFunctionCall[];
+  completed_responses: GeminiFunctionResponse[];
+  rounds_used: number;
+}
+
+const ALL_COACH_FUNCTIONS = [
+  ...TELEMETRY_FUNCTION_DECLARATIONS,
+  ...COACH_FUNCTION_DECLARATIONS,
+];
 
 export function buildGeminiContents(
   rows: ReadonlyArray<{ role: string; content: string }>
@@ -84,21 +148,157 @@ export function buildChannelManifest(caps: SessionCapabilities): string {
   return `Available channels: ${available.join(", ")}\nUnavailable channels (DO NOT fabricate values): ${unavailable.join(", ") || "None"}`;
 }
 
-chatRoutes.get("/", async (c) => {
-  const { results } = await c.env.DB.prepare(
-    `SELECT id, role, content, attached_session_id, attached_lap_numbers_json,
-            grounding_sources_json, created_at
-     FROM chat_messages
-     ORDER BY created_at DESC, rowid DESC
-     LIMIT 120`
-  ).all<Record<string, unknown>>();
-  results.reverse();
+function dedupeSources(sources: readonly GroundingSource[]): GroundingSource[] {
+  const deduped: GroundingSource[] = [];
+  const seen = new Set<string>();
+  for (const src of sources) {
+    const key = `${src.type}:${src.title}:${src.url ?? ""}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(src);
+    }
+  }
+  return deduped;
+}
 
-  const { results: summaries } = await c.env.DB.prepare(
-    "SELECT id, summary_text, message_count, created_at FROM memory_summaries ORDER BY created_at ASC"
-  ).all<Record<string, unknown>>();
+function rowToPendingAction(row: PendingActionRow): PendingCoachAction {
+  if (row.action_type === "web_search") {
+    return {
+      id: String(row.id),
+      user_message_id: String(row.user_message_id),
+      action_type: "web_search",
+      payload: JSON.parse(String(row.payload_json || "{}")) as WebSearchActionPayload,
+      created_at: normalizeUtcTimestamp(String(row.created_at)),
+    };
+  }
+  return {
+    id: String(row.id),
+    user_message_id: String(row.user_message_id),
+    action_type: "save_knowledge",
+    payload: JSON.parse(String(row.payload_json || "{}")) as SaveKnowledgeActionPayload,
+    created_at: normalizeUtcTimestamp(String(row.created_at)),
+  };
+}
 
-  const messages: ChatMessage[] = results.map((r) => ({
+async function getActivePendingActionRow(db: D1Database): Promise<PendingActionRow | null> {
+  const row = await db
+    .prepare(
+      `SELECT id, user_message_id, action_type, status, payload_json, continuation_json, created_at, updated_at
+       FROM pending_coach_actions
+       WHERE status = 'pending'
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .first<PendingActionRow>();
+
+  if (!row || !row.id || !row.action_type || !row.payload_json) return null;
+
+  const createdMs = Date.parse(normalizeUtcTimestamp(String(row.created_at || "")));
+  if (Number.isFinite(createdMs) && Date.now() - createdMs > PENDING_ACTION_MAX_AGE_MS) {
+    await db
+      .prepare("UPDATE pending_coach_actions SET status = 'expired', updated_at = ? WHERE id = ?")
+      .bind(new Date().toISOString(), row.id)
+      .run()
+      .catch(() => {});
+    return null;
+  }
+  return row;
+}
+
+async function buildSyncToken(
+  db: D1Database,
+  activePending: PendingActionRow | null
+): Promise<{ syncToken: string; summaryCount: number }> {
+  const [latestMsg, summaryRow] = await Promise.all([
+    db
+      .prepare("SELECT id, created_at FROM chat_messages ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .first<{ id?: string; created_at?: string }>(),
+    db
+      .prepare("SELECT COUNT(*) as cnt FROM memory_summaries")
+      .first<{ cnt?: number }>(),
+  ]);
+
+  const msgId = String(latestMsg?.id ?? "");
+  const msgCreatedAt = latestMsg?.created_at ? normalizeUtcTimestamp(String(latestMsg.created_at)) : "";
+  const summaryCount = Number(summaryRow?.cnt ?? 0);
+  const pendingId = String(activePending?.id ?? "");
+  const pendingUpdatedAt = activePending?.updated_at
+    ? normalizeUtcTimestamp(String(activePending.updated_at))
+    : "";
+
+  return {
+    syncToken: `${msgId}|${msgCreatedAt}|${summaryCount}|${pendingId}|${pendingUpdatedAt}`,
+    summaryCount,
+  };
+}
+
+async function persistPendingAction(
+  db: D1Database,
+  opts: {
+    userMessageId: string;
+    actionType: "web_search" | "save_knowledge";
+    payload: unknown;
+    continuation: PendingContinuationState;
+  }
+): Promise<PendingCoachAction> {
+  const id = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const payloadJson = JSON.stringify(opts.payload);
+  const continuationJson = JSON.stringify(opts.continuation);
+
+  await db
+    .prepare(
+      `INSERT INTO pending_coach_actions (
+         id, user_message_id, action_type, status, payload_json, continuation_json, created_at, updated_at
+       ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      opts.userMessageId,
+      opts.actionType,
+      payloadJson,
+      continuationJson,
+      nowIso,
+      nowIso
+    )
+    .run();
+
+  return rowToPendingAction({
+    id,
+    user_message_id: opts.userMessageId,
+    action_type: opts.actionType,
+    status: "pending",
+    payload_json: payloadJson,
+    continuation_json: continuationJson,
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+}
+
+function buildKnowledgeLibraryIndex(docs: readonly KnowledgeDoc[]): string {
+  if (docs.length === 0) return "";
+  const lines = docs.slice(0, 60).map((d) => {
+    const tag = d.source_type === "coach" ? "COACH" : "USER";
+    const updated = String(d.updated_at || d.created_at || "").slice(0, 10);
+    return `- [id=${d.id} | ${tag} | ${d.category} | updated ${updated} | ${d.chunk_count} chunks] ${d.title}`;
+  });
+  return `[KNOWLEDGE LIBRARY INDEX (${docs.length} document${docs.length === 1 ? "" : "s"})]\n${lines.join("\n")}`;
+}
+
+function summarizeResolvedActionForFallback(
+  responses: readonly GeminiFunctionResponse[]
+): string {
+  const lines: string[] = [
+    "Resolved tool outputs from the user's approval step (use these verified results directly and do NOT guess missing details):",
+  ];
+  for (const r of responses) {
+    lines.push(`- Tool ${r.name}: ${JSON.stringify(r.response)}`);
+  }
+  return lines.join("\n");
+}
+
+function mapChatRow(r: Record<string, unknown>): ChatMessage {
+  return {
     id: String(r.id),
     role: r.role === "assistant" ? "assistant" : "user",
     content: String(r.content),
@@ -106,13 +306,90 @@ chatRoutes.get("/", async (c) => {
     attached_lap_numbers: JSON.parse(String(r.attached_lap_numbers_json || "[]")),
     grounding_sources: JSON.parse(String(r.grounding_sources_json || "[]")),
     created_at: normalizeUtcTimestamp(String(r.created_at)),
-  }));
+  };
+}
 
-  return c.json({
+async function cleanupOldResolvedActions(db: D1Database): Promise<void> {
+  try {
+    const cutoff = new Date(Date.now() - ACTION_CLEANUP_AGE_MS).toISOString();
+    await db
+      .prepare("DELETE FROM pending_coach_actions WHERE status != 'pending' AND updated_at < ?")
+      .bind(cutoff)
+      .run();
+  } catch (err) {
+    console.error(JSON.stringify({ event: "pending_action_cleanup_error", error: String(err) }));
+  }
+}
+
+chatRoutes.get("/", async (c) => {
+  const rawLimit = Number(c.req.query("limit"));
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(MAX_CHAT_PAGE_LIMIT, Math.max(1, Math.round(rawLimit)))
+      : DEFAULT_CHAT_PAGE_LIMIT;
+  const beforeCreatedAt = c.req.query("before_created_at")?.trim() || "";
+  const beforeId = c.req.query("before_id")?.trim() || "";
+  const clientSyncToken = c.req.query("sync_token")?.trim() || "";
+  const isPaginationRequest = Boolean(beforeCreatedAt && beforeId);
+
+  const activePendingRow = await getActivePendingActionRow(c.env.DB);
+  const { syncToken, summaryCount } = await buildSyncToken(c.env.DB, activePendingRow);
+
+  if (clientSyncToken && !isPaginationRequest && clientSyncToken === syncToken) {
+    return c.json({
+      unchanged: true as const,
+      sync_token: syncToken,
+      server_time: new Date().toISOString(),
+    });
+  }
+
+  let results: Array<Record<string, unknown>> = [];
+  if (isPaginationRequest) {
+    const res = await c.env.DB.prepare(
+      `SELECT id, role, content, attached_session_id, attached_lap_numbers_json,
+              grounding_sources_json, created_at
+       FROM chat_messages
+       WHERE (created_at < ?) OR (created_at = ? AND id < ?)
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`
+    )
+      .bind(beforeCreatedAt, beforeCreatedAt, beforeId, limit + 1)
+      .all<Record<string, unknown>>();
+    results = res.results ?? [];
+  } else {
+    const res = await c.env.DB.prepare(
+      `SELECT id, role, content, attached_session_id, attached_lap_numbers_json,
+              grounding_sources_json, created_at
+       FROM chat_messages
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`
+    )
+      .bind(limit + 1)
+      .all<Record<string, unknown>>();
+    results = res.results ?? [];
+  }
+
+  const hasMore = results.length > limit;
+  const pageRows = hasMore ? results.slice(0, limit) : results.slice();
+  pageRows.reverse();
+
+  const messages = pageRows.map(mapChatRow);
+  const oldestCursor: ChatCursor | null =
+    messages.length > 0
+      ? { created_at: messages[0].created_at, id: messages[0].id }
+      : null;
+
+  const payload: ChatPageResponse = {
     messages,
-    memory_summary_count: summaries.length,
+    has_more: hasMore,
+    oldest_cursor: oldestCursor,
+    memory_summary_count: summaryCount,
+    pending_action: activePendingRow ? rowToPendingAction(activePendingRow) : null,
+    sync_token: syncToken,
     server_time: new Date().toISOString(),
-  });
+  };
+
+  return c.json(payload);
 });
 
 chatRoutes.delete("/:id", async (c) => {
@@ -126,6 +403,11 @@ chatRoutes.delete("/:id", async (c) => {
   }
 
   await c.env.DB.prepare("DELETE FROM chat_messages WHERE id = ?").bind(id).run();
+  await c.env.DB.prepare(
+    "UPDATE pending_coach_actions SET status = 'expired', updated_at = ? WHERE user_message_id = ? AND status = 'pending'"
+  )
+    .bind(new Date().toISOString(), id)
+    .run();
   return c.json({ deleted: true });
 });
 
@@ -134,6 +416,7 @@ chatRoutes.post("/", async (c) => {
     message: string;
     session_id?: string | null;
     lap_numbers?: number[];
+    allow_web_search?: boolean;
   };
 
   const userText = body.message?.trim();
@@ -145,6 +428,13 @@ chatRoutes.post("/", async (c) => {
   const lapNumbers = Array.isArray(body.lap_numbers) ? body.lap_numbers.slice(0, 3) : [];
   const userMsgId = crypto.randomUUID();
   const userCreatedAt = new Date().toISOString();
+
+  // Expire any abandoned approval modals before starting a new user turn
+  await c.env.DB.prepare(
+    "UPDATE pending_coach_actions SET status = 'expired', updated_at = ? WHERE status = 'pending'"
+  )
+    .bind(userCreatedAt)
+    .run();
 
   await c.env.DB.prepare(
     `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json, created_at)
@@ -158,6 +448,19 @@ chatRoutes.post("/", async (c) => {
   const summaryModel = c.env.GEMINI_SUMMARY_MODEL?.trim() || model;
   const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM");
   const fallbackModels = parseFallbackModels(c.env.GEMINI_FALLBACK_MODELS);
+
+  const searchIntent = detectExplicitWebSearchIntent(userText);
+  const searchApprovedForTurn = Boolean(body.allow_web_search) || searchIntent.isExplicitSearch;
+
+  const userMessage: ChatMessage = {
+    id: userMsgId,
+    role: "user",
+    content: userText,
+    attached_session_id: sessionId,
+    attached_lap_numbers: lapNumbers,
+    grounding_sources: [],
+    created_at: userCreatedAt,
+  };
 
   let assistantText = "";
   let allSources: GroundingSource[] = [];
@@ -465,6 +768,8 @@ chatRoutes.post("/", async (c) => {
     }
     const trackRefText = trackRefs.join("\n\n");
 
+    const kbDocs = await listKnowledgeDocs(c.env.DB);
+    const kbIndexText = buildKnowledgeLibraryIndex(kbDocs);
     const kbQuery = `${[...matchedTrackCities].join(" ")} ${userText}`.trim();
     const kbHits = await searchKnowledgeChunks(c.env.DB, kbQuery, 4);
     let kbText = "";
@@ -520,7 +825,7 @@ DISCIPLINE-SPECIFIC COACHING RULES (CRITICAL):
 - **GT3 / GT4 / ACC:** Factory ABS and TC are authentic race tools — NEVER advise turning them off as a "beginner crutch"! Coach on reducing unnecessary ABS/TC intervention % through cleaner trail braking and progressive throttle, plus hot tyre pressures (~26.0–27.0 PSI in ACC dry slicks).
 - **Rally / EA Sports WRC:** Controlled **left-foot braking (LFB) overlap** is an *intentional* technique on loose surfaces/crests to settle the nose and keep boost spooled — NEVER scold overlap generically in rally! Distinguish purposeful LFB from clumsy pedal fighting, and focus on handbrake timing, drift slip angle, jumps, and rhythm.
 - **Channel Honesty:** Strictly respect each session's \`Available channels\` vs \`Unavailable channels\` manifest. Never fabricate tyre temps/wear for EA Sports WRC UDP or ERS/DRS for GT3/Rally cars.
-- **Future Games / 2027+ Seasons:** When coaching an uncatalogued sim or a season newer than 2026 (e.g., F1 27+), rely on the session's actual auto-discovered parameters and \`extra_channels\`, and use live Google Search grounding to check current rules before stating mechanics.
+- **Future Games / 2027+ Seasons:** When coaching an uncatalogued sim or a season newer than 2026 (e.g., F1 27+), rely on the session's actual auto-discovered parameters and \`extra_channels\`, and use \`web_search\` to check current rules before stating mechanics.
 
 UNITS & TIME FORMATTING (STRICT):
 - Use IMPERIAL units everywhere: **mph** for speeds, **°F** for temperatures, **PSI** for tyre pressures, and **lbs** for fuel weight (or note **L** if a GT/MoTeC session logs fuel volume in liters alongside approx lbs if helpful).
@@ -533,8 +838,24 @@ You have full access to ALL uploaded sessions across ALL sims in the Session Ind
 2. Tier 2: Call \`analyze_session_corners({ session_id, lap_numbers?, corner_query? })\` for corner braking, ABS/TC, handbrake, slip°, overlap, drag, and coasting.
 3. Tier 3: Call \`get_telemetry_trace_slice({ session_id, lap_numbers, corner_query })\` for native-rate 1:1 frames (including dynamic \`extra_channels\`).
 
+WEB SEARCH & URL CONTEXT PROTOCOL (CRITICAL):
+- You DO have targeted live web search & URL reading via the \`web_search\` tool — NEVER claim you cannot look things up online!
+- If the user did not explicitly authorize a search this turn, calling \`web_search\` automatically pauses and shows them a permission modal card with your exact query & reason — so call it directly instead of asking in plain text first.
+- Prioritize high-quality, official/primary sources (FIA, Formula1.com, EA Sports / Codemasters official docs & patch notes, Kunos / ACC official notes, iRacing, Steam announcements) and trusted sim-racing outlets/wikis (Coach Dave Academy, Traxion.gg, OverTake, Autosport, Motorsport.com).
+- Ignore clickbait, AI farms, and unverified rumors.
+- NEVER guess when results are ambiguous, game-version-dependent, conflicting, or missing — explicitly separate verified facts from unverified gaps.
+- Max ${MAX_WEB_SEARCHES_PER_TURN} \`web_search\` calls per turn (1 initial + up to 1 refined follow-up if ambiguous).
+- If the user declines a search, answer transparently using only verified local data/references/Knowledge Library and state what couldn't be verified.
+${searchIntent.pastedUrls.length > 0 ? `- Pasted URL(s) in this message you may read directly with \`web_search({ queries: [], urls: [...], reason: ... })\`: ${searchIntent.pastedUrls.join(", ")}` : ""}
+
+KNOWLEDGE LIBRARY MANAGEMENT PROTOCOL:
+- Check the Knowledge Library Index below; use \`search_knowledge_library\` and \`read_knowledge_doc\` to read BOTH \`[USER]\` uploads (e.g., Driver Development Manual) and \`[COACH]\` resources equally.
+- When saving useful persistent references (F1 game calendars, ACC career event orders, track/sim guides, verified rule sheets), call \`save_knowledge_resource\` with clean Markdown and verified \`source_urls\`. The app pauses to show the user a preview/edit approval modal (with diff on updates) right before your final reply.
+- Categories: ${KNOWLEDGE_CATEGORIES.join(", ")}.
+- NEVER attempt to modify \`[USER]\` documents — only use \`mode: "update"\` on \`[COACH]\` documents. To supplement a user upload, create a separate \`mode: "create"\` resource.
+
 STANDING ANTI-HALLUCINATION PROTOCOL:
-- Prioritize (a) deterministic telemetry & tools, (b) active discipline/track reference, (c) User Knowledge Library, (d) live Google Search grounding.
+- Prioritize (a) deterministic telemetry & tools, (b) active discipline/track reference, (c) User & Coach Knowledge Library, (d) verified \`web_search\` grounding.
 - Distinguish verified facts from hypotheses ("Hypothesis:" / "Likely cause:") and briefly cite sources checked.
 
 DRIVER PROFILE:
@@ -567,6 +888,8 @@ ${trackRefText}
 
 ${needsCalendar ? F1_2026_CALENDAR : ""}
 
+${kbIndexText}
+
 ${kbText}
 
 ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryContext}` : "No telemetry session uploaded yet."}`;
@@ -581,39 +904,85 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
           (activeTrackCity ? ` — I can see your **${activeTrackCity} (${formatSimShortName(activeSim, activeGameDisplay)})** session` : "") +
           "!",
         "",
-        "To activate live AI coaching + Google Search grounding, add your free Gemini API key:",
+        "To activate live AI coaching + permission-gated web search, add your free Gemini API key:",
         "- **Local dev:** Create a `.dev.vars` file in the project root with `GEMINI_API_KEY=your_key` and restart `npm run dev`.",
         "- **Cloudflare deploy:** Run `npx wrangler secret put GEMINI_API_KEY`.",
       ].join("\n");
     } else {
+      const toolCtx: CoachToolContext = {
+        env: c.env,
+        apiKey,
+        model,
+        fallbackModels,
+        thinkingLevel,
+        searchApprovedForTurn,
+        allowedUrls: searchIntent.pastedUrls,
+        searchesExecuted: 0,
+        collectedWebSources: [],
+      };
+
       const result = await callGemini({
         apiKey,
         model,
         fallbackModels,
         systemInstruction,
         contents,
-        enableGoogleSearch: true,
-        functionDeclarations: TELEMETRY_FUNCTION_DECLARATIONS,
-        toolExecutor: createTelemetryToolExecutor(c.env),
-        maxToolRounds: 4,
+        enableGoogleSearch: false,
+        enableUrlContext: false,
+        functionDeclarations: ALL_COACH_FUNCTIONS,
+        toolExecutor: createCoachToolExecutor(toolCtx),
+        maxToolRounds: MAX_COACH_TOOL_ROUNDS,
         thinkingLevel,
         maxOutputTokens: 8192,
       });
+
+      if (result.suspended) {
+        const suspended = result.suspended;
+        const baseSources = dedupeSources([
+          ...groundingSources,
+          ...(result.toolSources ?? []),
+          ...result.webSources,
+        ]);
+        const pendingAction = await persistPendingAction(c.env.DB, {
+          userMessageId: userMsgId,
+          actionType: suspended.actionType,
+          payload: suspended.payload,
+          continuation: {
+            session_id: sessionId,
+            lap_numbers: lapNumbers,
+            system_instruction: systemInstruction,
+            grounding_sources: baseSources,
+            collected_web_sources: toolCtx.collectedWebSources,
+            search_approved_for_turn: toolCtx.searchApprovedForTurn,
+            allowed_urls: toolCtx.allowedUrls,
+            searches_executed: toolCtx.searchesExecuted,
+            knowledge_changed: false,
+            working_contents: suspended.workingContents,
+            model_parts: suspended.modelParts,
+            pending_call: suspended.pendingCall,
+            remaining_calls: suspended.remainingCalls,
+            completed_responses: suspended.completedResponses,
+            rounds_used: suspended.roundsUsed,
+          },
+        });
+        const pendingRow = await getActivePendingActionRow(c.env.DB);
+        const { syncToken } = await buildSyncToken(c.env.DB, pendingRow);
+        const responsePayload: ChatSendResponse = {
+          user_message: userMessage,
+          message: null,
+          pending_action: pendingAction,
+          knowledge_changed: false,
+          sync_token: syncToken,
+        };
+        return c.json(responsePayload);
+      }
+
       assistantText = result.text;
       webSources = result.webSources;
       toolSources = result.toolSources ?? [];
     }
 
-    const dedupedSources: GroundingSource[] = [];
-    const seenSourceTitles = new Set<string>();
-    for (const src of [...groundingSources, ...toolSources, ...webSources]) {
-      const key = `${src.type}:${src.title}:${src.url ?? ""}`;
-      if (!seenSourceTitles.has(key)) {
-        seenSourceTitles.add(key);
-        dedupedSources.push(src);
-      }
-    }
-    allSources = dedupedSources;
+    allSources = dedupeSources([...groundingSources, ...toolSources, ...webSources]);
     assistantMsgId = crypto.randomUUID();
     assistantCreatedAt = new Date(Math.max(Date.now(), Date.parse(userCreatedAt) + 1)).toISOString();
 
@@ -661,16 +1030,6 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
     }
   }
 
-  const userMessage: ChatMessage = {
-    id: userMsgId,
-    role: "user",
-    content: userText,
-    attached_session_id: sessionId,
-    attached_lap_numbers: lapNumbers,
-    grounding_sources: [],
-    created_at: userCreatedAt,
-  };
-
   const reply: ChatMessage = {
     id: assistantMsgId,
     role: "assistant",
@@ -681,7 +1040,453 @@ ${telemetryContext ? `ATTACHED / LATEST DETERMINISTIC TELEMETRY:\n${telemetryCon
     created_at: assistantCreatedAt,
   };
 
-  return c.json({ user_message: userMessage, message: reply });
+  const { syncToken } = await buildSyncToken(c.env.DB, null);
+  const responsePayload: ChatSendResponse = {
+    user_message: userMessage,
+    message: reply,
+    pending_action: null,
+    knowledge_changed: false,
+    sync_token: syncToken,
+  };
+
+  return c.json(responsePayload);
+});
+
+chatRoutes.post("/actions/:id", async (c) => {
+  const actionId = c.req.param("id");
+  const body = (await c.req.json()) as {
+    decision: "approve" | "decline";
+    edited_web_search?: {
+      queries?: string[];
+      urls?: string[];
+      note?: string;
+    };
+    edited_knowledge?: {
+      title?: string;
+      category?: string;
+      content?: string;
+    };
+  };
+
+  if (body.decision !== "approve" && body.decision !== "decline") {
+    return c.json({ error: "decision must be 'approve' or 'decline'" }, 400);
+  }
+
+  const actionRow = await c.env.DB.prepare(
+    `SELECT id, user_message_id, action_type, status, payload_json, continuation_json, created_at, updated_at
+     FROM pending_coach_actions
+     WHERE id = ? AND status = 'pending'`
+  )
+    .bind(actionId)
+    .first<PendingActionRow>();
+
+  if (!actionRow || !actionRow.id) {
+    return c.json({ error: "Pending action not found or already resolved" }, 404);
+  }
+
+  const nowIso = new Date().toISOString();
+  const statusToSet = body.decision === "approve" ? "approved" : "declined";
+  await c.env.DB.prepare(
+    "UPDATE pending_coach_actions SET status = ?, updated_at = ? WHERE id = ?"
+  )
+    .bind(statusToSet, nowIso, actionId)
+    .run();
+
+  const apiKey = c.env.GEMINI_API_KEY ?? "";
+  const model = c.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const summaryModel = c.env.GEMINI_SUMMARY_MODEL?.trim() || model;
+  const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM");
+  const fallbackModels = parseFallbackModels(c.env.GEMINI_FALLBACK_MODELS);
+
+  const cont = JSON.parse(String(actionRow.continuation_json || "{}")) as PendingContinuationState;
+  const toolCtx: CoachToolContext = {
+    env: c.env,
+    apiKey,
+    model,
+    fallbackModels,
+    thinkingLevel,
+    searchApprovedForTurn: Boolean(cont.search_approved_for_turn),
+    allowedUrls: Array.isArray(cont.allowed_urls) ? [...cont.allowed_urls] : [],
+    searchesExecuted: Number(cont.searches_executed ?? 0),
+    collectedWebSources: Array.isArray(cont.collected_web_sources)
+      ? [...cont.collected_web_sources]
+      : [],
+  };
+
+  let knowledgeChanged = Boolean(cont.knowledge_changed);
+  let allSources: GroundingSource[] = [...(cont.grounding_sources ?? [])];
+  const completedResponses: GeminiFunctionResponse[] = [...(cont.completed_responses ?? [])];
+
+  try {
+    let resolvedExec: GeminiToolExecutionResult;
+
+    if (actionRow.action_type === "web_search") {
+      const payload = JSON.parse(String(actionRow.payload_json || "{}")) as WebSearchActionPayload;
+      if (body.decision === "approve") {
+        toolCtx.searchApprovedForTurn = true;
+        const editedQueries = Array.isArray(body.edited_web_search?.queries)
+          ? body.edited_web_search.queries.map((q) => String(q).trim()).filter(Boolean).slice(0, 3)
+          : undefined;
+        const editedUrls = Array.isArray(body.edited_web_search?.urls)
+          ? body.edited_web_search.urls.map((u) => String(u).trim()).filter(Boolean).slice(0, 5)
+          : undefined;
+
+        const hasEditedQueries = editedQueries && editedQueries.length > 0;
+        const hasEditedUrls = editedUrls && editedUrls.length > 0;
+        const mergedPayload: WebSearchActionPayload = {
+          ...payload,
+          queries:
+            hasEditedQueries || hasEditedUrls
+              ? editedQueries ?? []
+              : payload.queries,
+          ...(editedUrls !== undefined
+            ? { urls: editedUrls }
+            : payload.urls
+              ? { urls: payload.urls }
+              : {}),
+        };
+
+        resolvedExec = await runApprovedWebSearch(
+          toolCtx,
+          mergedPayload,
+          body.edited_web_search?.note
+        );
+      } else {
+        resolvedExec = {
+          response: {
+            approved: false,
+            declined_by_user: true,
+            instruction:
+              "The user declined the web search. Answer honestly using only verified local data, track references, and the Knowledge Library, and clearly note what couldn't be verified online. Do NOT guess.",
+          },
+        };
+      }
+    } else {
+      const payload = JSON.parse(String(actionRow.payload_json || "{}")) as SaveKnowledgeActionPayload;
+      if (body.decision === "approve") {
+        const title = body.edited_knowledge?.title?.trim() || payload.title;
+        const category = body.edited_knowledge?.category?.trim() || payload.category;
+        const content = body.edited_knowledge?.content?.trim() || payload.content;
+
+        if (!title || !content) {
+          await c.env.DB.prepare(
+            "UPDATE pending_coach_actions SET status = 'pending', updated_at = ? WHERE id = ?"
+          )
+            .bind(new Date().toISOString(), actionId)
+            .run();
+          return c.json({ error: "Title and content are required to save a resource." }, 400);
+        }
+
+        if (payload.mode === "update") {
+          const targetId = payload.doc_id || "";
+          const existing = targetId ? await getKnowledgeDocDetail(c.env.DB, targetId) : null;
+          if (!existing || existing.source_type !== "coach") {
+            resolvedExec = {
+              response: {
+                saved: false,
+                error:
+                  "Cannot edit a user-uploaded document or missing target. Offer to create a separate Coach-added resource instead.",
+              },
+            };
+          } else {
+            const updated = await updateKnowledgeDoc(c.env.DB, existing.id, {
+              title,
+              category,
+              content,
+              source_urls: payload.source_urls,
+            });
+            if (!updated) {
+              resolvedExec = {
+                response: { saved: false, error: "Target document was removed before saving." },
+              };
+            } else {
+              knowledgeChanged = true;
+              allSources.push({
+                type: "knowledge",
+                title: `Knowledge Library: ${updated.doc.title}`,
+              });
+              resolvedExec = {
+                response: {
+                  saved: true,
+                  mode: "update",
+                  doc_id: updated.id,
+                  title: updated.doc.title,
+                  category: updated.doc.category,
+                  chunk_count: updated.chunk_count,
+                },
+              };
+            }
+          }
+        } else {
+          const created = await createKnowledgeDoc(c.env.DB, {
+            title,
+            category,
+            content,
+            source_type: "coach",
+            source_urls: payload.source_urls,
+          });
+          knowledgeChanged = true;
+          allSources.push({
+            type: "knowledge",
+            title: `Knowledge Library: ${created.doc.title}`,
+          });
+          resolvedExec = {
+            response: {
+              saved: true,
+              mode: "create",
+              doc_id: created.id,
+              title: created.doc.title,
+              category: created.doc.category,
+              chunk_count: created.chunk_count,
+            },
+          };
+        }
+      } else {
+        resolvedExec = {
+          response: {
+            saved: false,
+            declined_by_user: true,
+            instruction:
+              "The user declined saving this resource to the Knowledge Library. Proceed with answering their question without saving it.",
+          },
+        };
+      }
+    }
+
+    if (resolvedExec.sources) {
+      allSources.push(...resolvedExec.sources);
+    }
+
+    completedResponses.push({
+      ...(cont.pending_call.id ? { id: cont.pending_call.id } : {}),
+      name: cont.pending_call.name,
+      response: resolvedExec.response,
+    });
+
+    // Execute any remaining tool calls from the same model turn before calling Gemini again
+    const executor = createCoachToolExecutor(toolCtx);
+    const remainingCalls = Array.isArray(cont.remaining_calls) ? cont.remaining_calls : [];
+    for (let i = 0; i < remainingCalls.length; i++) {
+      const nextCall = remainingCalls[i];
+      let nextExec: GeminiToolExecutionResult;
+      try {
+        nextExec = await executor(nextCall);
+      } catch (toolErr) {
+        nextExec = {
+          response: {
+            error: toolErr instanceof Error ? toolErr.message : String(toolErr),
+          },
+        };
+      }
+
+      if (nextExec.sources) {
+        allSources.push(...nextExec.sources);
+      }
+
+      if (nextExec.suspend) {
+        const nextAction = await persistPendingAction(c.env.DB, {
+          userMessageId: actionRow.user_message_id,
+          actionType: nextExec.suspend.actionType,
+          payload: nextExec.suspend.payload,
+          continuation: {
+            ...cont,
+            grounding_sources: dedupeSources(allSources),
+            collected_web_sources: toolCtx.collectedWebSources,
+            search_approved_for_turn: toolCtx.searchApprovedForTurn,
+            allowed_urls: toolCtx.allowedUrls,
+            searches_executed: toolCtx.searchesExecuted,
+            knowledge_changed: knowledgeChanged,
+            pending_call: nextCall,
+            remaining_calls: remainingCalls.slice(i + 1),
+            completed_responses: completedResponses,
+          },
+        });
+        const pendingRow = await getActivePendingActionRow(c.env.DB);
+        const { syncToken } = await buildSyncToken(c.env.DB, pendingRow);
+        const responsePayload: ChatSendResponse = {
+          message: null,
+          pending_action: nextAction,
+          knowledge_changed: knowledgeChanged,
+          sync_token: syncToken,
+        };
+        return c.json(responsePayload);
+      }
+
+      completedResponses.push({
+        ...(nextCall.id ? { id: nextCall.id } : {}),
+        name: nextCall.name,
+        response: nextExec.response,
+      });
+    }
+
+    const resumedContents: GeminiMessage[] = [
+      ...cont.working_contents,
+      { role: "model", parts: cont.model_parts },
+      {
+        role: "user",
+        parts: completedResponses.map((functionResponse) => ({ functionResponse })),
+      },
+    ];
+
+    const remainingRounds = Math.max(1, MAX_COACH_TOOL_ROUNDS - Number(cont.rounds_used ?? 1));
+    let result;
+    try {
+      result = await callGemini({
+        apiKey,
+        model,
+        fallbackModels,
+        systemInstruction: cont.system_instruction,
+        contents: resumedContents,
+        enableGoogleSearch: false,
+        enableUrlContext: false,
+        functionDeclarations: ALL_COACH_FUNCTIONS,
+        toolExecutor: executor,
+        maxToolRounds: remainingRounds,
+        thinkingLevel,
+        maxOutputTokens: 8192,
+      });
+    } catch (resumeErr) {
+      // Fallback if replaying modelParts fails (e.g., thoughtSignature rejected after model switch)
+      if (resumeErr instanceof GeminiApiError && resumeErr.code === "bad_request") {
+        const fallbackContents: GeminiMessage[] = [
+          ...cont.working_contents,
+          {
+            role: "user",
+            parts: [{ text: summarizeResolvedActionForFallback(completedResponses) }],
+          },
+        ];
+        result = await callGemini({
+          apiKey,
+          model,
+          fallbackModels,
+          systemInstruction: cont.system_instruction,
+          contents: fallbackContents,
+          enableGoogleSearch: false,
+          enableUrlContext: false,
+          functionDeclarations: ALL_COACH_FUNCTIONS,
+          toolExecutor: executor,
+          maxToolRounds: remainingRounds,
+          thinkingLevel,
+          maxOutputTokens: 8192,
+        });
+      } else {
+        throw resumeErr;
+      }
+    }
+
+    allSources = dedupeSources([
+      ...allSources,
+      ...(result.toolSources ?? []),
+      ...result.webSources,
+    ]);
+
+    if (result.suspended) {
+      const suspended = result.suspended;
+      const nextAction = await persistPendingAction(c.env.DB, {
+        userMessageId: actionRow.user_message_id,
+        actionType: suspended.actionType,
+        payload: suspended.payload,
+        continuation: {
+          session_id: cont.session_id,
+          lap_numbers: cont.lap_numbers,
+          system_instruction: cont.system_instruction,
+          grounding_sources: allSources,
+          collected_web_sources: toolCtx.collectedWebSources,
+          search_approved_for_turn: toolCtx.searchApprovedForTurn,
+          allowed_urls: toolCtx.allowedUrls,
+          searches_executed: toolCtx.searchesExecuted,
+          knowledge_changed: knowledgeChanged,
+          working_contents: suspended.workingContents,
+          model_parts: suspended.modelParts,
+          pending_call: suspended.pendingCall,
+          remaining_calls: suspended.remainingCalls,
+          completed_responses: suspended.completedResponses,
+          rounds_used: Number(cont.rounds_used ?? 1) + suspended.roundsUsed,
+        },
+      });
+      const pendingRow = await getActivePendingActionRow(c.env.DB);
+      const { syncToken } = await buildSyncToken(c.env.DB, pendingRow);
+      const responsePayload: ChatSendResponse = {
+        message: null,
+        pending_action: nextAction,
+        knowledge_changed: knowledgeChanged,
+        sync_token: syncToken,
+      };
+      return c.json(responsePayload);
+    }
+
+    const assistantMsgId = crypto.randomUUID();
+    const assistantCreatedAt = new Date().toISOString();
+    await c.env.DB.prepare(
+      `INSERT INTO chat_messages (id, role, content, attached_session_id, attached_lap_numbers_json, grounding_sources_json, created_at)
+       VALUES (?, 'assistant', ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        assistantMsgId,
+        result.text,
+        cont.session_id,
+        JSON.stringify(cont.lap_numbers ?? []),
+        JSON.stringify(allSources),
+        assistantCreatedAt
+      )
+      .run();
+
+    if (apiKey && apiKey !== "your_gemini_api_key_here") {
+      try {
+        c.executionCtx.waitUntil(
+          Promise.all([
+            maybeSummarizeOldMessages(c.env.DB, apiKey, summaryModel, fallbackModels),
+            cleanupOldResolvedActions(c.env.DB),
+          ])
+        );
+      } catch {
+        // Outside Worker runtime
+      }
+    }
+
+    const reply: ChatMessage = {
+      id: assistantMsgId,
+      role: "assistant",
+      content: result.text,
+      attached_session_id: cont.session_id,
+      attached_lap_numbers: cont.lap_numbers ?? [],
+      grounding_sources: allSources,
+      created_at: assistantCreatedAt,
+    };
+
+    const { syncToken } = await buildSyncToken(c.env.DB, null);
+    const responsePayload: ChatSendResponse = {
+      message: reply,
+      pending_action: null,
+      knowledge_changed: knowledgeChanged,
+      sync_token: syncToken,
+    };
+    return c.json(responsePayload);
+  } catch (err) {
+    // Allow retry if upstream Gemini call hit a retryable error before any knowledge doc mutation
+    if (err instanceof GeminiApiError && err.retryable && !knowledgeChanged) {
+      await c.env.DB.prepare(
+        "UPDATE pending_coach_actions SET status = 'pending', updated_at = ? WHERE id = ?"
+      )
+        .bind(new Date().toISOString(), actionId)
+        .run()
+        .catch(() => {});
+    }
+
+    if (err instanceof GeminiApiError) {
+      return c.json({ error: err.userMessage, code: err.code, retryable: err.retryable }, err.httpStatus);
+    }
+
+    console.error(JSON.stringify({ event: "chat_action_error", error: String(err) }));
+    return c.json(
+      {
+        error: "Something went wrong while completing that action. Please try again.",
+        code: "unknown",
+        retryable: true,
+      },
+      500
+    );
+  }
 });
 
 async function maybeSummarizeOldMessages(

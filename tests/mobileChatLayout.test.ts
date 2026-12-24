@@ -293,3 +293,86 @@ describe("formatTextareaMirrorValue", () => {
     expect(formatTextareaMirrorValue("line 1\nline 2")).toBe("line 1\nline 2");
   });
 });
+
+import {
+  isTouchOrIosKeyboard,
+  shouldEnterSubmitComposer,
+} from "../src/client/mobileViewport";
+
+describe("isTouchOrIosKeyboard / shouldEnterSubmitComposer", () => {
+  it("disables Enter-to-send on iPhone, iPad, iPod, and iPadOS desktop-UA", () => {
+    expect(
+      isTouchOrIosKeyboard({
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)",
+        maxTouchPoints: 5,
+        coarsePointer: true,
+      })
+    ).toBe(true);
+    expect(
+      shouldEnterSubmitComposer({
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)",
+        maxTouchPoints: 5,
+        coarsePointer: true,
+      })
+    ).toBe(false);
+
+    expect(
+      shouldEnterSubmitComposer({
+        userAgent: "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)",
+        maxTouchPoints: 5,
+        coarsePointer: true,
+      })
+    ).toBe(false);
+
+    // iPadOS Safari reports Macintosh UA with maxTouchPoints > 1
+    expect(
+      isTouchOrIosKeyboard({
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        maxTouchPoints: 5,
+        coarsePointer: false,
+      })
+    ).toBe(true);
+    expect(
+      shouldEnterSubmitComposer({
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        maxTouchPoints: 5,
+        coarsePointer: false,
+      })
+    ).toBe(false);
+  });
+
+  it("disables Enter-to-send on Android mobile and coarse-pointer devices", () => {
+    expect(
+      shouldEnterSubmitComposer({
+        userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)",
+        maxTouchPoints: 5,
+        coarsePointer: true,
+      })
+    ).toBe(false);
+
+    expect(
+      shouldEnterSubmitComposer({
+        userAgent: "Mozilla/5.0 (X11; Linux x86_64)",
+        maxTouchPoints: 0,
+        coarsePointer: true,
+      })
+    ).toBe(false);
+  });
+
+  it("keeps Enter-to-send enabled on non-touch desktop browsers", () => {
+    expect(
+      isTouchOrIosKeyboard({
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+        maxTouchPoints: 0,
+        coarsePointer: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldEnterSubmitComposer({
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/135.0.0.0",
+        maxTouchPoints: 0,
+        coarsePointer: false,
+      })
+    ).toBe(true);
+  });
+});

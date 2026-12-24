@@ -32,7 +32,12 @@ export async function extractTextFromPdf(
     for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
       onProgress?.(pageNum, doc.numPages);
       const page = await doc.getPage(pageNum);
-      const content = await page.getTextContent();
+      let content: Awaited<ReturnType<typeof page.getTextContent>>;
+      try {
+        content = await page.getTextContent();
+      } finally {
+        page.cleanup();
+      }
 
       const lines: string[] = [];
       let currentLine = "";

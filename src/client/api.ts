@@ -1,7 +1,9 @@
 import type {
-  ChatMessage,
+  ChatSendResponse,
+  ChatSyncResponse,
   DriverProfile,
   KnowledgeDoc,
+  KnowledgeDocDetail,
   KnownTelemetryFile,
   ParsedSessionPayload,
   SessionDetail,
@@ -212,20 +214,57 @@ export const api = {
     }),
 
   listKnowledge: () => apiFetch<{ docs: KnowledgeDoc[] }>("/api/knowledge"),
+  getKnowledgeDoc: (id: string) =>
+    apiFetch<{ doc: KnowledgeDocDetail }>(`/api/knowledge/${encodeURIComponent(id)}`),
   addKnowledge: (body: { title: string; category?: string; source_filename?: string; content: string }) =>
-    apiFetch<{ id: string; chunk_count: number }>("/api/knowledge", {
+    apiFetch<{ id: string; chunk_count: number; doc?: KnowledgeDoc }>("/api/knowledge", {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  deleteKnowledge: (id: string) =>
-    apiFetch<{ deleted: boolean }>(`/api/knowledge/${id}`, { method: "DELETE" }),
-
-  getChat: () =>
-    apiFetch<{ messages: ChatMessage[]; memory_summary_count: number; server_time?: string }>(
-      "/api/chat"
+  updateKnowledgeDoc: (id: string, body: { title: string; category: string; content: string }) =>
+    apiFetch<{ updated: boolean; chunk_count: number; doc: KnowledgeDoc }>(
+      `/api/knowledge/${encodeURIComponent(id)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }
     ),
-  sendChat: (body: { message: string; session_id?: string | null; lap_numbers?: number[] }) =>
-    apiFetch<{ user_message?: ChatMessage; message: ChatMessage }>("/api/chat", {
+  deleteKnowledge: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  getChat: (opts?: {
+    limit?: number;
+    before_created_at?: string;
+    before_id?: string;
+    sync_token?: string;
+  }) => {
+    const params = new URLSearchParams();
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.before_created_at) params.set("before_created_at", opts.before_created_at);
+    if (opts?.before_id) params.set("before_id", opts.before_id);
+    if (opts?.sync_token) params.set("sync_token", opts.sync_token);
+    const qs = params.toString();
+    return apiFetch<ChatSyncResponse>(qs ? `/api/chat?${qs}` : "/api/chat");
+  },
+  sendChat: (body: {
+    message: string;
+    session_id?: string | null;
+    lap_numbers?: number[];
+    allow_web_search?: boolean;
+  }) =>
+    apiFetch<ChatSendResponse>("/api/chat", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  resolveChatAction: (
+    actionId: string,
+    body: {
+      decision: "approve" | "decline";
+      edited_web_search?: { queries: string[]; urls?: string[]; note?: string };
+      edited_knowledge?: { title: string; category: string; content: string };
+    }
+  ) =>
+    apiFetch<ChatSendResponse>(`/api/chat/actions/${encodeURIComponent(actionId)}`, {
       method: "POST",
       body: JSON.stringify(body),
     }),

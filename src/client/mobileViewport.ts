@@ -128,3 +128,33 @@ export function formatTextareaMirrorValue(input: string): string {
   if (input.endsWith("\n")) return `${input}\u200b`;
   return input;
 }
+
+export interface KeyboardEnvSnapshot {
+  userAgent?: string;
+  maxTouchPoints?: number;
+  coarsePointer?: boolean;
+}
+
+export function isTouchOrIosKeyboard(env?: KeyboardEnvSnapshot): boolean {
+  const userAgent =
+    env?.userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
+  const maxTouchPoints =
+    env?.maxTouchPoints ?? (typeof navigator !== "undefined" ? navigator.maxTouchPoints : 0);
+  const coarsePointer =
+    env?.coarsePointer ??
+    (typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(pointer: coarse)").matches
+      : false);
+
+  if (/iPhone|iPad|iPod/i.test(userAgent)) return true;
+  // iPadOS Safari reports a desktop Macintosh UA with multi-touch support
+  if (/Macintosh/i.test(userAgent) && maxTouchPoints > 1) return true;
+  if (/Android|Mobile/i.test(userAgent)) return true;
+  if (coarsePointer) return true;
+  return false;
+}
+
+export function shouldEnterSubmitComposer(env?: KeyboardEnvSnapshot): boolean {
+  return !isTouchOrIosKeyboard(env);
+}
+
