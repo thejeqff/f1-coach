@@ -1250,7 +1250,7 @@ export const App: React.FC = () => {
       <header
         className={`${
           isMobileChatKeyboardOpen ? "hidden lg:flex" : "flex"
-        } shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-zinc-800 bg-zinc-950/90 px-2.5 py-2 backdrop-blur sm:gap-2 sm:px-4 sm:py-2.5`}
+        } shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-zinc-800 bg-zinc-950/90 pt-[max(0.5rem,env(safe-area-inset-top))] pr-[max(0.625rem,env(safe-area-inset-right))] pb-2 pl-[max(0.625rem,env(safe-area-inset-left))] backdrop-blur sm:gap-2 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pr-[max(1rem,env(safe-area-inset-right))] sm:pb-2.5 sm:pl-[max(1rem,env(safe-area-inset-left))]`}
       >
         <div className="flex items-center gap-2 sm:gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500 text-zinc-950">
@@ -1488,7 +1488,11 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Content */}
-      <main className="min-h-0 flex-1 overflow-hidden">
+      <main
+        className={`min-h-0 flex-1 overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] ${
+          isMobileChatKeyboardOpen ? "pt-[env(safe-area-inset-top)] lg:pt-0" : ""
+        }`}
+      >
         {view === "studio" && (
           <div className="flex h-full flex-col lg:grid lg:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] lg:gap-4 lg:p-4">
             {/* Mobile Pane Switcher */}
@@ -1516,7 +1520,7 @@ export const App: React.FC = () => {
             </div>
 
             <div
-              className={`min-h-0 min-w-0 flex-1 overflow-hidden p-3 lg:block lg:h-full lg:p-0 ${
+              className={`min-h-0 min-w-0 flex-1 overflow-hidden p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:block lg:h-full lg:p-0 ${
                 mobilePane === "telemetry" ? "block" : "hidden"
               }`}
             >
@@ -1579,7 +1583,7 @@ export const App: React.FC = () => {
         )}
 
         {view === "driver" && (
-          <div className="h-full overflow-y-auto">
+          <div className="h-full overflow-y-auto pb-[env(safe-area-inset-bottom)]">
             <DriverHub
               profile={profile}
               skills={skills}
@@ -1590,7 +1594,7 @@ export const App: React.FC = () => {
         )}
 
         {view === "knowledge" && (
-          <div className="h-full overflow-y-auto">
+          <div className="h-full overflow-y-auto pb-[env(safe-area-inset-bottom)]">
             <KnowledgeLibrary
               docs={docs}
               onAddDoc={handleAddKnowledgeDoc}
