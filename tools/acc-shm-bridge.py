@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
-import mmap
 import os
 import socket
 import sys
@@ -374,22 +373,82 @@ def build_packet(
     }
 
 
-def open_acc_maps() -> tuple[mmap.mmap, mmap.mmap, mmap.mmap]:
+FILE_MAP_READ = 0x0004
+
+
+class ReadOnlySharedMap:
+    """Open an EXISTING Windows named shared-memory section read-only.
+
+    Unlike mmap.mmap(-1, size, tagname, access=ACCESS_READ), which calls
+    CreateFileMappingW and can pre-create Local\\acpmf_* as PAGE_READONLY
+    before ACC launches, OpenFileMappingW NEVER creates a section.
+    """
+
+    def __init__(self, name: str, size: int) -> None:
+        self.name = name
+        self.size = size
+        self._kernel32 = ctypes.windll.kernel32
+        self._kernel32.OpenFileMappingW.restype = ctypes.c_void_p
+        self._kernel32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        self._kernel32.MapViewOfFile.restype = ctypes.c_void_p
+        self._kernel32.MapViewOfFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_size_t,
+        ]
+        self._kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        self._kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        self._handle = self._kernel32.OpenFileMappingW(FILE_MAP_READ, False, name)
+        if not self._handle:
+            raise FileNotFoundError(f"Shared memory section not open yet: {name}")
+        self._ptr = self._kernel32.MapViewOfFile(self._handle, FILE_MAP_READ, 0, 0, size)
+        if not self._ptr:
+            self._kernel32.CloseHandle(self._handle)
+            self._handle = None
+            raise OSError(f"MapViewOfFile failed for {name} (size={size})")
+
+    def read_struct(self, cls: type[ctypes.Structure]) -> ctypes.Structure:
+        if not self._ptr:
+            raise OSError(f"Shared memory closed: {self.name}")
+        obj = cls()
+        ctypes.memmove(ctypes.byref(obj), self._ptr, ctypes.sizeof(cls))
+        return obj
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self._kernel32.UnmapViewOfFile(self._ptr)
+            self._ptr = None
+        if getattr(self, "_handle", None):
+            self._kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+
+def open_acc_maps() -> tuple[ReadOnlySharedMap, ReadOnlySharedMap, ReadOnlySharedMap]:
     if os.name != "nt":
         raise RuntimeError(
             "ACC Shared Memory is only available on Windows. "
             "Run this script on the Windows PC running ACC."
         )
-    phys = mmap.mmap(-1, ctypes.sizeof(SPageFilePhysics), "Local\\acpmf_physics", access=mmap.ACCESS_READ)
-    gfx = mmap.mmap(-1, ctypes.sizeof(SPageFileGraphic), "Local\\acpmf_graphics", access=mmap.ACCESS_READ)
-    stat = mmap.mmap(-1, ctypes.sizeof(SPageFileStatic), "Local\\acpmf_static", access=mmap.ACCESS_READ)
+    phys = ReadOnlySharedMap("Local\\acpmf_physics", ctypes.sizeof(SPageFilePhysics))
+    try:
+        gfx = ReadOnlySharedMap("Local\\acpmf_graphics", ctypes.sizeof(SPageFileGraphic))
+    except OSError:
+        phys.close()
+        raise
+    try:
+        stat = ReadOnlySharedMap("Local\\acpmf_static", ctypes.sizeof(SPageFileStatic))
+    except OSError:
+        phys.close()
+        gfx.close()
+        raise
     return phys, gfx, stat
 
 
-def read_struct(mm: mmap.mmap, cls: type[ctypes.Structure]) -> ctypes.Structure:
-    mm.seek(0)
-    raw = mm.read(ctypes.sizeof(cls))
-    return cls.from_buffer_copy(raw)
+def read_struct(mm: ReadOnlySharedMap, cls: type[ctypes.Structure]) -> ctypes.Structure:
+    return mm.read_struct(cls)
 
 
 def check_acc_setup() -> None:
@@ -422,7 +481,7 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
     print(f"Pit Wall Coach ACC Shared Memory bridge -> udp://{host}:{port} @ {hz:.0f} Hz")
     print("Waiting for Assetto Corsa Competizione shared memory (Local\\acpmf_*)...")
 
-    maps: Optional[tuple[mmap.mmap, mmap.mmap, mmap.mmap]] = None
+    maps: Optional[tuple[ReadOnlySharedMap, ReadOnlySharedMap, ReadOnlySharedMap]] = None
     last_pkt = -1
     sent = 0
     last_log = 0.0
