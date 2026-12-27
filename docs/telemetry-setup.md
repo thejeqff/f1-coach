@@ -9,6 +9,19 @@ Pit Wall Coach supports **one single watched telemetry folder**. Drop exports fr
 
 ## 1. EA Sports F1 (F1 24 / 25 / 26 / 27+)
 
+You have **two** fully supported options:
+
+### Option A — Direct UDP Recorder (Zero extra software / SRT replacement)
+Pit Wall Coach includes a zero-dependency Node.js recorder (`tools/f1-udp-recorder.mjs`) that auto-detects F1 24, F1 25 (22-car), and F1 26 / F1 25 2026 Season Pack (24-car + Active Aero / Overtake) UDP packets and writes SRT-compatible TSV sessions straight into your watched sync folder:
+1. In the game, open **Settings → Telemetry Settings**, enable **UDP Telemetry**, and point it at your PC's IP on port `20777` (60Hz recommended; consoles work over LAN too).
+2. Run the recorder pointing at your watched sync folder (use `--standby` if you want it ready at Windows login and controlled from the **Start UDP** button in Pit Wall Coach):
+   ```bash
+   node tools/f1-udp-recorder.mjs --out "C:\YourSyncFolder" --port 20777 --standby
+   ```
+   *(Control API runs locally on `http://127.0.0.1:20778`; customize with `--control-port` or disable with `--no-control`. No Steam or SRT required, so your Steam Deck stays free.)*
+3. Each completed session (`SEND`, new `SSTA`, `sessionUID` change, idle timeout, or clicking Stop) saves atomically as `F1YYYY-<epoch>.csv` and uploads automatically.
+
+### Option B — Sim Racing Telemetry (SRT) `.csv`
 1. Open **Sim Racing Telemetry (SRT)** and record your session as usual.
 2. Export CSV files (`F12026-<timestamp>.csv`, `F12027-<timestamp>.csv`, etc.) directly into your watched sync folder.
 3. Pit Wall Coach detects `F1YYYY-<epoch>.csv` automatically, applies the right regulation guide (including Active Aero & Overtake for 2026+), and discovers any new future-season columns automatically.

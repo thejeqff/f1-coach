@@ -47,6 +47,7 @@ import { CoachChat, type ChatSendError } from "./components/CoachChat";
 import type { ResolveCoachActionExtra } from "./components/CoachActionModal";
 import { DriverHub } from "./components/DriverHub";
 import { KnowledgeLibrary } from "./components/KnowledgeLibrary";
+import { UdpListenerButton } from "./components/UdpListenerButton";
 import {
   computeMobileViewport,
   INITIAL_MOBILE_VIEWPORT_STATE,
@@ -1286,6 +1287,7 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2">
+          <UdpListenerButton />
           {folderSyncSupported && !folderHandle && (
             <button
               onClick={handleConnectFolder}
