@@ -418,7 +418,7 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       if (cl.rows.length < 10) continue;
       const lapNumber = cl.rawLap + lapOffset;
       const coveragePct = trackLengthM > 0 ? round1(Math.min(100, (cl.len / trackLengthM) * 100)) : 100;
-      const isPartial = computedLaps.length > 1 && coveragePct < 85;
+      const isPartial = computedLaps.length > 1 && coveragePct < 95;
       const t0 = cl.rows[0].t;
       const lapTimeS = round3(Math.max(0, cl.rows[cl.rows.length - 1].t - t0));
       const isValid = !isPartial && lapTimeS > 5;

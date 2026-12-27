@@ -1255,7 +1255,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
         const acc = accList[accIdx];
         const denomLen = Math.max(1, trackLengthM || acc.maxDist);
         const coveragePct = round1(Math.min(100, Math.max(0, ((acc.maxDist - acc.minDist) / denomLen) * 100)));
-        const isPartial = coveragePct < 85;
+        const isPartial = coveragePct < 95;
         let lapTimeS = round3(acc.maxTime);
         if (accIdx + 1 < accList.length && acc.maxTime > 10) {
           const hint = accList[accIdx + 1].lastLapTimeHint;
@@ -1320,7 +1320,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
         laps.push({
           lap_number: acc.lapNum,
           lap_time_s: lapTimeS,
-          is_valid: acc.isValid,
+          is_valid: acc.isValid && !isPartial,
           is_partial: isPartial,
           is_best: false,
           coverage_pct: coveragePct,
@@ -1375,7 +1375,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
         "[LAP-BY-LAP SUMMARY]",
         "lap,lap_time,status,pos,compound,fuel_end_lbs,wear_FL/FR/RL/RR,max_mph,avg_temp_F,ers_end,lockups,wheelspin,overlap_ms,coast_ms",
         ...laps.map((l) => {
-          const st = l.is_partial ? "PARTIAL" : l.is_valid ? (l.is_best ? "BEST" : "VALID") : "INVALID";
+          const st = l.is_partial ? "INCOMPLETE" : l.is_valid ? (l.is_best ? "BEST" : "VALID") : "INVALID";
           return `${l.lap_number},${formatLapTime(l.lap_time_s)},${st},${l.pos_end > 0 ? `P${l.pos_end}` : "-"},${l.compound},${kgToLbs(l.fuel_end_kg)}lbs,${l.wear_fl_pct}/${l.wear_fr_pct}/${l.wear_rl_pct}/${l.wear_rr_pct}%,${kphToMph(l.max_speed_kph)}mph,${cToF(l.avg_tyre_temp_c)}F,${l.ers_end_pct}%,${l.lockup_events},${l.wheelspin_events},${l.input_metrics?.pedal_overlap_ms ?? 0}ms,${l.input_metrics?.coast_ms ?? 0}ms`;
         }),
         "",

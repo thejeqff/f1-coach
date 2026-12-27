@@ -296,7 +296,7 @@ async function handleGetSessionOverview(
   const isRace = isRaceSessionType(String(sess.session_type || ""));
   const res = normalizeResolution(sess.trace_resolution);
   const lapLines = filteredLaps.map((l) => {
-    const st = l.is_partial ? "PARTIAL" : l.is_best ? "BEST" : l.is_valid ? "VALID" : "INVALID";
+    const st = l.is_partial ? "INCOMPLETE" : l.is_best ? "BEST" : l.is_valid ? "VALID" : "INVALID";
     const cols: string[] = [`${isStage ? "R" : "L"}${l.lap_number} ${formatLapTime(l.lap_time_s)} [${st}]`];
     if (l.pos_end > 0) cols.push(isRace ? `P${l.pos_end}` : `Timing P${l.pos_end}`);
     if (l.compound && l.compound !== "Unknown") cols.push(`${l.compound}${l.tyre_age > 0 ? `(age ${l.tyre_age})` : ""}`);

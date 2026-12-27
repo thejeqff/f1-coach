@@ -1542,7 +1542,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         trackLengthM > 0
           ? round1(Math.min(100, Math.max(0, ((maxDist - minDist) / trackLengthM) * 100)))
           : 100;
-      const isPartial = coveragePct < 85;
+      const isPartial = coveragePct < 95;
       let lapTimeS = round3(Math.max(0, bucket.maxT));
       if (segIdx + 1 < sortedRawLaps.length && bucket.maxT > 10) {
         const nextRows = sortedRawLaps[segIdx + 1].rows;

@@ -617,7 +617,7 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
     rawLapData.forEach((ld, idx) => {
       const lapNumber = idx + 1;
       const coveragePct = trackLengthM > 0 ? round1(Math.min(100, (ld.len / trackLengthM) * 100)) : 100;
-      const isPartial = intervals.length > 1 && coveragePct < 85;
+      const isPartial = intervals.length > 1 && coveragePct < 95;
       const lapTimeS = round3(ld.iv.endS - ld.iv.startS);
       const isValid = !isPartial && lapTimeS > 10;
 

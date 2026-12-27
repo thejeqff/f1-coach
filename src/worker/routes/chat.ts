@@ -643,7 +643,7 @@ chatRoutes.post("/", async (c) => {
           for (const l of lapRows) {
             const st =
               Number(l.is_partial) === 1
-                ? "PARTIAL"
+                ? "INCOMPLETE"
                 : Number(l.is_best) === 1
                   ? "BEST"
                   : Number(l.is_valid) === 1

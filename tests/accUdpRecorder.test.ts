@@ -583,4 +583,61 @@ describe("ACC UDP protocol & recorder", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("marks end-of-race 90% partial laps as incomplete so they cannot steal is_best", async () => {
+    const state = new AccSessionState();
+    const lines: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    const total = 60;
+    let pkt = 1;
+
+    // Lap 1: full Misano lap (0 -> 1.0, 108.0s)
+    for (let i = 0; i < total; i++) {
+      const frac = i / (total - 1);
+      const res = state.ingestPacket(
+        makeAccPacket({
+          pkt: pkt++,
+          track: "misano",
+          trackLen: 4226,
+          lap: 0,
+          lapDistN: frac,
+          lapMs: Math.round(frac * 108000),
+          valid: 1,
+        })
+      );
+      if (res.row) lines.push(res.row);
+    }
+
+    // Lap 2: end-of-race 90% partial lap (0 -> 0.90, 95.0s — faster than Lap 1!)
+    for (let i = 0; i < total; i++) {
+      const frac = (i / (total - 1)) * 0.9;
+      const res = state.ingestPacket(
+        makeAccPacket({
+          pkt: pkt++,
+          track: "misano",
+          trackLen: 4226,
+          lap: 1,
+          lapDistN: frac,
+          lapMs: Math.round((i / (total - 1)) * 95000),
+          valid: 1,
+        })
+      );
+      if (res.row) lines.push(res.row);
+    }
+
+    const { payload } = await parseTelemetryFile({
+      file: new File([lines.join("\n") + "\n"], "ACC-1735000005000.csv", { type: "text/csv" }),
+    });
+
+    expect(payload.laps).toHaveLength(2);
+    expect(payload.laps[0].is_partial).toBe(false);
+    expect(payload.laps[0].is_valid).toBe(true);
+    expect(payload.laps[0].is_best).toBe(true);
+
+    expect(payload.laps[1].coverage_pct).toBeCloseTo(90, 0);
+    expect(payload.laps[1].is_partial).toBe(true);
+    expect(payload.laps[1].is_valid).toBe(false);
+    expect(payload.laps[1].is_best).toBe(false);
+    expect(payload.best_lap_s).toBeCloseTo(108, 0);
+    expect(payload.preamble_text).toContain("[INCOMPLETE]");
+  });
 });

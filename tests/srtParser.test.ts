@@ -84,8 +84,8 @@ describe("F1SrtAdapter streaming parser", () => {
     let validSampleCount = 0;
 
     // Generate 1 full 1000m lap with straight (brake drag + aero + overtake), T1 heavy braking
-    // (entry overlap, trail braking, FL lockup, coasting, exit overlap, RL wheelspin, kerb), and exit straight (>90% coverage)
-    const totalSamples = 800;
+    // (entry overlap, trail braking, FL lockup, coasting, exit overlap, RL wheelspin, kerb), and exit straight (>95% coverage)
+    const totalSamples = 860;
     for (let i = 0; i < totalSamples; i++) {
       let spdKph = 290;
       let thr = 1.0;

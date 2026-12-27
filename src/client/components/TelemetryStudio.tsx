@@ -550,7 +550,7 @@ const TelemetryStudioInner: React.FC<TelemetryStudioProps> = ({
                 {activeSession.laps.map((l) => (
                   <option key={l.lap_number} value={l.lap_number}>
                     {unitLabel} {l.lap_number} — {formatLapTime(l.lap_time_s)}{" "}
-                    {l.is_best ? "★ PB" : l.is_partial ? "(Partial)" : !l.is_valid ? "(Invalid)" : ""}
+                    {l.is_best ? "★ PB" : l.is_partial ? "(Incomplete)" : !l.is_valid ? "(Invalid)" : ""}
                     {l.compound && l.compound !== "Unknown" ? ` · ${l.compound}` : ""}
                   </option>
                 ))}
@@ -571,7 +571,7 @@ const TelemetryStudioInner: React.FC<TelemetryStudioProps> = ({
                   .map((l) => (
                     <option key={l.lap_number} value={l.lap_number}>
                       {unitLabel} {l.lap_number} — {formatLapTime(l.lap_time_s)}{" "}
-                      {l.is_best ? "★ PB" : ""}
+                      {l.is_best ? "★ PB" : l.is_partial ? "(Incomplete)" : !l.is_valid ? "(Invalid)" : ""}
                       {l.compound && l.compound !== "Unknown" ? ` · ${l.compound}` : ""}
                     </option>
                   ))}

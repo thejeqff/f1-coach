@@ -1215,7 +1215,7 @@ export function buildSessionPreamble(
 
   lines.push(isStage ? "[STAGE RUN SUMMARY]" : "[LAP-BY-LAP SUMMARY]");
   for (const l of payload.laps) {
-    const st = l.is_partial ? "PARTIAL" : l.is_valid ? (l.is_best ? "BEST" : "VALID") : "INVALID";
+    const st = l.is_partial ? "INCOMPLETE" : l.is_valid ? (l.is_best ? "BEST" : "VALID") : "INVALID";
     const parts: string[] = [
       `${isStage ? "Run" : "Lap"} ${l.lap_number}: ${formatLapTime(l.lap_time_s)} [${st}]`,
     ];
