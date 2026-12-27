@@ -30,13 +30,28 @@ Pit Wall Coach includes a zero-dependency Node.js recorder (`tools/f1-udp-record
 
 ## 2. Assetto Corsa Competizione (ACC)
 
-You have **two** fully supported options:
+You have **three** fully supported options:
 
-### Option A — Sim Racing Telemetry (SRT) `.csv` (Easiest)
+### Option A — Live Shared Memory → UDP Bridge (SRT replacement)
+ACC's native UDP Broadcasting API (port `9000`) is a spectator/timing feed and does **not** include throttle, brake, steering, RPM, tyre temperatures/pressures, brake temps, suspension, or fuel. Full 60Hz+ telemetry lives in Windows Shared Memory (`Local\acpmf_*`).
+
+Pit Wall Coach includes a zero-dependency Python 3 bridge (`tools/acc-shm-bridge.py`) that reads ACC Shared Memory and forwards compact JSON datagrams into the **same** UDP receiver (`tools/f1-udp-recorder.mjs`) controlled by the **Start UDP** button in Pit Wall Coach:
+1. Run the unified UDP receiver (supports F1 24/25/26 and ACC simultaneously on port `20777`):
+   ```bash
+   node tools/f1-udp-recorder.mjs --out "C:\YourSyncFolder" --port 20777 --standby
+   ```
+2. On the Windows PC running ACC, start the bridge (Python stdlib only — no `pip install` needed):
+   ```bash
+   python tools/acc-shm-bridge.py --host 127.0.0.1 --port 20777 --hz 60
+   ```
+   *(Use `--setup-check` to verify struct sizes and ACC config, or `--print-once` to inspect one live packet.)*
+3. Each completed session (session/track/car change, idle timeout, or clicking Stop) saves atomically as `ACC-<epoch>.csv` and uploads automatically.
+
+### Option B — Sim Racing Telemetry (SRT) `.csv`
 - Export ACC sessions from SRT (`ACC-<timestamp>.csv`) straight into your watched sync folder.
 - Pit Wall Coach parses the full 143-column ACC SRT schema: inverted clutch polarity, negated longitudinal G, hot tyre pressures (Pa → PSI), core tyre temps, brake temps, suspension travel (m → mm), ABS/TC interventions, setup parameters (`TC`, `TC Cut`, `ABS`, `Engine Map`, `Brake Bias`, brake pad compounds), 5-zone damage events, and auto-discovered channels (`turbo`, `water_temp`, etc.).
 
-### Option B — Native MoTeC `.ld` + `.ldx` (Zero extra software!)
+### Option C — Native MoTeC `.ld` + `.ldx` (Zero extra software!)
 1. In ACC **Setup → Electronics**, set **Telemetry Laps** > 0 (e.g., 20).
 2. ACC writes paired `.ld` + `.ldx` files to:
    `%USERPROFILE%\Documents\Assetto Corsa Competizione\MoTeC\`

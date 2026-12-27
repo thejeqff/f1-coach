@@ -17,6 +17,12 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  ACC_SRT_COLUMNS,
+  AccSessionState,
+  decodeAccUdpPacket,
+  isAccUdpPacket,
+} from "./acc-udp-protocol.mjs";
 
 export const F1_HEADER_BYTES = 29;
 export const PSI_TO_PA = 6894.757293168361;
@@ -918,6 +924,7 @@ function parseArgs(argv) {
 export function createF1RecorderController(opts) {
   fs.mkdirSync(opts.out, { recursive: true });
   const state = new F1SessionState();
+  const accState = new AccSessionState();
 
   let socket = null;
   let listening = false;
@@ -926,6 +933,7 @@ export function createF1RecorderController(opts) {
   let finalPath = "";
   let activeFile = "";
   let activeSessionUID = "";
+  let activeGame = ""; // "" | "f1" | "acc"
   let rows = 0;
   let lastPacketAt = 0;
   let savedCount = 0;
@@ -944,6 +952,7 @@ export function createF1RecorderController(opts) {
     finalPath = "";
     activeFile = "";
     activeSessionUID = "";
+    activeGame = "";
     rows = 0;
     s.end(() => {
       if (count >= 120) {
@@ -966,19 +975,57 @@ export function createF1RecorderController(opts) {
     finalPath = path.join(opts.out, baseName);
     activeFile = baseName;
     activeSessionUID = header.sessionUID;
+    activeGame = "f1";
     stream = fs.createWriteStream(tmpPath, { encoding: "utf8" });
     stream.write(F1_SRT_COLUMNS.join("\t") + "\n");
     const track = state.session?.trackName ?? "detecting...";
     console.log(`[recording] started ${baseName} (format=${header.packetFormat}, track=${track})`);
   };
 
+  const openAccSession = (info) => {
+    const ts = Date.now();
+    const baseName = `ACC-${ts}.csv`;
+    tmpPath = path.join(opts.out, `.${baseName}.tmp`);
+    finalPath = path.join(opts.out, baseName);
+    activeFile = baseName;
+    activeSessionUID = info.sessionKey;
+    activeGame = "acc";
+    stream = fs.createWriteStream(tmpPath, { encoding: "utf8" });
+    stream.write(ACC_SRT_COLUMNS.join("\t") + "\n");
+    console.log(
+      `[recording] started ${baseName} (game=ACC, track=${info.track || "detecting..."}, car=${info.car || "?"})`
+    );
+  };
+
   const handleMessage = (msg) => {
+    if (isAccUdpPacket(msg)) {
+      const pkt = decodeAccUdpPacket(msg);
+      if (!pkt) return;
+      lastPacketAt = Date.now();
+      if (stream && activeGame === "f1") {
+        closeSession("switched to ACC stream");
+      }
+      const result = accState.ingestPacket(pkt);
+      if (result.sessionChanged && stream) {
+        closeSession(result.reason || "ACC session changed");
+      }
+      if (result.row) {
+        if (!stream) openAccSession(result);
+        stream.write(result.row + "\n");
+        rows++;
+      }
+      return;
+    }
+
     if (msg.length < F1_HEADER_BYTES) return;
     lastPacketAt = Date.now();
 
     let result;
     try {
       const header = decodePacketHeader(msg);
+      if (stream && activeGame === "acc") {
+        closeSession("switched to F1 stream");
+      }
       if (header.packetId === F1_PACKET_ID.EVENT) {
         const evt = decodeEventPacket(msg);
         if (evt?.code === "SEND") {
@@ -1052,23 +1099,38 @@ export function createF1RecorderController(opts) {
       });
     });
 
-  const getStatus = () => ({
-    ok: true,
-    listening,
-    recording: Boolean(stream),
-    udpPort: opts.port,
-    controlPort: opts.noControl ? null : opts.controlPort,
-    outDir: opts.out,
-    game: "EA Sports F1 (24 / 25 / 26)",
-    packetFormat: state.packetFormat || null,
-    track: state.session?.trackName ?? null,
-    rows,
-    file: activeFile || null,
-    lastPacketAt: lastPacketAt || null,
-    savedCount,
-    lastSavedFile: lastSavedFile || null,
-    error: lastError || null,
-  });
+  const getStatus = () => {
+    const isAcc = activeGame === "acc";
+    const isF1 = activeGame === "f1";
+    const gameLabel = isAcc
+      ? "Assetto Corsa Competizione"
+      : isF1
+        ? "EA Sports F1 (24 / 25 / 26)"
+        : "F1 24/25/26 + ACC";
+    const trackLabel = isAcc
+      ? accState.track
+      : isF1
+        ? state.session?.trackName ?? null
+        : accState.track || state.session?.trackName || null;
+
+    return {
+      ok: true,
+      listening,
+      recording: Boolean(stream),
+      udpPort: opts.port,
+      controlPort: opts.noControl ? null : opts.controlPort,
+      outDir: opts.out,
+      game: gameLabel,
+      packetFormat: isAcc ? null : state.packetFormat || null,
+      track: trackLabel,
+      rows,
+      file: activeFile || null,
+      lastPacketAt: lastPacketAt || null,
+      savedCount,
+      lastSavedFile: lastSavedFile || null,
+      error: lastError || null,
+    };
+  };
 
   const idleTimer = setInterval(() => {
     if (stream && lastPacketAt > 0 && Date.now() - lastPacketAt > opts.idleMs) {
@@ -1081,7 +1143,7 @@ export function createF1RecorderController(opts) {
     await stopListening("interrupt");
   };
 
-  return { startListening, stopListening, getStatus, shutdown };
+  return { startListening, stopListening, getStatus, shutdown, handleMessage };
 }
 
 export function createControlHttpServer(controller) {
@@ -1144,7 +1206,7 @@ function startRecorder(opts) {
     });
   }
 
-  console.log(`Supports F1 24 / F1 25 / F1 26 (& F1 25 2026 Season Pack)`);
+  console.log(`Supports F1 24 / F1 25 / F1 26 (& 2026 Season Pack) + ACC (via tools/acc-shm-bridge.py)`);
   console.log(`Writing SRT-compatible TSV sessions to: ${opts.out}`);
   if (opts.standby) {
     console.log("Started in standby mode. Click Start UDP in Pit Wall Coach to enable listening.");

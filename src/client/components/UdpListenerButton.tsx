@@ -105,8 +105,8 @@ export function UdpListenerButton() {
     : `UDP :${status.udpPort}`;
 
   const tooltip = status.recording
-    ? `Recording ${status.file || "session"} (${status.rows.toLocaleString()} rows) to ${status.outDir}. Click to stop & save.`
-    : `Listening on UDP port ${status.udpPort} for F1 24/25/26 packets. Click to stop.`;
+    ? `Recording ${status.game || "session"} · ${status.file || "session"} (${status.rows.toLocaleString()} rows) to ${status.outDir}. Click to stop & save.`
+    : `Listening on UDP port ${status.udpPort} for F1 24/25/26 & ACC bridge packets. Click to stop.`;
 
   return (
     <button
