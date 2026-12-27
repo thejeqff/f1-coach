@@ -48,6 +48,7 @@ import type { ResolveCoachActionExtra } from "./components/CoachActionModal";
 import { DriverHub } from "./components/DriverHub";
 import { KnowledgeLibrary } from "./components/KnowledgeLibrary";
 import { UdpListenerButton } from "./components/UdpListenerButton";
+import type { UdpListenerStatus } from "./udpListener";
 import {
   computeMobileViewport,
   INITIAL_MOBILE_VIEWPORT_STATE,
@@ -207,6 +208,15 @@ export const App: React.FC = () => {
   });
   const [scanningFolder, setScanningFolder] = useState(false);
   const [lastFolderScanAt, setLastFolderScanAt] = useState<Date | null>(null);
+  const [udpRecording, setUdpRecording] = useState(false);
+  const udpRecordingRef = useRef(false);
+  const prevUdpSavedCountRef = useRef<number | null>(null);
+  const pendingUdpSyncFilesRef = useRef<Set<string>>(new Set());
+  const knownFilesLoadedRef = useRef(false);
+
+  useEffect(() => {
+    knownFilesLoadedRef.current = knownFilesLoaded;
+  }, [knownFilesLoaded]);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSession?.id ?? null;
@@ -712,10 +722,18 @@ export const App: React.FC = () => {
   );
 
   const scanWatchedFolder = useCallback(
-    async (handleOverride?: DirectoryHandleLike, manual = false) => {
+    async (
+      handleOverride?: DirectoryHandleLike,
+      manual = false,
+      options?: { bypassAgeFor?: string[]; bypassCooldown?: boolean }
+    ) => {
       const target = handleOverride ?? folderHandle;
-      if (!target || processingBatchRef.current) return;
-      if (!manual && Date.now() - lastFolderScanAttemptRef.current < FOCUS_SYNC_COOLDOWN_MS) {
+      if (!target || processingBatchRef.current || udpRecordingRef.current) return;
+      if (
+        !manual &&
+        !options?.bypassCooldown &&
+        Date.now() - lastFolderScanAttemptRef.current < FOCUS_SYNC_COOLDOWN_MS
+      ) {
         return;
       }
       lastFolderScanAttemptRef.current = Date.now();
@@ -734,7 +752,9 @@ export const App: React.FC = () => {
         }
         if (perm !== "granted") return;
 
-        const { toUpload, readyToArchive } = await scanFolderForSync(target, knownFilesMapRef.current);
+        const { toUpload, readyToArchive } = await scanFolderForSync(target, knownFilesMapRef.current, {
+          bypassAgeFor: options?.bypassAgeFor,
+        });
         const hasWork = toUpload.length > 0 || readyToArchive.length > 0;
         if (manual || hasWork) {
           setLastFolderScanAt(new Date());
@@ -778,6 +798,42 @@ export const App: React.FC = () => {
       }
     },
     [autoOrganizeEnabled, folderHandle, handleSrtFiles]
+  );
+
+  const handleUdpStatusChange = useCallback(
+    (next: UdpListenerStatus | null) => {
+      const wasRecording = udpRecordingRef.current;
+      const isRecording = Boolean(next?.recording);
+      udpRecordingRef.current = isRecording;
+      setUdpRecording((prev) => (prev === isRecording ? prev : isRecording));
+
+      let savedIncreased = false;
+      if (next) {
+        const prevSaved = prevUdpSavedCountRef.current;
+        if (prevSaved === null || next.savedCount < prevSaved) {
+          prevUdpSavedCountRef.current = next.savedCount;
+        } else if (next.savedCount > prevSaved) {
+          prevUdpSavedCountRef.current = next.savedCount;
+          if (next.lastSavedFile) {
+            pendingUdpSyncFilesRef.current.add(next.lastSavedFile);
+          }
+          savedIncreased = true;
+        }
+      }
+
+      if (
+        !isRecording &&
+        (savedIncreased || (wasRecording && pendingUdpSyncFilesRef.current.size > 0)) &&
+        folderHandle &&
+        folderPermRef.current === "granted" &&
+        knownFilesLoadedRef.current
+      ) {
+        const bypassAgeFor = [...pendingUdpSyncFilesRef.current];
+        pendingUdpSyncFilesRef.current.clear();
+        void scanWatchedFolder(undefined, false, { bypassAgeFor, bypassCooldown: true });
+      }
+    },
+    [folderHandle, scanWatchedFolder]
   );
 
   const handleConnectFolder = useCallback(async () => {
@@ -1287,7 +1343,7 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2">
-          <UdpListenerButton />
+          <UdpListenerButton onStatusChange={handleUdpStatusChange} />
           {folderSyncSupported && !folderHandle && (
             <button
               onClick={handleConnectFolder}
@@ -1322,14 +1378,16 @@ export const App: React.FC = () => {
           {folderSyncSupported && folderHandle && folderPermission === "granted" && (
             <div
               title={
-                lastFolderScanAt
-                  ? `Watching "${folderHandle.name}" · Last checked ${lastFolderScanAt.toLocaleTimeString()}`
-                  : `Watching "${folderHandle.name}" for new telemetry files`
+                udpRecording
+                  ? "Sync paused while recording live telemetry"
+                  : lastFolderScanAt
+                    ? `Watching "${folderHandle.name}" · Last checked ${lastFolderScanAt.toLocaleTimeString()}`
+                    : `Watching "${folderHandle.name}" for new telemetry files`
               }
               className="inline-flex items-center overflow-hidden rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-300"
             >
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 font-medium">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                <span className={`h-2 w-2 rounded-full ${udpRecording ? "bg-amber-400" : "bg-emerald-400"}`} />
                 <span className="hidden max-w-[120px] truncate md:inline">
                   Sync: {folderHandle.name}
                 </span>
@@ -1354,9 +1412,9 @@ export const App: React.FC = () => {
                 </button>
               )}
               <button
-                disabled={scanningFolder || Boolean(uploadBatch)}
+                disabled={scanningFolder || Boolean(uploadBatch) || udpRecording}
                 onClick={() => void scanWatchedFolder(undefined, true)}
-                title="Check folder for new files now"
+                title={udpRecording ? "Sync paused while recording live telemetry" : "Check folder for new files now"}
                 className="border-l border-emerald-500/25 px-2 py-1.5 transition hover:bg-emerald-500/20 disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${scanningFolder ? "animate-spin" : ""}`} />

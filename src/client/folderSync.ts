@@ -219,10 +219,11 @@ export function isAccMissingSessionRules(
 export async function scanFolderForSync(
   handle: DirectoryHandleLike,
   knownFiles: Set<string> | Map<string, KnownTelemetryFile>,
-  options?: { maxDepth?: number; minAgeMs?: number }
+  options?: { maxDepth?: number; minAgeMs?: number; bypassAgeFor?: string[] }
 ): Promise<FolderSyncScanResult> {
   const maxDepth = options?.maxDepth ?? 3;
   const minAgeMs = options?.minAgeMs ?? 5000;
+  const bypassSet = new Set((options?.bypassAgeFor ?? []).map((n) => n.toLowerCase()));
   const now = Date.now();
   const discovered: Array<{ bundle: TelemetryBundle; priority: number }> = [];
   const readyToArchive: TelemetryBundle[] = [];
@@ -255,7 +256,7 @@ export async function scanFolderForSync(
     for (const p of primaryEntries) {
       const file = await p.handle.getFile();
       if (file.size === 0) continue;
-      if (now - file.lastModified < minAgeMs) continue;
+      if (!bypassSet.has(p.lower) && now - file.lastModified < minAgeMs) continue;
 
       const isLd = /\.ld$/i.test(p.handle.name);
       const compHandles = isLd ? companionByStem.get(p.stem) ?? [] : [];

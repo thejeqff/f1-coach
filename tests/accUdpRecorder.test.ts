@@ -510,4 +510,77 @@ describe("ACC UDP protocol & recorder", () => {
     expect(partialParsed.payload.laps[0].is_partial).toBe(true);
     expect(partialParsed.payload.constant_groups?.["Session & Rules"]?.["Recorded Driving Time"]).toContain("partial");
   });
+
+  it("handles ACC_PAUSE keepalives without splitting a race, and closes cleanly on ACC_OFF after pause", async () => {
+    const state = new AccSessionState();
+    const colIdx = (name: string) => ACC_SRT_COLUMNS.indexOf(name);
+
+    const r1 = state.ingestPacket(makeAccPacket({ pkt: 1, lap: 1, lapMs: 54000, lapDistN: 0.45 }));
+    expect(r1.row).not.toBeNull();
+    expect(Number(r1.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+
+    // Pause keepalive packet (status=3) sets wasPausedOrMenu without ending session
+    const pauseRes = state.ingestPacket({
+      proto: ACC_UDP_PROTO,
+      v: ACC_UDP_VERSION,
+      ts: Date.now(),
+      status: 3,
+    });
+    expect(pauseRes.row).toBeNull();
+    expect(pauseRes.sessionChanged).toBe(false);
+    expect(pauseRes.sessionEnded).toBe(false);
+    expect(state.wasPausedOrMenu).toBe(true);
+
+    // Resuming mid-race keeps the same lap number when lapMs has not reset
+    const rResume = state.ingestPacket(makeAccPacket({ pkt: 2, lap: 1, lapMs: 54016, lapDistN: 0.451 }));
+    expect(rResume.row).not.toBeNull();
+    expect(rResume.sessionChanged).toBe(false);
+    expect(Number(rResume.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+
+    // Exiting from Pause menu (status=3 -> status=0) emits sessionEnded
+    state.ingestPacket({ proto: ACC_UDP_PROTO, v: ACC_UDP_VERSION, ts: Date.now(), status: 3 });
+    const offAfterPause = state.ingestPacket({
+      proto: ACC_UDP_PROTO,
+      v: ACC_UDP_VERSION,
+      ts: Date.now(),
+      status: 0,
+    });
+    expect(offAfterPause.sessionEnded).toBe(true);
+
+    // Verify controller stays open past idleMs while receiving status=3 keepalives, then closes on ACC_OFF
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-acc-pause-"));
+    try {
+      const ctrl = createF1RecorderController({
+        out: tmpDir,
+        port: 0,
+        controlPort: 0,
+        noControl: true,
+        idleMs: 250,
+      });
+
+      for (let i = 0; i < 125; i++) {
+        ctrl.handleMessage(toBuf(makeAccPacket({ pkt: i + 1, lap: 0, lapDistN: i / 125, lapMs: i * 16 })));
+      }
+      expect(ctrl.getStatus().recording).toBe(true);
+
+      // Keepalive refreshes lastPacketAt across multiple idle cycles
+      const kaBuf = toBuf({ proto: ACC_UDP_PROTO, v: ACC_UDP_VERSION, ts: Date.now(), status: 3 });
+      await new Promise((r) => setTimeout(r, 150));
+      ctrl.handleMessage(kaBuf);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().rows).toBe(125);
+
+      // ACC_OFF closes and saves immediately
+      ctrl.handleMessage(toBuf({ proto: ACC_UDP_PROTO, v: ACC_UDP_VERSION, ts: Date.now(), status: 0 }));
+      await new Promise((r) => setTimeout(r, 80));
+      const statusAfterOff = ctrl.getStatus();
+      expect(statusAfterOff.recording).toBe(false);
+      expect(statusAfterOff.savedCount).toBe(1);
+      expect(statusAfterOff.lastSavedFile).toMatch(/^ACC-\d+\.csv$/);
+      await ctrl.shutdown();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Radio, Square } from "lucide-react";
 import {
   DEFAULT_UDP_CONTROL_URL,
@@ -12,18 +12,32 @@ const POLL_ACTIVE_MS = 3000;
 const POLL_STANDBY_MS = 6000;
 const POLL_OFFLINE_MS = 12000;
 
-export function UdpListenerButton() {
+interface UdpListenerButtonProps {
+  onStatusChange?: (status: UdpListenerStatus | null) => void;
+}
+
+export function UdpListenerButton({ onStatusChange }: UdpListenerButtonProps = {}) {
   const [status, setStatus] = useState<UdpListenerStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const onStatusChangeRef = useRef(onStatusChange);
+
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
+  }, [onStatusChange]);
+
+  const applyStatus = useCallback((next: UdpListenerStatus | null) => {
+    setStatus(next);
+    onStatusChangeRef.current?.(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
       const next = await fetchUdpListenerStatus(DEFAULT_UDP_CONTROL_URL);
-      setStatus(next);
+      applyStatus(next);
     } catch {
-      setStatus(null);
+      applyStatus(null);
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     void refresh();
@@ -42,21 +56,34 @@ export function UdpListenerButton() {
     return () => clearInterval(id);
   }, [status, refresh]);
 
+  useEffect(() => {
+    const onFocus = () => void refresh();
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refresh();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [refresh]);
+
   const handleClick = async () => {
     setBusy(true);
     try {
       if (!status) {
         const next = await fetchUdpListenerStatus(DEFAULT_UDP_CONTROL_URL);
-        setStatus(next);
+        applyStatus(next);
       } else if (status.listening) {
         const next = await stopUdpListener(DEFAULT_UDP_CONTROL_URL);
-        setStatus(next);
+        applyStatus(next);
       } else {
         const next = await startUdpListener(DEFAULT_UDP_CONTROL_URL);
-        setStatus(next);
+        applyStatus(next);
       }
     } catch {
-      setStatus(null);
+      applyStatus(null);
     } finally {
       setBusy(false);
     }

@@ -332,6 +332,19 @@ def build_session_end_packet() -> Dict[str, Any]:
     }
 
 
+PAUSE_KEEPALIVE_INTERVAL_S = 2.0
+
+
+def build_pause_keepalive_packet(status: int = 3) -> Dict[str, Any]:
+    """Emit a lightweight status keepalive so mid-race pauses don't trip the recorder idle timer."""
+    return {
+        "proto": PROTO_TAG,
+        "v": PROTO_VERSION,
+        "ts": int(time.time() * 1000),
+        "status": int(status),
+    }
+
+
 def build_packet(
     p: SPageFilePhysics, g: SPageFileGraphic, s: SPageFileStatic
 ) -> Dict[str, Any]:
@@ -526,8 +539,10 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
     sent = 0
     last_log = 0.0
     was_live = False
+    session_active = False
     in_garage_menu = False
     last_status = -1
+    last_keepalive = 0.0
 
     try:
         while True:
@@ -554,26 +569,46 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
                         pass
                 maps = None
                 was_live = False
+                session_active = False
                 in_garage_menu = False
                 last_pkt = -1
                 last_status = -1
+                last_keepalive = 0.0
                 time.sleep(1.0)
                 continue
 
             status = int(g.status)
             # ACC_STATUS: 0=OFF, 1=REPLAY, 2=LIVE, 3=PAUSE
             if status != 2:
-                if was_live:
-                    if status == 0:
+                if status == 0:
+                    if session_active:
                         end_pkt = build_session_end_packet()
                         end_encoded = json.dumps(end_pkt, separators=(",", ":")).encode("utf-8")
                         if not print_once:
                             sock.sendto(end_encoded, (host, port))
                         print("[session-end] ACC session exited (ACC_OFF); notified recorder.")
-                    else:
-                        print(f"[paused] Left live driving state (status={status}); waiting...")
                     was_live = False
-                in_garage_menu = False
+                    session_active = False
+                    in_garage_menu = False
+                    last_keepalive = 0.0
+                elif status == 3:
+                    if was_live:
+                        print("[paused] ACC paused (status=3); sending keepalives...")
+                        was_live = False
+                    if session_active and not in_garage_menu:
+                        now = time.monotonic()
+                        if now - last_keepalive >= PAUSE_KEEPALIVE_INTERVAL_S:
+                            ka_pkt = build_pause_keepalive_packet(3)
+                            ka_encoded = json.dumps(ka_pkt, separators=(",", ":")).encode("utf-8")
+                            if not print_once:
+                                sock.sendto(ka_encoded, (host, port))
+                            last_keepalive = now
+                else:
+                    if was_live:
+                        print(f"[paused] Left live driving state (status={status}); waiting...")
+                        was_live = False
+                    in_garage_menu = False
+                    last_keepalive = 0.0
                 last_pkt = -1
                 last_status = status
                 time.sleep(0.1)
@@ -586,6 +621,7 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
                     in_garage_menu = True
                 last_pkt = -1
                 last_status = status
+                last_keepalive = 0.0
                 elapsed = time.monotonic() - t0
                 sleep_for = interval - elapsed
                 if sleep_for > 0:
@@ -594,6 +630,8 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
 
             in_garage_menu = False
             last_status = status
+            last_keepalive = 0.0
+            session_active = True
 
             if not was_live:
                 was_live = True

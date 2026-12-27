@@ -10,6 +10,7 @@ import {
 import { telemetryRoutes } from "../src/worker/routes/telemetry";
 import {
   scanFolderForNewTelemetry,
+  scanFolderForSync,
   type DirectoryHandleLike,
   type FileHandleLike,
 } from "../src/client/folderSync";
@@ -581,6 +582,19 @@ describe("scanFolderForNewTelemetry", () => {
       "legacy-new.csv", // priority 2 (newest legacy backfill first)
       "legacy-old.csv", // priority 2 (older legacy backfill second)
     ]);
+  });
+
+  it("bypasses minAgeMs only for explicitly finalized filenames passed in bypassAgeFor", async () => {
+    const justNow = Date.now();
+    const dir = makeFakeDir("Telemetry", [
+      makeFakeFileHandle("ACC-1750000009999.csv", 12000, justNow),
+      makeFakeFileHandle("OTHER-writing.csv", 12000, justNow),
+    ]);
+    const res = await scanFolderForSync(dir, new Map(), {
+      minAgeMs: 5000,
+      bypassAgeFor: ["acc-1750000009999.csv"],
+    });
+    expect(res.toUpload.map((b) => b.primaryFile.name)).toEqual(["ACC-1750000009999.csv"]);
   });
 });
 
