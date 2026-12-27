@@ -330,4 +330,162 @@ describe("EA Sports F1 UDP recorder (F1 24 / 25 / 26)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("emits canonical column names, swapped gforce_X/Y order, 0..1 scaling, and 0-based startGridPosition", async () => {
+    const colIdx = (name: string) => F1_SRT_COLUMNS.indexOf(name);
+    expect(colIdx("pit_status")).toBeGreaterThanOrEqual(0);
+    expect(colIdx("pitStopTime")).toBeGreaterThanOrEqual(0);
+    expect(colIdx("corner_cut_warnings")).toBeGreaterThanOrEqual(0);
+    expect(colIdx("flags_status")).toBeGreaterThanOrEqual(0);
+    expect(colIdx("front_brake_bias")).toBeGreaterThanOrEqual(0);
+    expect(colIdx("last_lap_time")).toBeGreaterThanOrEqual(0);
+
+    const makeSetupPacket = (frameId: number) => {
+      const buf = new ArrayBuffer(F1_HEADER_BYTES + 24 * 50);
+      const dv = new DataView(buf);
+      writeHeader(dv, 2026, F1_PACKET_ID.CAR_SETUPS, frameId);
+      const b = F1_HEADER_BYTES;
+      dv.setUint8(b + 2, 65); // onThrottle 65%
+      dv.setUint8(b + 3, 55); // offThrottle 55%
+      dv.setUint8(b + 26, 98); // brakePressure 98%
+      dv.setUint8(b + 27, 56); // brakeBias 56%
+      dv.setUint8(b + 28, 70); // engineBraking 70%
+      return new Uint8Array(buf);
+    };
+
+    const state = new F1SessionState();
+    state.ingestPacket(makeSessionPacket(2026, 1, 7, 1000));
+    state.ingestPacket(makeCarStatusPacket(2026, 1));
+    state.ingestPacket(makeCarDamagePacket(2026, 1));
+    state.ingestPacket(makeSetupPacket(1));
+    state.ingestPacket(makeMotionPacket(2026, 1, [0, 0, 0], [50, 0, 0], [2.4, -3.6, 1.0]));
+    state.ingestPacket(makeLapDataPacket(2026, 1, 1, 100, 12000));
+
+    const emitted = state.ingestPacket(
+      makeCarTelemetryPacket(2026, 1, { speedKph: 180, throttle: 0, brake: 0.9, steer: 0.2, gear: 4, rpm: 10000 })
+    );
+    expect(emitted.row).not.toBeNull();
+    const vals = emitted.row!.split("\t");
+    expect(vals).toHaveLength(F1_SRT_COLUMNS.length);
+
+    // gforce_X is longitudinal, gforce_Y is lateral
+    expect(Number(vals[colIdx("gforce_X")])).toBeCloseTo(-3.6, 2);
+    expect(Number(vals[colIdx("gforce_Y")])).toBeCloseTo(2.4, 2);
+
+    // 0..1 scaling
+    expect(Number(vals[colIdx("front_brake_bias")])).toBeCloseTo(0.56, 3);
+    expect(Number(vals[colIdx("front_left_wing_damage")])).toBeCloseTo(0.05, 3);
+    expect(Number(vals[colIdx("diff_onThrottle_setup")])).toBeCloseTo(0.65, 3);
+    expect(Number(vals[colIdx("brake_press_setup")])).toBeCloseTo(0.98, 3);
+    expect(Number(vals[colIdx("brake_bias_setup")])).toBeCloseTo(0.56, 3);
+    expect(Number(vals[colIdx("brake_engine_setup")])).toBeCloseTo(0.7, 3);
+
+    // gridPosition 5 -> 4 in SRT -> P5 in srtParser
+    expect(Number(vals[colIdx("startGridPosition")])).toBe(4);
+    const { payload } = await parseTelemetryFile({
+      file: new File([`${F1_SRT_COLUMNS.join("\t")}\n${emitted.row}\n`], "F12026-1766795534001.csv", {
+        type: "text/csv",
+      }),
+    });
+    expect(payload.constant_groups?.["Session & Rules"]?.["Start Grid Position"]).toBe("P5");
+    expect(payload.setup["On-Throttle Diff"]).toBe("65%");
+    expect(payload.setup["Front Brake Bias"]).toBe("56%");
+
+    // gridPosition 0 -> -1 -> omitted
+    const lap0Grid = makeLapDataPacket(2026, 2, 1, 120, 13000);
+    new DataView(lap0Grid.buffer).setUint8(F1_HEADER_BYTES + 43, 0);
+    state.ingestPacket(lap0Grid);
+    const row0 = state.ingestPacket(
+      makeCarTelemetryPacket(2026, 2, { speedKph: 185, throttle: 1, brake: 0, steer: 0, gear: 5, rpm: 10500 })
+    );
+    expect(Number(row0.row!.split("\t")[colIdx("startGridPosition")])).toBe(-1);
+    const parsed0 = await parseTelemetryFile({
+      file: new File([`${F1_SRT_COLUMNS.join("\t")}\n${row0.row}\n`], "F12026-1766795534002.csv", {
+        type: "text/csv",
+      }),
+    });
+    expect(parsed0.payload.constant_groups?.["Session & Rules"]?.["Start Grid Position"]).toBeUndefined();
+  });
+
+  it("filters paused/spectating/retired/garage frames, resets on sessionUID change, and guards S/F desync", () => {
+    const colIdx = (name: string) => F1_SRT_COLUMNS.indexOf(name);
+    const state = new F1SessionState();
+
+    const pausedSess = makeSessionPacket(2026, 1, 7, 1000);
+    new DataView(pausedSess.buffer).setUint8(F1_HEADER_BYTES + 14, 1); // gamePaused
+    state.ingestPacket(pausedSess);
+    state.ingestPacket(makeLapDataPacket(2026, 1, 1, 50, 5000));
+    expect(
+      state.ingestPacket(
+        makeCarTelemetryPacket(2026, 1, { speedKph: 100, throttle: 0.5, brake: 0, steer: 0, gear: 3, rpm: 8000 })
+      ).row
+    ).toBeNull();
+
+    // Unpause, test spectating
+    const specSess = makeSessionPacket(2026, 2, 7, 1000);
+    new DataView(specSess.buffer).setUint8(F1_HEADER_BYTES + 15, 1); // isSpectating
+    state.ingestPacket(specSess);
+    expect(
+      state.ingestPacket(
+        makeCarTelemetryPacket(2026, 2, { speedKph: 100, throttle: 0.5, brake: 0, steer: 0, gear: 3, rpm: 8000 })
+      ).row
+    ).toBeNull();
+
+    // Live session, test retired (resultStatus = 5) and parked garage (driverStatus=0, t=0, spd=0, rpm=0)
+    state.ingestPacket(makeSessionPacket(2026, 3, 7, 1000));
+    const retLap = makeLapDataPacket(2026, 3, 1, 0, 0);
+    new DataView(retLap.buffer).setUint8(F1_HEADER_BYTES + 45, 5);
+    state.ingestPacket(retLap);
+    expect(
+      state.ingestPacket(
+        makeCarTelemetryPacket(2026, 3, { speedKph: 0, throttle: 0, brake: 0, steer: 0, gear: 0, rpm: 0 })
+      ).row
+    ).toBeNull();
+
+    const garageLap = makeLapDataPacket(2026, 4, 1, 0, 0);
+    new DataView(garageLap.buffer).setUint8(F1_HEADER_BYTES + 44, 0);
+    new DataView(garageLap.buffer).setUint8(F1_HEADER_BYTES + 45, 2);
+    state.ingestPacket(garageLap);
+    expect(
+      state.ingestPacket(
+        makeCarTelemetryPacket(2026, 4, { speedKph: 0, throttle: 0, brake: 0, steer: 0, gear: 0, rpm: 0 })
+      ).row
+    ).toBeNull();
+
+    // Normal live lap + S/F timer reset desync (before counter flips) + lastLapTimeInMS
+    const liveLap1 = makeLapDataPacket(2026, 5, 1, 950, 88500);
+    new DataView(liveLap1.buffer).setUint8(F1_HEADER_BYTES + 44, 4); // on track
+    new DataView(liveLap1.buffer).setUint8(F1_HEADER_BYTES + 45, 2); // active
+    state.ingestPacket(liveLap1);
+    const rEnd = state.ingestPacket(
+      makeCarTelemetryPacket(2026, 5, { speedKph: 260, throttle: 1, brake: 0, steer: 0, gear: 7, rpm: 11500 })
+    );
+    expect(Number(rEnd.row!.split("\t")[colIdx("lap_number")])).toBe(0);
+
+    const earlyResetLap = makeLapDataPacket(2026, 6, 1, 5, 12);
+    new DataView(earlyResetLap.buffer).setUint32(F1_HEADER_BYTES + 0, 88512, true); // lastLapTimeInMS
+    new DataView(earlyResetLap.buffer).setUint8(F1_HEADER_BYTES + 44, 4);
+    new DataView(earlyResetLap.buffer).setUint8(F1_HEADER_BYTES + 45, 2);
+    state.ingestPacket(earlyResetLap);
+    const rReset = state.ingestPacket(
+      makeCarTelemetryPacket(2026, 6, { speedKph: 265, throttle: 1, brake: 0, steer: 0, gear: 7, rpm: 11600 })
+    );
+    expect(Number(rReset.row!.split("\t")[colIdx("lap_number")])).toBe(1);
+    expect(Number(rReset.row!.split("\t")[colIdx("last_lap_time")])).toBeCloseTo(88.512, 3);
+
+    // sessionUID change clears cached motion/session/lap/setup/status/damage
+    const newUidTel = makeCarTelemetryPacket(2026, 1, {
+      speedKph: 150,
+      throttle: 0.5,
+      brake: 0,
+      steer: 0,
+      gear: 4,
+      rpm: 9000,
+    });
+    new DataView(newUidTel.buffer).setBigUint64(7, 999999n, true);
+    const afterUid = state.ingestPacket(newUidTel);
+    expect(afterUid.row).toBeNull();
+    expect(state.session).toBeNull();
+    expect(state.lap).toBeNull();
+  });
 });

@@ -301,6 +301,12 @@ export async function scanFolderForSync(
         discovered.push({ bundle, priority: 1 });
       } else if (isAccMissingSessionRules(p.handle.name, existing)) {
         discovered.push({ bundle, priority: 1 });
+      } else if (
+        existing.track_length_m !== undefined &&
+        existing.track_length_m <= 0 &&
+        (existing.total_lap_count ?? 0) > 0
+      ) {
+        discovered.push({ bundle, priority: 1 });
       } else if (existing.trace_resolution !== "60hz") {
         discovered.push({ bundle, priority: 2 });
       } else {

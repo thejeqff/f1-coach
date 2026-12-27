@@ -404,6 +404,7 @@ export interface KnownTelemetryFile {
   trace_resolution: TraceResolution;
   source_file_size: number;
   total_lap_count: number;
+  track_length_m?: number;
   companion_count?: number;
   has_capabilities?: boolean;
   has_session_rules?: boolean;

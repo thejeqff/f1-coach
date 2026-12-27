@@ -292,14 +292,22 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
     let bestTime = Infinity;
     let bestIdx = -1;
 
-    attempts.forEach((rows, idx) => {
-      if (rows.length < 5) return;
+    attempts.forEach((rawRows, idx) => {
+      if (rawRows.length < 5) return;
+      let maxT = rawRows.reduce((m, r) => (r.t > m ? r.t : m), 0);
+      const rows = [...rawRows];
+      let trimmed = 0;
+      while (rows.length > 5 && trimmed < 3 && maxT > 10 && rows[rows.length - 1].t < maxT - 5) {
+        rows.pop();
+        trimmed++;
+      }
+      maxT = rows.reduce((m, r) => (r.t > m ? r.t : m), 0);
       const runNumber = idx + 1;
       const maxD = rows.reduce((m, r) => (r.d > m ? r.d : m), 0);
       const refLen = stageLengthHint > 100 ? stageLengthHint : maxD;
       const coveragePct = refLen > 0 ? round1(Math.min(100, (maxD / refLen) * 100)) : 100;
       const isPartial = refLen > 500 && coveragePct < 90;
-      const lapTimeS = round3(Math.max(0, rows[rows.length - 1].t - rows[0].t));
+      const lapTimeS = round3(Math.max(0, maxT - rows[0].t));
       const isValid = !isPartial && lapTimeS > 5;
 
       const full = createEmptyFullLapTrace(runNumber, sampleRateHz, caps);

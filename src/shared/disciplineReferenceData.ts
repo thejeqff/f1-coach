@@ -281,6 +281,9 @@ const TRACK_ALIASES: Record<string, string> = {
   mount_panorama: "Bathurst",
   "mount panorama": "Bathurst",
   bathurst: "Bathurst",
+  nurburgring_24h: "Nurburgring 24h",
+  "nurburgring 24h": "Nurburgring 24h",
+  "nürburgring 24h": "Nurburgring 24h",
   nurburgring: "Nurburgring",
   nürburgring: "Nurburgring",
   misano: "Misano",
@@ -311,6 +314,34 @@ const TRACK_ALIASES: Record<string, string> = {
   indianapolis: "Indianapolis",
 };
 
+export const KNOWN_TRACK_LENGTHS_M: Record<string, number> = {
+  Misano: 4226,
+  Monza: 5793,
+  Spa: 7004,
+  Imola: 4909,
+  Silverstone: 5891,
+  "Brands Hatch": 3916,
+  Bathurst: 6213,
+  Nurburgring: 5148,
+  "Nurburgring 24h": 25378,
+  Zolder: 4011,
+  "Laguna Seca": 3602,
+  "Watkins Glen": 5472,
+  Kyalami: 4522,
+  Donington: 4020,
+  "Paul Ricard": 5770,
+  Valencia: 4005,
+  Barcelona: 4655,
+  Budapest: 4381,
+  Suzuka: 5807,
+  Zandvoort: 4259,
+  Snetterton: 4779,
+  "Oulton Park": 4307,
+  Austin: 5513,
+  Indianapolis: 3925,
+  Spielberg: 4318,
+};
+
 export function normalizeTrackName(raw: string, _sim?: string): string {
   const cleaned = (raw || "").trim();
   if (!cleaned) return "Unknown Track";
@@ -339,6 +370,15 @@ export function getAnyTrackReference(trackName: string): TrackReference | null {
     }
   }
   return null;
+}
+
+export function getKnownTrackLengthM(trackName: string): number {
+  if (!trackName) return 0;
+  const canonical = normalizeTrackName(trackName);
+  if (KNOWN_TRACK_LENGTHS_M[canonical]) return KNOWN_TRACK_LENGTHS_M[canonical];
+  if (KNOWN_TRACK_LENGTHS_M[trackName]) return KNOWN_TRACK_LENGTHS_M[trackName];
+  const ref = getAnyTrackReference(canonical);
+  return ref?.length_m ?? 0;
 }
 
 export const ACC_CAR_MAP: Record<string, { name: string; carClass: string }> = {

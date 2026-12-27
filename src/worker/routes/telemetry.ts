@@ -153,7 +153,7 @@ telemetryRoutes.get("/filenames", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT id, filename, sim, game_display_name, session_reason,
             capabilities_json, constant_groups_json, session_confidence,
-            trace_resolution, source_file_size, total_lap_count
+            trace_resolution, source_file_size, total_lap_count, track_length_m
      FROM sessions`
   ).all<{
     id: string;
@@ -167,6 +167,7 @@ telemetryRoutes.get("/filenames", async (c) => {
     trace_resolution?: string;
     source_file_size?: number;
     total_lap_count?: number;
+    track_length_m?: number;
   }>();
 
   const files: KnownTelemetryFile[] = results.map((r) => {
@@ -189,6 +190,7 @@ telemetryRoutes.get("/filenames", async (c) => {
       trace_resolution: normalizeResolution(r.trace_resolution),
       source_file_size: Number(r.source_file_size || 0),
       total_lap_count: Number(r.total_lap_count || 0),
+      track_length_m: Number(r.track_length_m || 0),
       has_capabilities: hasCapabilities,
       has_session_rules: hasSessionRules,
       ...(isMotec ? { companion_count: hasLdx ? 1 : 0 } : {}),
@@ -403,6 +405,7 @@ telemetryRoutes.post("/", async (c) => {
   const existing = await c.env.DB.prepare(
     `SELECT id, filename, sim, game_display_name, capabilities_json, constant_groups_json,
             trace_resolution, source_file_size, total_lap_count,
+            track_length_m, valid_lap_count, best_lap_s,
             user_notes, session_confidence, session_reason, session_type, game_mode_label,
             track_city, car_id, regulation_year, discipline, car_class,
             session_format, surface_type, r2_trace_key
@@ -424,7 +427,17 @@ telemetryRoutes.post("/", async (c) => {
     const existingRes = normalizeResolution(existing.trace_resolution);
     const existingSize = Number(existing.source_file_size || 0);
     const existingLaps = Number(existing.total_lap_count || 0);
+    const existingTrackLen = Number(existing.track_length_m || 0);
+    const existingValidLaps = Number(existing.valid_lap_count || 0);
+    const existingBestLap =
+      existing.best_lap_s !== null && existing.best_lap_s !== undefined
+        ? Number(existing.best_lap_s)
+        : null;
     const gainedLaps = payload.total_lap_count > existingLaps;
+    const gainedTrackLength = existingTrackLen <= 0 && Number(payload.track_length_m || 0) > 0;
+    const gainedValidLaps = existingValidLaps === 0 && Number(payload.valid_lap_count || 0) > 0;
+    const gainedBestLap =
+      existingBestLap === null && payload.best_lap_s !== null && payload.best_lap_s !== undefined;
     const fileGrew = incomingFileSize > 0 && incomingFileSize > existingSize;
     const gainedLdx =
       String(existing.session_reason || "").includes("(no .ldx)") &&
@@ -454,6 +467,9 @@ telemetryRoutes.post("/", async (c) => {
     const needsUpgrade =
       existingRes !== "60hz" ||
       gainedLaps ||
+      gainedTrackLength ||
+      gainedValidLaps ||
+      gainedBestLap ||
       fileGrew ||
       gainedLdx ||
       simChanged ||

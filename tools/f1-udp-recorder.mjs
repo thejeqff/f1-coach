@@ -126,14 +126,15 @@ export const F1_SRT_COLUMNS = [
   "lap_number",
   "lap_distance",
   "lap_time",
+  "last_lap_time",
   "lap_time_invalid",
-  "pitStatus",
+  "pit_status",
   "numPitStops",
   "pitLaneTimerActive",
   "pitLaneTime",
-  "pitStopTimer",
+  "pitStopTime",
   "warnings",
-  "cornerCuttingWarnings",
+  "corner_cut_warnings",
   "penalties",
   "race_position",
   "startGridPosition",
@@ -159,8 +160,8 @@ export const F1_SRT_COLUMNS = [
   "ers_store",
   "ers_deployMode",
   "fuel",
-  "brake_bias",
-  "fia_flag",
+  "front_brake_bias",
+  "flags_status",
   "wheel_slip_ratio_0",
   "wheel_slip_ratio_1",
   "wheel_slip_ratio_2",
@@ -319,7 +320,9 @@ export function decodeSessionPacket(buf, header) {
   const sessionType = view.getUint8(base + 6);
   const trackId = view.getInt8(base + 7);
   const formula = view.getUint8(base + 8);
-  // Skip timeLeft(2), duration(2), pitSpeedLimit(1), gamePaused(1), isSpectating(1), spectatorCarIdx(1), sliPro(1) = 9
+  // timeLeft(2) at 9, duration(2) at 11, pitSpeedLimit(1) at 13, gamePaused(1) at 14, isSpectating(1) at 15, spectatorCarIdx(1) at 16, sliPro(1) at 17
+  const gamePaused = view.getUint8(base + 14);
+  const isSpectating = view.getUint8(base + 15);
   // numMarshalZones(1) at base+18, marshalZones[21] * 5 bytes = 105 bytes -> base+124
   const safetyCarStatus = view.getUint8(base + 124);
   // networkGame(1) at 125, numWeatherForecastSamples(1) at 126, weatherForecastSamples[64] * 8 bytes = 512 bytes -> 639
@@ -359,6 +362,8 @@ export function decodeSessionPacket(buf, header) {
     trackId,
     trackName: F1_TRACK_ID_TO_NAME[trackId] ?? `Track ${trackId}`,
     formula,
+    gamePaused,
+    isSpectating,
     safetyCarStatus,
     pitIdealLap,
     pitLatestLap,
@@ -392,6 +397,7 @@ export function decodeLapDataPacket(buf, header) {
   const base = F1_HEADER_BYTES + idx * stride;
   if (view.byteLength < base + stride) return null;
 
+  const lastLapTimeInMS = view.getUint32(base + 0, true);
   const currentLapTimeInMS = view.getUint32(base + 4, true);
   const lapDistance = view.getFloat32(base + 20, true);
   const totalDistance = view.getFloat32(base + 24, true);
@@ -412,6 +418,7 @@ export function decodeLapDataPacket(buf, header) {
   const pitStopTimerInMS = view.getUint16(base + 49, true);
 
   return {
+    lastLapTimeInMS,
     currentLapTimeInMS,
     lapDistance,
     totalDistance,
@@ -680,6 +687,10 @@ function fmt(n, digits = 4) {
  */
 export class F1SessionState {
   constructor() {
+    this.reset();
+  }
+
+  reset() {
     this.sessionUID = "";
     this.packetFormat = 2026;
     this.motion = null;
@@ -692,6 +703,10 @@ export class F1SessionState {
     this.motionEx = null;
     this.telemetry2 = null;
     this.lastFrameId = -1;
+    this.prevLapNum = -1;
+    this.prevLapMs = -1;
+    this.pendingSfCatchup = false;
+    this.lapShift = 0;
   }
 
   /**
@@ -700,11 +715,11 @@ export class F1SessionState {
    */
   ingestPacket(buf) {
     const header = decodePacketHeader(buf);
-    this.packetFormat = header.packetFormat;
     if (header.sessionUID && header.sessionUID !== this.sessionUID) {
+      this.reset();
       this.sessionUID = header.sessionUID;
-      this.lastFrameId = -1;
     }
+    this.packetFormat = header.packetFormat;
 
     switch (header.packetId) {
       case F1_PACKET_ID.MOTION:
@@ -747,12 +762,76 @@ export class F1SessionState {
       header.frameIdentifier !== this.lastFrameId
     ) {
       this.lastFrameId = header.frameIdentifier;
-      return { header, row: this.formatSrtRow() };
+
+      // Filter paused, spectating, retired/finished, and parked garage frames
+      if (this.session?.gamePaused === 1 || this.session?.isSpectating === 1) {
+        return { header, row: null };
+      }
+      if ((this.lap.resultStatus ?? 0) >= 4) {
+        return { header, row: null };
+      }
+      if (
+        (this.lap.driverStatus ?? 0) === 0 &&
+        (this.lap.currentLapTimeInMS ?? 0) === 0 &&
+        (this.telemetry.speedKph ?? 0) < 1 &&
+        (this.telemetry.engineRPM ?? 0) === 0
+      ) {
+        return { header, row: null };
+      }
+
+      const rawLapNum = Math.max(0, (this.lap.currentLapNum ?? 1) - 1);
+      const lapMs = this.lap.currentLapTimeInMS ?? 0;
+      let emittedLap = rawLapNum + this.lapShift;
+      if (this.prevLapNum < 0) {
+        this.prevLapNum = rawLapNum;
+        this.prevLapMs = lapMs;
+      } else if (rawLapNum > this.prevLapNum) {
+        if (this.pendingSfCatchup) {
+          this.pendingSfCatchup = false;
+          this.prevLapNum = rawLapNum;
+          this.prevLapMs = lapMs;
+          emittedLap = rawLapNum + this.lapShift;
+        } else if (this.prevLapMs > 10000 && lapMs >= this.prevLapMs - 500 && lapMs > 10000) {
+          // Lap counter flipped while lap time is still stale from the previous lap
+          emittedLap = this.prevLapNum + this.lapShift;
+          this.prevLapMs = Math.max(this.prevLapMs, lapMs);
+        } else {
+          this.prevLapNum = rawLapNum;
+          this.prevLapMs = lapMs;
+          emittedLap = rawLapNum + this.lapShift;
+        }
+      } else if (rawLapNum === this.prevLapNum) {
+        if (!this.pendingSfCatchup && this.prevLapMs > 15000 && lapMs < 3000) {
+          // Lap time reset 1-2 frames before lap counter flipped
+          this.pendingSfCatchup = true;
+          emittedLap = rawLapNum + this.lapShift + 1;
+          this.prevLapMs = lapMs;
+        } else if (this.pendingSfCatchup) {
+          if (lapMs > 5000) {
+            this.lapShift += 1;
+            this.pendingSfCatchup = false;
+            emittedLap = rawLapNum + this.lapShift;
+          } else {
+            emittedLap = rawLapNum + this.lapShift + 1;
+          }
+          this.prevLapMs = lapMs;
+        } else {
+          this.prevLapMs = lapMs;
+        }
+      } else {
+        this.pendingSfCatchup = false;
+        this.lapShift = 0;
+        this.prevLapNum = rawLapNum;
+        this.prevLapMs = lapMs;
+        emittedLap = rawLapNum;
+      }
+
+      return { header, row: this.formatSrtRow(emittedLap) };
     }
     return { header, row: null };
   }
 
-  formatSrtRow() {
+  formatSrtRow(emittedLap = Math.max(0, (this.lap?.currentLapNum ?? 1) - 1)) {
     const s = this.session;
     const m = this.motion;
     const l = this.lap;
@@ -801,9 +880,10 @@ export class F1SessionState {
       st?.antiLockBrakes ?? s?.absAssist ?? 0,
       st?.tractionControl ?? s?.tractionCtrlAssist ?? 0,
       s?.racingLineAssist ?? 0,
-      Math.max(0, (l?.currentLapNum ?? 1) - 1), // SRT lap_number is 0-based
+      emittedLap, // SRT lap_number is 0-based
       fmt(l?.lapDistance ?? 0, 2),
       fmt((l?.currentLapTimeInMS ?? 0) / 1000, 4),
+      fmt((l?.lastLapTimeInMS ?? 0) / 1000, 4),
       l?.currentLapInvalid ?? 0,
       l?.pitStatus ?? 0,
       l?.numPitStops ?? 0,
@@ -814,12 +894,12 @@ export class F1SessionState {
       l?.cornerCuttingWarnings ?? 0,
       l?.penalties ?? 0,
       l?.carPosition ?? 0,
-      l?.gridPosition ?? 0,
+      l?.gridPosition > 0 ? l.gridPosition - 1 : -1,
       fmt(vx, 3),
       fmt(vy, 3),
       fmt(vz, 3),
-      fmt(m?.gForceLateral ?? 0, 3),
       fmt(m?.gForceLongitudinal ?? 0, 3),
+      fmt(m?.gForceLateral ?? 0, 3),
       fmt(m?.gForceVertical ?? 0, 3),
       fmt(m?.worldPosX ?? 0, 3),
       fmt(m?.worldPosZ ?? 0, 3), // horizontal X/Z map coordinates for srtParser
@@ -837,7 +917,7 @@ export class F1SessionState {
       fmt(st?.ersStoreEnergy ?? 0, 1),
       st?.ersDeployMode ?? 0,
       fmt(st?.fuelInTank ?? 0, 2),
-      st?.frontBrakeBias ?? 0,
+      fmt((st?.frontBrakeBias ?? 0) / 100, 4),
       st?.vehicleFiaFlags ?? 0,
       fmt(slip[0], 4),
       fmt(slip[1], 4),
@@ -857,26 +937,26 @@ export class F1SessionState {
       terrain[1],
       terrain[2],
       terrain[3],
-      d?.frontLeftWingDamage ?? 0,
-      d?.frontRightWingDamage ?? 0,
-      d?.rearWingDamage ?? 0,
-      d?.floorDamage ?? 0,
-      d?.diffuserDamage ?? 0,
-      d?.sidepodDamage ?? 0,
-      d?.drsFault ?? 0,
-      d?.ersFault ?? 0,
-      d?.gearBoxDamage ?? 0,
-      d?.engineDamage ?? 0,
-      d?.iceWear ?? 0,
-      d?.mgukWear ?? 0,
-      d?.mguhWear ?? 0,
-      d?.esWear ?? 0,
-      d?.ceWear ?? 0,
-      d?.tcWear ?? 0,
+      fmt((d?.frontLeftWingDamage ?? 0) / 100, 3),
+      fmt((d?.frontRightWingDamage ?? 0) / 100, 3),
+      fmt((d?.rearWingDamage ?? 0) / 100, 3),
+      fmt((d?.floorDamage ?? 0) / 100, 3),
+      fmt((d?.diffuserDamage ?? 0) / 100, 3),
+      fmt((d?.sidepodDamage ?? 0) / 100, 3),
+      fmt((d?.drsFault ?? 0) / 100, 3),
+      fmt((d?.ersFault ?? 0) / 100, 3),
+      fmt((d?.gearBoxDamage ?? 0) / 100, 3),
+      fmt((d?.engineDamage ?? 0) / 100, 3),
+      fmt((d?.iceWear ?? 0) / 100, 3),
+      fmt((d?.mgukWear ?? 0) / 100, 3),
+      fmt((d?.mguhWear ?? 0) / 100, 3),
+      fmt((d?.esWear ?? 0) / 100, 3),
+      fmt((d?.ceWear ?? 0) / 100, 3),
+      fmt((d?.tcWear ?? 0) / 100, 3),
       su?.frontWing ?? 0,
       su?.rearWing ?? 0,
-      su?.onThrottle ?? 0,
-      su?.offThrottle ?? 0,
+      fmt((su?.onThrottle ?? 0) / 100, 4),
+      fmt((su?.offThrottle ?? 0) / 100, 4),
       fmt((su?.frontCamber ?? 0) * DEG_TO_RAD, 5),
       fmt((su?.rearCamber ?? 0) * DEG_TO_RAD, 5),
       fmt((su?.frontToe ?? 0) * DEG_TO_RAD, 5),
@@ -887,9 +967,9 @@ export class F1SessionState {
       su?.rearAntiRollBar ?? 0,
       su?.frontSuspensionHeight ?? 0,
       su?.rearSuspensionHeight ?? 0,
-      su?.brakePressure ?? 0,
-      su?.brakeBias ?? 0,
-      su?.engineBraking ?? 0,
+      fmt((su?.brakePressure ?? 0) / 100, 4),
+      fmt((su?.brakeBias ?? 0) / 100, 4),
+      fmt((su?.engineBraking ?? 0) / 100, 4),
       fmt((su?.frontLeftTyrePressure ?? 0) * PSI_TO_PA, 1),
       fmt((su?.rearLeftTyrePressure ?? 0) * PSI_TO_PA, 1),
       fmt(su?.fuelLoad ?? 0, 2),
@@ -940,8 +1020,15 @@ export function createF1RecorderController(opts) {
   let lastSavedFile = "";
   let lastError = "";
 
-  const closeSession = (reason) => {
-    if (!stream) return;
+  const closeSession = (reason, { resetState = true } = {}) => {
+    const prevGame = activeGame;
+    if (!stream) {
+      if (resetState) {
+        if (prevGame === "acc") accState.reset();
+        else if (prevGame === "f1") state.reset();
+      }
+      return;
+    }
     const s = stream;
     const tPath = tmpPath;
     const fPath = finalPath;
@@ -954,6 +1041,10 @@ export function createF1RecorderController(opts) {
     activeSessionUID = "";
     activeGame = "";
     rows = 0;
+    if (resetState) {
+      if (prevGame === "acc") accState.reset();
+      else if (prevGame === "f1") state.reset();
+    }
     s.end(() => {
       if (count >= 120) {
         fs.renameSync(tPath, fPath);
@@ -1006,8 +1097,10 @@ export function createF1RecorderController(opts) {
         closeSession("switched to ACC stream");
       }
       const result = accState.ingestPacket(pkt);
-      if (result.sessionChanged && stream) {
-        closeSession(result.reason || "ACC session changed");
+      if (result.sessionEnded && stream) {
+        closeSession(result.reason || "ACC session ended", { resetState: true });
+      } else if (result.sessionChanged && stream) {
+        closeSession(result.reason || "ACC session changed", { resetState: false });
       }
       if (result.row) {
         if (!stream) openAccSession(result);
@@ -1037,7 +1130,7 @@ export function createF1RecorderController(opts) {
         }
       }
       if (stream && activeSessionUID && header.sessionUID !== activeSessionUID) {
-        closeSession("sessionUID changed");
+        closeSession("sessionUID changed", { resetState: false });
       }
       result = state.ingestPacket(msg);
     } catch {

@@ -299,6 +299,39 @@ def _find_player_coords(g: SPageFileGraphic) -> tuple[float, float, float]:
     return (round(float(c0[0]), 3), round(float(c0[1]), 3), round(float(c0[2]), 3))
 
 
+def is_zero_car_dump(p: SPageFilePhysics) -> bool:
+    """Detect zeroed/unloaded car physics frames emitted around garage/pause transitions."""
+    return (
+        int(p.rpms) <= 0
+        and float(p.speedKmh) < 0.5
+        and int(p.gear) == 0
+        and float(p.gas) < 0.01
+        and float(p.brake) < 0.01
+        and max(float(t) for t in p.tyreCoreTemperature) <= 0.5
+    )
+
+
+def is_live_driving_frame(p: SPageFilePhysics, g: SPageFileGraphic) -> bool:
+    """Return True only when ACC is live on track with initialized non-garage telemetry."""
+    return (
+        int(g.status) == 2
+        and int(g.isSetupMenuVisible) == 0
+        and int(p.packetId) > 0
+        and int(g.packetId) > 0
+        and not is_zero_car_dump(p)
+    )
+
+
+def build_session_end_packet() -> Dict[str, Any]:
+    """Emit a lightweight ACC_OFF notification so the recorder closes the session promptly."""
+    return {
+        "proto": PROTO_TAG,
+        "v": PROTO_VERSION,
+        "ts": int(time.time() * 1000),
+        "status": 0,
+    }
+
+
 def build_packet(
     p: SPageFilePhysics, g: SPageFileGraphic, s: SPageFileStatic
 ) -> Dict[str, Any]:
@@ -310,6 +343,7 @@ def build_packet(
         "ts": int(time.time() * 1000),
         "pkt": int(p.packetId),
         "status": int(g.status),
+        "setupMenu": int(g.isSetupMenuVisible),
         "session": int(g.session),
         "sessionIdx": int(g.sessionIndex),
         "car": _clean_str(s.carModel),
@@ -324,7 +358,9 @@ def build_packet(
         "aidBlip": int(s.aidAutoBlip),
         "lap": int(g.completedLaps),
         "lapDistN": round(float(g.normalizedCarPosition), 5),
+        "distTraveled": round(float(g.distanceTraveled), 2),
         "lapMs": int(g.iCurrentTime),
+        "lastLapMs": int(g.iLastTime),
         "valid": int(g.isValidLap),
         "pos": int(g.position),
         "flag": int(g.flag),
@@ -335,9 +371,11 @@ def build_packet(
         "mandPit": int(g.mandatoryPitDone),
         "missPit": int(g.missingMandatoryPits),
         "ai": int(p.isAIControlled),
+        "engOn": int(p.isEngineRunning),
         "tTemp": round(float(p.roadTemp), 1),
         "aTemp": round(float(p.airTemp), 1),
         "rain": int(g.rainIntensity),
+        "rainTyres": int(g.rainTyres),
         "grip": int(g.trackGripStatus),
         "thr": round(float(p.gas), 4),
         "brk": round(float(p.brake), 4),
@@ -361,6 +399,8 @@ def build_packet(
         "tSet": int(g.currentTyreSet),
         "fuel": round(float(p.fuel), 3),
         "kerb": round(float(p.kerbVibration), 3),
+        "turbo": round(float(p.turboBoost), 3),
+        "wTemp": round(float(p.waterTemp), 1),
         "autoSh": int(p.autoShifterOn),
         "tP": _round_list(p.wheelsPressure, 2),
         "tT": _round_list(p.tyreCoreTemperature, 1),
@@ -486,6 +526,8 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
     sent = 0
     last_log = 0.0
     was_live = False
+    in_garage_menu = False
+    last_status = -1
 
     try:
         while True:
@@ -512,16 +554,46 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
                         pass
                 maps = None
                 was_live = False
+                in_garage_menu = False
+                last_pkt = -1
+                last_status = -1
                 time.sleep(1.0)
                 continue
 
+            status = int(g.status)
             # ACC_STATUS: 0=OFF, 1=REPLAY, 2=LIVE, 3=PAUSE
-            if int(g.status) != 2:
+            if status != 2:
                 if was_live:
-                    print("[paused] Left live driving state; waiting...")
+                    if status == 0:
+                        end_pkt = build_session_end_packet()
+                        end_encoded = json.dumps(end_pkt, separators=(",", ":")).encode("utf-8")
+                        if not print_once:
+                            sock.sendto(end_encoded, (host, port))
+                        print("[session-end] ACC session exited (ACC_OFF); notified recorder.")
+                    else:
+                        print(f"[paused] Left live driving state (status={status}); waiting...")
                     was_live = False
+                in_garage_menu = False
+                last_pkt = -1
+                last_status = status
                 time.sleep(0.1)
                 continue
+
+            if not is_live_driving_frame(p, g):
+                if not in_garage_menu:
+                    reason = "setup/garage menu open" if int(g.isSetupMenuVisible) != 0 else "car idle/uninitialized"
+                    print(f"[garage] Skipping non-driving frame ({reason}); waiting...")
+                    in_garage_menu = True
+                last_pkt = -1
+                last_status = status
+                elapsed = time.monotonic() - t0
+                sleep_for = interval - elapsed
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                continue
+
+            in_garage_menu = False
+            last_status = status
 
             if not was_live:
                 was_live = True

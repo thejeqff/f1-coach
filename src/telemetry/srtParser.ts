@@ -418,6 +418,8 @@ class ModeCounter {
 
 interface RawLapAcc {
   lapNum: number;
+  rowCount: number;
+  lastLapTimeHint: number;
   maxTime: number;
   minDist: number;
   maxDist: number;
@@ -580,8 +582,27 @@ export class F1SrtAdapter implements TelemetryAdapter {
     let prevOvertake = 0;
     const lastDamagePct = new Map<string, number>();
 
+    const COL_FALLBACKS: Record<string, string[]> = {
+      pit_status: ["pitStatus"],
+      pitStopTime: ["pitStopTimer"],
+      corner_cut_warnings: ["cornerCuttingWarnings"],
+      flags_status: ["fia_flag"],
+      front_brake_bias: ["brake_bias"],
+    };
+    const normalizePct = (v: number): number => (v <= 1.05 ? v * 100 : v);
     const getVal = (parts: string[], name: string): string => {
-      const idx = colIdx[name];
+      let idx = colIdx[name];
+      if (idx === undefined) {
+        const alts = COL_FALLBACKS[name];
+        if (alts) {
+          for (const alt of alts) {
+            if (colIdx[alt] !== undefined) {
+              idx = colIdx[alt];
+              break;
+            }
+          }
+        }
+      }
       return idx !== undefined && idx < parts.length ? parts[idx] : "";
     };
     const getNum = (parts: string[], name: string, fallback = 0): number => {
@@ -677,6 +698,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       const lapDist = getNum(parts, "lap_distance", 0);
       const lapTime = getNum(parts, "lap_time", 0);
+      const lastLapTime = getNum(parts, "last_lap_time", getNum(parts, "lastLapTime", 0));
       const lapInvalid = getNum(parts, "lap_time_invalid", 0) > 0;
 
       const vx = getNum(parts, "velocity_X", 0);
@@ -743,6 +765,8 @@ export class F1SrtAdapter implements TelemetryAdapter {
       if (!acc) {
         acc = {
           lapNum,
+          rowCount: 0,
+          lastLapTimeHint: 0,
           maxTime: lapTime,
           minDist: lapDist,
           maxDist: lapDist,
@@ -767,6 +791,35 @@ export class F1SrtAdapter implements TelemetryAdapter {
         };
         lapsMap.set(lapNum, acc);
       }
+
+      if (acc.maxTime > 10 && lapTime < 3) {
+        if (acc.rowCount <= 5 && acc.maxTime > 15) {
+          // Leading stale pre-reset frames from previous lap: reset accumulator for this lap
+          acc.maxTime = lapTime;
+          acc.minDist = lapDist;
+          acc.maxDist = lapDist;
+          acc.isValid = !lapInvalid;
+          acc.fuelStart = fuel;
+          acc.maxSpeed = speedKph;
+          acc.tempSum = 0;
+          acc.tempCount = 0;
+          acc.maxTemp = 0;
+          acc.lockupEvents = 0;
+          acc.wheelspinEvents = 0;
+          acc.lastLockupRow = -100;
+          acc.lastSpinRow = -100;
+          acc.rowCount = 0;
+          acc.rawPoints = [];
+          acc.full60 = createEmptyFullLap60Hz(lapNum);
+        } else {
+          // Trailing early timer-reset frame at end of lap: ignore
+          return;
+        }
+      }
+      if (acc.rowCount < 20 && lastLapTime > 0 && lastLapTime < 3600 && acc.lastLapTimeHint <= 0) {
+        acc.lastLapTimeHint = lastLapTime;
+      }
+      acc.rowCount++;
 
       if (lapTime > acc.maxTime) acc.maxTime = lapTime;
       if (lapDist < acc.minDist) acc.minDist = lapDist;
@@ -952,14 +1005,14 @@ export class F1SrtAdapter implements TelemetryAdapter {
       prevErsMode = ersMode;
 
       if (validRows > STARTUP_SYNC_WINDOW) {
-        const bb = getNum(parts, "front_brake_bias", 0) * 100;
+        const bb = normalizePct(getNum(parts, "front_brake_bias", 0));
         if (bb > 0) {
           if (prevBrakeBias !== null && Math.abs(bb - prevBrakeBias) >= 0.5) {
             pushEvent("SETUP", `Brake Bias adjusted: ${Math.round(prevBrakeBias)}% -> ${Math.round(bb)}%`);
           }
           prevBrakeBias = bb;
         }
-        const diffOn = getNum(parts, "diff_onThrottle_setup", 0) * 100;
+        const diffOn = normalizePct(getNum(parts, "diff_onThrottle_setup", 0));
         if (diffOn > 0) {
           if (prevDiffOn !== null && Math.abs(diffOn - prevDiffOn) >= 0.5) {
             pushEvent("SETUP", `On-Throttle Diff adjusted: ${Math.round(prevDiffOn)}% -> ${Math.round(diffOn)}%`);
@@ -988,7 +1041,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       // Damage spikes & pit-stop repairs
       for (const [col, label] of DAMAGE_WATCH) {
-        const pct = round1(getNum(parts, col, 0) * 100);
+        const pct = round1(normalizePct(getNum(parts, col, 0)));
         const prev = lastDamagePct.get(col);
         if (prev === undefined) {
           lastDamagePct.set(col, pct);
@@ -1124,7 +1177,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
         const num = Number(raw);
         if (!Number.isFinite(num)) continue;
         if (kind === "int") setup[label] = `${Math.round(num)}`;
-        else if (kind === "pct") setup[label] = `${Math.round(num * 100)}%`;
+        else if (kind === "pct") setup[label] = `${Math.round(normalizePct(num))}%`;
         else if (kind === "deg") setup[label] = `${(num * RAD_TO_DEG).toFixed(2)}°`;
         else if (kind === "psi") setup[label] = `${(num * PA_TO_PSI).toFixed(1)} PSI`;
         else if (kind === "kg") setup[label] = `${kgToLbs(num).toFixed(1)} lbs`;
@@ -1197,11 +1250,19 @@ export class F1SrtAdapter implements TelemetryAdapter {
       let bestLapS: number | null = null;
       let bestLapNum = -1;
 
-      for (const acc of lapsMap.values()) {
+      const accList = [...lapsMap.values()];
+      for (let accIdx = 0; accIdx < accList.length; accIdx++) {
+        const acc = accList[accIdx];
         const denomLen = Math.max(1, trackLengthM || acc.maxDist);
         const coveragePct = round1(Math.min(100, Math.max(0, ((acc.maxDist - acc.minDist) / denomLen) * 100)));
         const isPartial = coveragePct < 85;
-        const lapTimeS = round3(acc.maxTime);
+        let lapTimeS = round3(acc.maxTime);
+        if (accIdx + 1 < accList.length && acc.maxTime > 10) {
+          const hint = accList[accIdx + 1].lastLapTimeHint;
+          if (hint > 0 && hint < 3600 && Math.abs(hint - acc.maxTime) <= 3.0) {
+            lapTimeS = round3(hint);
+          }
+        }
 
         if (acc.isValid && !isPartial && lapTimeS > 10) {
           if (bestLapS === null || lapTimeS < bestLapS) {

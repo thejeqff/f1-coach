@@ -210,4 +210,304 @@ describe("ACC UDP protocol & recorder", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("resolves Misano 0m spline length to 4226m, dynamically calibrates unknown tracks, and avoids NaN on omitted fields", async () => {
+    const state = new AccSessionState();
+    const lines: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    const colIdx = (name: string) => ACC_SRT_COLUMNS.indexOf(name);
+
+    // Build 1 full Misano lap with trackLen: 0 and omitted grip/penEn
+    const total = 150;
+    for (let i = 0; i < total; i++) {
+      const frac = i / (total - 1);
+      const angle = frac * Math.PI * 2;
+      const isCorner = i >= 50 && i <= 80;
+      const speedMs = isCorner ? 22 + Math.abs(i - 65) * 1.8 : 55;
+      const pkt = makeAccPacket({
+        pkt: i + 1,
+        track: "misano",
+        trackLen: 0,
+        lap: 0,
+        lapDistN: frac,
+        lapMs: Math.round(frac * 102000),
+        grip: undefined,
+        penEn: undefined,
+        rainTyres: 0,
+        thr: isCorner ? 0.0 : 1.0,
+        brk: isCorner ? 0.9 : 0.0,
+        str: isCorner ? 0.35 : 0.0,
+        spd: speedMs * 3.6,
+        g: [isCorner ? 1.5 : 0.1, 0.0, isCorner ? 1.4 : -0.35],
+        vel: [Math.cos(angle) * speedMs, 0, Math.sin(angle) * speedMs],
+        tcLvl: i === 100 ? 2 : 4,
+      });
+      const res = state.ingestPacket(pkt);
+      if (res.row) {
+        const cols = res.row.split("\t");
+        expect(cols).not.toContain("NaN");
+        expect(Number(cols[colIdx("trackLength")])).toBe(4226);
+        expect(Number(cols[colIdx("tyre_compound_0")])).toBe(0);
+        if (i === total - 1) {
+          expect(Number(cols[colIdx("lap_distance")])).toBeCloseTo(4226, 0);
+        }
+        lines.push(res.row);
+      }
+    }
+
+    const { payload } = await parseTelemetryFile({
+      file: new File([lines.join("\n") + "\n"], "ACC-1735000001000.csv", { type: "text/csv" }),
+    });
+    expect(payload.track_city).toBe("Misano");
+    expect(payload.track_length_m).toBe(4226);
+    expect(payload.laps[0].compound).toBe("Dry Slick");
+    expect(payload.laps[0].corner_metrics.length).toBeGreaterThanOrEqual(1);
+    expect(payload.events.some((e) => e.category === "SETUP" && e.distance_m > 0)).toBe(true);
+
+    // Unknown track dynamic calibration from distTraveled / lapDistN
+    const unkState = new AccSessionState();
+    const rUnk1 = unkState.ingestPacket(
+      makeAccPacket({
+        pkt: 1,
+        track: "custom_unknown_circuit",
+        trackLen: 0,
+        lap: 0,
+        lapDistN: 0.25,
+        distTraveled: 1000,
+        lapMs: 25000,
+      })
+    );
+    expect(rUnk1.row).not.toBeNull();
+    const rUnk2 = unkState.ingestPacket(
+      makeAccPacket({
+        pkt: 2,
+        track: "custom_unknown_circuit",
+        trackLen: 0,
+        lap: 0,
+        lapDistN: 0.5,
+        distTraveled: 2000,
+        lapMs: 50000,
+      })
+    );
+    expect(rUnk2.row).not.toBeNull();
+    const unkCols = rUnk2.row!.split("\t");
+    expect(Number(unkCols[colIdx("trackLength")])).toBeGreaterThan(3900);
+    expect(Number(unkCols[colIdx("trackLength")])).toBeLessThan(4100);
+    expect(Number(unkCols[colIdx("lap_distance")])).toBeCloseTo(2000, -1);
+  });
+
+  it("handles both S/F desync directions, lastLapMs, setupMenu/zero-car filtering, and ACC_OFF trackLen reset", () => {
+    const state = new AccSessionState();
+    const colIdx = (name: string) => ACC_SRT_COLUMNS.indexOf(name);
+
+    // Start at Spa (7004m)
+    const rStart = state.ingestPacket(makeAccPacket({ pkt: 1, track: "spa", trackLen: 7004, lap: 0, lapMs: 5000 }));
+    expect(Number(rStart.row!.split("\t")[colIdx("trackLength")])).toBe(7004);
+
+    // Setup menu & zero-car dump are filtered
+    expect(state.ingestPacket(makeAccPacket({ pkt: 2, setupMenu: 1, lapMs: 6000 })).row).toBeNull();
+    expect(
+      state.ingestPacket(
+        makeAccPacket({ pkt: 3, rpm: 0, gear: -1, spd: 0, vel: [0, 0, 0], thr: 0, brk: 0, tT: [0, 0, 0, 0] })
+      ).row
+    ).toBeNull();
+
+    // Case 1: timer resets before lap counter flips
+    state.ingestPacket(makeAccPacket({ pkt: 4, lap: 0, lapMs: 117117, lapDistN: 0.99 }));
+    const earlyReset = state.ingestPacket(
+      makeAccPacket({ pkt: 5, lap: 0, lapMs: 10, lapDistN: 0.001, lastLapMs: 117117 })
+    );
+    expect(Number(earlyReset.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+    expect(Number(earlyReset.row!.split("\t")[colIdx("last_lap_time")])).toBeCloseTo(117.117, 3);
+
+    // Catch-up frame keeps lap 1
+    const catchUp = state.ingestPacket(makeAccPacket({ pkt: 6, lap: 1, lapMs: 26, lapDistN: 0.002, lastLapMs: 117117 }));
+    expect(Number(catchUp.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+
+    // Case 2: lap counter flips while lapMs is still stale from previous lap
+    state.ingestPacket(makeAccPacket({ pkt: 7, lap: 1, lapMs: 110842, lapDistN: 0.99 }));
+    const staleCounter = state.ingestPacket(makeAccPacket({ pkt: 8, lap: 2, lapMs: 110858, lapDistN: 0.999 }));
+    expect(Number(staleCounter.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+    const lap2Start = state.ingestPacket(makeAccPacket({ pkt: 9, lap: 2, lapMs: 15, lapDistN: 0.001, lastLapMs: 110858 }));
+    expect(Number(lap2Start.row!.split("\t")[colIdx("lapNum")])).toBe(2);
+
+    // ACC_OFF emits sessionEnded and resets cached lastTrackLen so Misano doesn't inherit Spa's 7004m
+    const offRes = state.ingestPacket(makeAccPacket({ pkt: 10, status: 0 }));
+    expect(offRes.sessionEnded).toBe(true);
+    expect(offRes.row).toBeNull();
+
+    const misanoRes = state.ingestPacket(
+      makeAccPacket({ pkt: 11, track: "misano", trackLen: 0, lap: 0, lapMs: 5000, lapDistN: 0.1 })
+    );
+    expect(Number(misanoRes.row!.split("\t")[colIdx("trackLength")])).toBe(4226);
+  });
+
+  it("recovers legacy broken Misano CSVs (0m distance, reset lap times, pause dump, partial coverage, invertGx)", async () => {
+    const legacyCols = [
+      "validBin",
+      "carId",
+      "trackId",
+      "trackLength",
+      "lapNum",
+      "lap_distance",
+      "lap_time",
+      "lap_time_invalid",
+      "velocity_X",
+      "velocity_Y",
+      "velocity_Z",
+      "throttle",
+      "brake",
+      "clutch",
+      "steering",
+      "gear",
+      "rpm",
+      "gforce_X",
+      "gforce_Y",
+      "tyre_tempCore_0",
+      "tyre_tempCore_1",
+      "tyre_tempCore_2",
+      "tyre_tempCore_3",
+      "tc_lvl",
+      "flags_status",
+    ];
+    const makeRow = (vals: Record<string, string | number>) =>
+      legacyCols.map((c) => String(vals[c] ?? 0)).join("\t");
+
+    const lines: string[] = [legacyCols.join("\t")];
+    const base = {
+      validBin: 1,
+      carId: "bmw_m4_gt3",
+      trackId: "misano",
+      trackLength: 0,
+      lap_distance: 0,
+      lap_time_invalid: 0,
+      velocity_X: 38,
+      velocity_Y: 0,
+      velocity_Z: 0,
+      throttle: 1.0,
+      brake: 0.0,
+      clutch: 1.0,
+      steering: 0.0,
+      gear: 4,
+      rpm: 7200,
+      gforce_X: -0.3,
+      gforce_Y: 0.2,
+      tyre_tempCore_0: 85,
+      tyre_tempCore_1: 86,
+      tyre_tempCore_2: 82,
+      tyre_tempCore_3: 83,
+      tc_lvl: 4,
+      flags_status: 7,
+    };
+
+    // Run 1 (rawLap=1): 60 frames up to t=60.0s, braking-positive gx=1.35 + TC change at frame 30
+    for (let i = 1; i <= 60; i++) {
+      const braking = i >= 15 && i <= 25;
+      lines.push(
+        makeRow({
+          ...base,
+          lapNum: 1,
+          lap_time: (i * 1.0).toFixed(3),
+          brake: braking ? 0.9 : 0.0,
+          throttle: braking ? 0.0 : 1.0,
+          gforce_X: braking ? 1.35 : -0.3,
+          gforce_Y: braking ? 1.3 : 0.2,
+          tc_lvl: i >= 30 ? 3 : 4,
+        })
+      );
+    }
+    // Pause / garage zero-car dump (must be skipped & trigger lap split, no phantom SETUP/FLAG events)
+    lines.push(
+      makeRow({
+        ...base,
+        lapNum: 1,
+        lap_time: 61.0,
+        velocity_X: 0,
+        gear: -1,
+        rpm: 0,
+        throttle: 0,
+        brake: 0,
+        tyre_tempCore_0: 0,
+        tyre_tempCore_1: 0,
+        tyre_tempCore_2: 0,
+        tyre_tempCore_3: 0,
+        tc_lvl: 0,
+        flags_status: 0,
+      })
+    );
+    // Run 2 (same rawLap=1 after pause): restarts at 0.255s up to 117.117s, then early reset to 0.010s
+    for (let i = 0; i < 40; i++) {
+      const t = i === 0 ? 0.255 : Math.min(117.117, 0.255 + i * 0.2);
+      lines.push(makeRow({ ...base, lapNum: 1, lap_time: t.toFixed(3), tc_lvl: 3, flags_status: 7 }));
+    }
+    lines.push(makeRow({ ...base, lapNum: 1, lap_time: "117.117", tc_lvl: 3, flags_status: 7 }));
+    // Stray early timer reset frame before lap counter flips
+    lines.push(makeRow({ ...base, lapNum: 1, lap_time: "0.010", tc_lvl: 3, flags_status: 7 }));
+    // Run 3 (rawLap=2): starts at 0.026s up to 110.842s
+    for (let i = 0; i < 30; i++) {
+      const t = i === 29 ? 110.842 : 0.026 + i * 0.2;
+      lines.push(makeRow({ ...base, lapNum: 2, lap_time: t.toFixed(3), tc_lvl: 3, flags_status: 7 }));
+    }
+
+    const { payload, fullLaps60Hz } = await parseTelemetryFile({
+      file: new File([lines.join("\n") + "\n"], "ACC-1735000002000.csv", { type: "text/csv" }),
+    });
+
+    expect(payload.track_city).toBe("Misano");
+    expect(payload.track_length_m).toBe(4226);
+    expect(payload.laps).toHaveLength(3); // split on pause into sequential laps 1, 2, 3
+    expect(payload.laps.map((l) => l.lap_number)).toEqual([1, 2, 3]);
+    expect(payload.laps[0].lap_time_s).toBeCloseTo(60.0, 2);
+    expect(payload.laps[1].lap_time_s).toBeCloseTo(117.117, 2);
+    expect(payload.laps[2].lap_time_s).toBeCloseTo(110.842, 2);
+    expect(payload.laps[0].compound).toBe("Dry Slick");
+    // Reconstructed distances are non-zero and events received reconstructed distance_m
+    const maxD0 = Math.max(...fullLaps60Hz[0].d);
+    expect(maxD0).toBeGreaterThan(100);
+    const tcEvent = payload.events.find((e) => e.message.includes("TC level changed: 4 -> 3"));
+    expect(tcEvent).toBeDefined();
+    expect(tcEvent!.distance_m).toBeGreaterThan(0);
+    expect(tcEvent!.lap).toBe(1);
+    // No phantom TC -> 0 setup event from pause dump
+    expect(payload.events.some((e) => e.message.includes("-> 0"))).toBe(false);
+    // invertGx auto-calibrated for braking-positive ACC CSV (becomes negative longitudinal G)
+    expect(Math.min(...fullLaps60Hz[0].gx)).toBeLessThan(-1.0);
+
+    // Verify invertGx is NOT inverted when braking G is already negative
+    const negLines = [
+      legacyCols.join("\t"),
+      ...Array.from({ length: 20 }, (_, i) =>
+        makeRow({
+          ...base,
+          lapNum: 0,
+          lap_time: (i * 0.1).toFixed(3),
+          brake: i >= 5 && i <= 14 ? 0.9 : 0,
+          throttle: i >= 5 && i <= 14 ? 0 : 1,
+          gforce_X: i >= 5 && i <= 14 ? -1.35 : 0.3,
+        })
+      ),
+    ];
+    const negParsed = await parseTelemetryFile({
+      file: new File([negLines.join("\n") + "\n"], "ACC-1735000003000.csv", { type: "text/csv" }),
+    });
+    expect(Math.min(...negParsed.fullLaps60Hz[0].gx)).toBeLessThan(-1.0);
+
+    // Verify late-lap partial coveragePct uses (maxDist - minDist) / trackLengthM
+    const partialLines = [
+      legacyCols.join("\t"),
+      ...Array.from({ length: 25 }, (_, i) =>
+        makeRow({
+          ...base,
+          lapNum: 0,
+          lap_distance: 2500 + (i / 24) * 1726,
+          lap_time: (45 + i * 0.5).toFixed(3),
+        })
+      ),
+    ];
+    const partialParsed = await parseTelemetryFile({
+      file: new File([partialLines.join("\n") + "\n"], "ACC-1735000004000.csv", { type: "text/csv" }),
+    });
+    expect(partialParsed.payload.laps[0].coverage_pct).toBeCloseTo((1726 / 4226) * 100, 0);
+    expect(partialParsed.payload.laps[0].is_partial).toBe(true);
+    expect(partialParsed.payload.constant_groups?.["Session & Rules"]?.["Recorded Driving Time"]).toContain("partial");
+  });
 });

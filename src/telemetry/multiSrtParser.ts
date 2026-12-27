@@ -1,5 +1,6 @@
 import {
   decodeAccCar,
+  getKnownTrackLengthM,
   normalizeTrackName,
 } from "../shared/disciplineReferenceData";
 import type {
@@ -408,6 +409,7 @@ function detectSimFromFile(filename: string, headerCols: Set<string>): {
 interface RawSrtRow {
   d: number;
   t: number;
+  lastLapTime: number;
   spd: number;
   thr: number;
   brk: number;
@@ -447,6 +449,7 @@ interface RawSrtRow {
 interface LapBucket {
   rawLap: number;
   rows: RawSrtRow[];
+  maxT: number;
 }
 
 function medianOf(vals: number[]): number {
@@ -597,7 +600,11 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let lastLapTimeGlobal = -1;
     let lastLapKey = -1;
 
-    const lapBuckets = new Map<number, LapBucket>();
+    const lapSegments: LapBucket[] = [];
+    const raceStartSeg: LapBucket = { rawLap: 0, rows: raceStartRows, maxT: 0 };
+    const pendingEvents: Array<{ seg: LapBucket; rowRef: RawSrtRow; event: TelemetryEvent }> = [];
+    let sawPauseDiscontinuity = false;
+    let currentSeg: LapBucket | null = null;
 
     const getIdx = (...names: string[]): number => {
       for (const n of names) {
@@ -614,6 +621,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let idxLapNum = -1;
     let idxLapDist = -1;
     let idxLapTime = -1;
+    let idxLastLapTime = -1;
     let idxLapInvalid = -1;
     let idxLapFlag = -1;
     let idxVx = -1, idxVy = -1, idxVz = -1;
@@ -658,6 +666,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       idxLapNum = getIdx("lapNum", "lap_number", "lapIndex");
       idxLapDist = getIdx("lap_distance");
       idxLapTime = getIdx("lap_time");
+      idxLastLapTime = getIdx("last_lap_time", "lastLapTime");
       idxLapInvalid = getIdx("lap_time_invalid");
       idxLapFlag = getIdx("lapFlag");
       idxVx = getIdx("velocity_X");
@@ -777,8 +786,43 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       if (parts.length < 5) return;
 
       if (idxValidBin >= 0 && parts[idxValidBin] !== "1") return;
+
+      // Filter garage/pause zero-car frames before updating metadata, events, or lap segments
+      let spd = 0;
+      if (idxVx >= 0 && idxVy >= 0) {
+        const vx = numAt(parts, idxVx, 0);
+        const vy = numAt(parts, idxVy, 0);
+        const vz = idxVz >= 0 ? numAt(parts, idxVz, 0) : 0;
+        spd = Math.hypot(vx, vy, vz) * MS_TO_KPH;
+      } else if (idxSpeed >= 0) {
+        spd = Math.abs(numAt(parts, idxSpeed, 0)) * MS_TO_KPH;
+      }
+      const thrRaw = numAt(parts, idxThr, 0);
+      const brkRaw = numAt(parts, idxBrk, 0);
+      const thr = thrRaw <= 1.05 ? Math.max(0, Math.min(100, thrRaw * 100)) : Math.max(0, Math.min(100, thrRaw));
+      const brk = brkRaw <= 1.05 ? Math.max(0, Math.min(100, brkRaw * 100)) : Math.max(0, Math.min(100, brkRaw));
+      const gear = Math.round(numAt(parts, idxGear, 0));
+      const rpm = Math.round(numAt(parts, idxRpm, 0));
+      const tyreT: [number, number, number, number] = [0, 0, 0, 0];
+      for (let w = 0; w < 4; w++) {
+        tyreT[w] = numAt(parts, idxTyreT[w], 0);
+      }
+      if (
+        rpm <= 0 &&
+        gear <= -1 &&
+        spd < 1 &&
+        thr < 1 &&
+        brk < 1 &&
+        (!hasTyreTempCol || tyreT.every((v) => v <= 0.5))
+      ) {
+        sawPauseDiscontinuity = true;
+        lastLapTimeGlobal = -1;
+        return;
+      }
+
       validRows++;
       rowsProcessed++;
+      const rowEvents: TelemetryEvent[] = [];
 
       if (!carIdRaw && idxCarId >= 0) carIdRaw = (parts[idxCarId] || "").trim();
       if (!trackIdRaw && idxTrackId >= 0) trackIdRaw = (parts[idxTrackId] || "").trim();
@@ -819,6 +863,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       const lapFlag = idxLapFlag >= 0 ? Math.round(numAt(parts, idxLapFlag, 0)) : 0;
       const dist = numAt(parts, idxLapDist, 0);
       const time = numAt(parts, idxLapTime, 0);
+      const lastLapTime = idxLastLapTime >= 0 ? numAt(parts, idxLastLapTime, 0) : 0;
       if (firstObservedRawLap === null) firstObservedRawLap = rawLap;
 
       const flags = idxFlags >= 0 ? Math.round(numAt(parts, idxFlags, 0)) : 0;
@@ -853,7 +898,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         lastMissingPits = missingPitsRaw;
         if (initialMissingPits >= 1 && missingPitsRaw === 0 && !emittedMandatoryPitDone) {
           emittedMandatoryPitDone = true;
-          events.push({
+          rowEvents.push({
             lap: rawLap + 1,
             distance_m: Math.round(dist),
             lap_time_s: round2(time),
@@ -870,7 +915,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
           mandatoryPitFlippedToDone = true;
           if (!emittedMandatoryPitDone) {
             emittedMandatoryPitDone = true;
-            events.push({
+            rowEvents.push({
               lap: rawLap + 1,
               distance_m: Math.round(dist),
               lap_time_s: round2(time),
@@ -885,16 +930,16 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         if (prevFlag === -1) {
           if (flags === 5) {
             sawCheckeredFlag = true;
-            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[5] });
+            rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[5] });
           } else if (flags === 4) {
             sawWhiteFlag = true;
-            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[4] });
+            rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[4] });
           } else if (flags === 3) {
             sawBlackFlag = true;
-            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[3] });
+            rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[3] });
           } else if (flags === 7 && (rawLap === firstObservedRawLap || lapFlag === 1) && dist <= 500) {
             sawGreenStartFlag = true;
-            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[7] });
+            rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[7] });
           }
         } else if (flags !== prevFlag) {
           if (flags === 5) sawCheckeredFlag = true;
@@ -904,7 +949,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
             sawGreenStartFlag = true;
           }
           if (flags > 0 && ACC_FLAG_LABELS[flags]) {
-            events.push({
+            rowEvents.push({
               lap: rawLap + 1,
               distance_m: Math.round(dist),
               lap_time_s: round2(time),
@@ -919,7 +964,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       if (idxPenaltyType >= 0 && penaltyType > 0 && penaltyType !== prevPenaltyType) {
         const label = ACC_PENALTY_LABELS[penaltyType] ?? `Penalty #${penaltyType}`;
         penaltyLabelsSeen.add(label);
-        events.push({
+        rowEvents.push({
           lap: rawLap + 1,
           distance_m: Math.round(dist),
           lap_time_s: round2(time),
@@ -936,7 +981,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
 
       if (idxPenalties >= 0 && penaltySec > maxPenaltySec + 0.5) {
         maxPenaltySec = penaltySec;
-        events.push({
+        rowEvents.push({
           lap: rawLap + 1,
           distance_m: Math.round(dist),
           lap_time_s: round2(time),
@@ -948,7 +993,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       if (idxPitStatus >= 0) {
         if (prevPitStatus === 0 && pitStatus > 0) {
           pitLaneVisits++;
-          events.push({
+          rowEvents.push({
             lap: rawLap + 1,
             distance_m: Math.round(dist),
             lap_time_s: round2(time),
@@ -956,7 +1001,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
             message: "Entered pit lane",
           });
         } else if (prevPitStatus > 0 && pitStatus === 0) {
-          events.push({
+          rowEvents.push({
             lap: rawLap + 1,
             distance_m: Math.round(dist),
             lap_time_s: round2(time),
@@ -986,30 +1031,15 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       lastLapKey = rawLap;
       lastLapTimeGlobal = time;
 
-      let spd = 0;
-      if (idxVx >= 0 && idxVy >= 0) {
-        const vx = numAt(parts, idxVx, 0);
-        const vy = numAt(parts, idxVy, 0);
-        const vz = idxVz >= 0 ? numAt(parts, idxVz, 0) : 0;
-        spd = Math.hypot(vx, vy, vz) * MS_TO_KPH;
-      } else if (idxSpeed >= 0) {
-        spd = Math.abs(numAt(parts, idxSpeed, 0)) * MS_TO_KPH;
-      }
       if (spd > maxSpeedObserved) maxSpeedObserved = spd;
 
-      const thrRaw = numAt(parts, idxThr, 0);
-      const brkRaw = numAt(parts, idxBrk, 0);
-      const thr = thrRaw <= 1.05 ? Math.max(0, Math.min(100, thrRaw * 100)) : Math.max(0, Math.min(100, thrRaw));
-      const brk = brkRaw <= 1.05 ? Math.max(0, Math.min(100, brkRaw * 100)) : Math.max(0, Math.min(100, brkRaw));
       const cltRaw = idxClt >= 0 ? numAt(parts, idxClt, 0) : 0;
       const str = Math.max(-1, Math.min(1, numAt(parts, idxStr, 0)));
       const hbRaw = idxHb >= 0 ? numAt(parts, idxHb, 0) : 0;
       const hb = hbRaw <= 1.05 ? Math.max(0, Math.min(100, hbRaw * 100)) : Math.max(0, Math.min(100, hbRaw));
       if (hb > 5) hasHandbrakeActive = true;
 
-      const gear = Math.round(numAt(parts, idxGear, 0));
       if (gear > maxGearObserved && gear < 12) maxGearObserved = gear;
-      const rpm = Math.round(numAt(parts, idxRpm, 0));
 
       const gxRaw = numAt(parts, idxGx, 0);
       const gy = numAt(parts, idxGy, 0);
@@ -1046,7 +1076,6 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       }
 
       const tyreP: [number, number, number, number] = [0, 0, 0, 0];
-      const tyreT: [number, number, number, number] = [0, 0, 0, 0];
       const tyreW: [number, number, number, number] = [0, 0, 0, 0];
       const brakeT: [number, number, number, number] = [0, 0, 0, 0];
       const susp: [number, number, number, number] = [0, 0, 0, 0];
@@ -1056,7 +1085,6 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
 
       for (let w = 0; w < 4; w++) {
         tyreP[w] = numAt(parts, idxTyreP[w], 0);
-        tyreT[w] = numAt(parts, idxTyreT[w], 0);
         tyreW[w] = numAt(parts, idxTyreW[w], 0);
         brakeT[w] = numAt(parts, idxBrakeT[w], 0);
         susp[w] = numAt(parts, idxSusp[w], 0);
@@ -1083,18 +1111,18 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       const tSet = idxTyreSet >= 0 ? Math.round(numAt(parts, idxTyreSet, -1)) : -1;
 
       if (tcLvl >= 0 && lastTcLvl >= 0 && tcLvl !== lastTcLvl) {
-        events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `TC level changed: ${lastTcLvl} -> ${tcLvl}` });
+        rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `TC level changed: ${lastTcLvl} -> ${tcLvl}` });
       }
       if (absLvl >= 0 && lastAbsLvl >= 0 && absLvl !== lastAbsLvl) {
-        events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `ABS level changed: ${lastAbsLvl} -> ${absLvl}` });
+        rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `ABS level changed: ${lastAbsLvl} -> ${absLvl}` });
       }
       if (bBias >= 0 && lastBrakeBias >= 0 && Math.abs(bBias - lastBrakeBias) >= 0.005) {
         const oldPct = round1(lastBrakeBias <= 1 ? lastBrakeBias * 100 : lastBrakeBias);
         const newPct = round1(bBias <= 1 ? bBias * 100 : bBias);
-        events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `Brake bias changed: ${oldPct}% -> ${newPct}%` });
+        rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `Brake bias changed: ${oldPct}% -> ${newPct}%` });
       }
       if (engMap >= 0 && lastEngineMap >= 0 && engMap !== lastEngineMap) {
-        events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `Engine map changed: ${lastEngineMap} -> ${engMap}` });
+        rowEvents.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "SETUP", message: `Engine map changed: ${lastEngineMap} -> ${engMap}` });
       }
 
       if (tcLvl >= 0) lastTcLvl = tcLvl;
@@ -1106,7 +1134,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       if (rPad >= 0) lastRearPad = rPad;
       if (tSet >= 0 && lastTyreSet >= 0 && tSet !== lastTyreSet) {
         tyreSetChanges++;
-        events.push({
+        rowEvents.push({
           lap: rawLap + 1,
           distance_m: Math.round(dist),
           lap_time_s: round2(time),
@@ -1130,7 +1158,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         if (idx < 0) return;
         const val = numAt(parts, idx, 0);
         if (val > prevDmg[zone] + 0.5) {
-          events.push({
+          rowEvents.push({
             lap: rawLap + 1,
             distance_m: Math.round(dist),
             lap_time_s: round2(time),
@@ -1163,6 +1191,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       const rowObj: RawSrtRow = {
         d: dist,
         t: time,
+        lastLapTime,
         spd,
         thr,
         brk,
@@ -1201,16 +1230,61 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
 
       if (lapFlag === 1) {
         sawRaceStartFlag = true;
-        raceStartRows.push(rowObj);
+        raceStartSeg.rows.push(rowObj);
+        if (time > raceStartSeg.maxT) raceStartSeg.maxT = time;
+        for (const ev of rowEvents) {
+          pendingEvents.push({ seg: raceStartSeg, rowRef: rowObj, event: ev });
+        }
         return;
       }
 
-      let bucket = lapBuckets.get(rawLap);
-      if (!bucket) {
-        bucket = { rawLap, rows: [] };
-        lapBuckets.set(rawLap, bucket);
+      if (!currentSeg) {
+        currentSeg = { rawLap, rows: [rowObj], maxT: time };
+        lapSegments.push(currentSeg);
+      } else {
+        const prevRow = currentSeg.rows[currentSeg.rows.length - 1];
+        if (rawLap === currentSeg.rawLap) {
+          const splitAfterPause =
+            sawPauseDiscontinuity && currentSeg.rows.length >= 10 && time < currentSeg.maxT - 3;
+          const splitOnTimerReset =
+            currentSeg.maxT > 10 && time < 3 && prevRow.t - time > 5;
+          if (splitAfterPause || splitOnTimerReset) {
+            currentSeg = { rawLap, rows: [rowObj], maxT: time };
+            lapSegments.push(currentSeg);
+          } else {
+            currentSeg.rows.push(rowObj);
+            if (time > currentSeg.maxT) currentSeg.maxT = time;
+          }
+        } else if (
+          rawLap === currentSeg.rawLap + 1 &&
+          currentSeg.maxT > 10 &&
+          time >= prevRow.t - 0.5 &&
+          time > 10
+        ) {
+          // Reverse S/F desync: lap counter flipped while lap_time is still stale from previous lap
+          currentSeg.rows.push(rowObj);
+          if (time > currentSeg.maxT) currentSeg.maxT = time;
+        } else if (
+          rawLap === currentSeg.rawLap + 1 &&
+          currentSeg.rows.length <= 8 &&
+          currentSeg.maxT < 3 &&
+          time >= prevRow.t &&
+          time < 5
+        ) {
+          // Early timer-reset prefix merge: first 1-8 frames reset before the lap counter flipped
+          currentSeg.rawLap = rawLap;
+          currentSeg.rows.push(rowObj);
+          if (time > currentSeg.maxT) currentSeg.maxT = time;
+        } else {
+          currentSeg = { rawLap, rows: [rowObj], maxT: time };
+          lapSegments.push(currentSeg);
+        }
       }
-      bucket.rows.push(rowObj);
+      sawPauseDiscontinuity = false;
+      const targetSeg = currentSeg;
+      for (const ev of rowEvents) {
+        pendingEvents.push({ seg: targetSeg, rowRef: rowObj, event: ev });
+      }
     };
 
     while (true) {
@@ -1232,15 +1306,16 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     if (buffer.trim()) processLine(buffer.replace(/\r$/, ""));
 
     let raceStartSeparateTimeS = 0;
-    if (raceStartRows.length >= 10 && !lapBuckets.has(0)) {
-      lapBuckets.set(0, { rawLap: 0, rows: raceStartRows });
+    if (raceStartRows.length >= 10 && !lapSegments.some((s) => s.rawLap === 0)) {
+      raceStartSeg.maxT = raceStartRows.reduce((m, r) => (r.t > m ? r.t : m), 0);
+      lapSegments.unshift(raceStartSeg);
     } else if (raceStartRows.length > 0) {
       const firstT = raceStartRows[0].t;
       const lastT = raceStartRows[raceStartRows.length - 1].t;
       raceStartSeparateTimeS = Math.max(0, lastT - firstT);
     }
 
-    if (validRows === 0 || lapBuckets.size === 0) {
+    if (validRows === 0 || lapSegments.length === 0) {
       throw new Error(`No valid telemetry rows found in ${file.name}.`);
     }
 
@@ -1260,9 +1335,14 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     const slipAngleMedian = medianOf(rawSlipAngleSamples);
     const slipAngleScale = slipAngleMedian > 0 && slipAngleMedian < 3.5 ? RAD_TO_DEG : 1;
 
-    const invertClutch = isAcc || (rawClutchDriveSamples.length > 20 && medianOf(rawClutchDriveSamples) > 0.9);
+    const invertClutch =
+      rawClutchDriveSamples.length >= 20
+        ? medianOf(rawClutchDriveSamples) > 0.5
+        : isAcc;
     const invertGx =
-      isAcc || (rawGxHeavyBrakeSamples.length > 10 && medianOf(rawGxHeavyBrakeSamples) > 0.25);
+      rawGxHeavyBrakeSamples.length >= 5
+        ? medianOf(rawGxHeavyBrakeSamples) > 0.25
+        : isAcc;
 
     const hasGps = rawGpsXSums.max > rawGpsXSums.min + 10 && rawGpsYSums.max > rawGpsYSums.min + 10;
     const hasElev = rawGpsZSums.max > rawGpsZSums.min + 1.0;
@@ -1281,14 +1361,112 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
 
     const { dynamic: extraChannels, constants: autoConstants } = selectExtraChannels(disc, 8);
 
-    const sortedRawLaps = [...lapBuckets.values()].sort((a, b) => a.rawLap - b.rawLap);
-    const lapOffset = sortedRawLaps[0].rawLap === 0 ? 1 : 0;
+    // Drop tiny orphan segments (< 10 rows) and trim stray S/F desync boundary frames
+    const sortedRawLaps = lapSegments.filter((seg) => seg.rows.length >= 10);
+    for (const seg of sortedRawLaps) {
+      let trimmed = 0;
+      while (
+        seg.rows.length > 15 &&
+        trimmed < 5 &&
+        seg.maxT > 10 &&
+        seg.rows[seg.rows.length - 1].t < seg.maxT - 5
+      ) {
+        seg.rows.pop();
+        trimmed++;
+      }
+      const checkLim = Math.min(6, seg.rows.length - 1);
+      let leadDrop = 0;
+      for (let k = 0; k < checkLim; k++) {
+        if (seg.rows[k].t > 15 && seg.rows[k + 1].t < 5) {
+          leadDrop = k + 1;
+          break;
+        }
+      }
+      if (leadDrop > 0 && leadDrop <= 5) {
+        seg.rows.splice(0, leadDrop);
+      }
+      seg.maxT = seg.rows.reduce((m, r) => (r.t > m ? r.t : m), 0);
+    }
 
-    // Estimate track length if missing
+    // Reconstruct distance from speed integration on segments with missing lap_distance
+    let rawMaxD = 0;
+    const reconstructedSegs = new Set<LapBucket>();
+    for (const seg of sortedRawLaps) {
+      let segRawMaxD = 0;
+      let segMaxSpd = 0;
+      for (const r of seg.rows) {
+        if (r.d > segRawMaxD) segRawMaxD = r.d;
+        if (r.spd > segMaxSpd) segMaxSpd = r.spd;
+      }
+      if (segRawMaxD > rawMaxD) rawMaxD = segRawMaxD;
+      if (segRawMaxD < 50 && segMaxSpd > 20 && seg.rows.length >= 10) {
+        reconstructedSegs.add(seg);
+        let cumD = 0;
+        seg.rows[0].d = 0;
+        for (let i = 1; i < seg.rows.length; i++) {
+          let dt = seg.rows[i].t - seg.rows[i - 1].t;
+          if (!Number.isFinite(dt) || dt < 0) dt = 0;
+          if (dt === 0 && seg.rows[i].spd > 1) dt = medianDt;
+          if (dt > 0.25) dt = 0.25;
+          cumD += (seg.rows[i].spd / MS_TO_KPH) * dt;
+          seg.rows[i].d = cumD;
+        }
+      }
+    }
+
+    // Resolve track length if missing: raw non-reconstructed maxD -> known table -> reconstructed maxD
     if (trackLengthM <= 0) {
-      for (const b of sortedRawLaps) {
-        const lastD = b.rows[b.rows.length - 1]?.d ?? 0;
-        if (lastD > trackLengthM) trackLengthM = Math.round(lastD);
+      if (rawMaxD > 100) {
+        trackLengthM = Math.round(rawMaxD);
+      } else {
+        const knownLen = getKnownTrackLengthM(trackCity);
+        if (knownLen > 0) {
+          trackLengthM = knownLen;
+        } else {
+          let maxReconD = 0;
+          for (const seg of sortedRawLaps) {
+            for (const r of seg.rows) {
+              if (r.d > maxReconD) maxReconD = r.d;
+            }
+          }
+          if (maxReconD > 100) trackLengthM = Math.round(maxReconD);
+        }
+      }
+    }
+    if (trackLengthM > 100) {
+      const cap = trackLengthM * 1.05;
+      for (const seg of reconstructedSegs) {
+        for (const r of seg.rows) {
+          if (r.d > cap) r.d = cap;
+          else if (r.d < 0) r.d = 0;
+        }
+      }
+    }
+
+    // Assign lap numbers sequentially if segments aren't strictly increasing (e.g., pause splits)
+    let strictlyIncreasing = sortedRawLaps.length > 0;
+    for (let i = 1; i < sortedRawLaps.length; i++) {
+      if (sortedRawLaps[i].rawLap <= sortedRawLaps[i - 1].rawLap) {
+        strictlyIncreasing = false;
+        break;
+      }
+    }
+    const lapOffset = sortedRawLaps.length > 0 && sortedRawLaps[0].rawLap === 0 ? 1 : 0;
+    const lapNumbers = sortedRawLaps.map((seg, i) =>
+      strictlyIncreasing ? seg.rawLap + lapOffset : i + 1
+    );
+    const segToLapNumber = new Map<LapBucket, number>();
+    sortedRawLaps.forEach((seg, i) => segToLapNumber.set(seg, lapNumbers[i]));
+    for (const pe of pendingEvents) {
+      const mappedLap = segToLapNumber.get(pe.seg);
+      if (mappedLap !== undefined) {
+        pe.event.lap = mappedLap;
+        if (pe.event.distance_m === 0 && pe.rowRef.d > 0) {
+          pe.event.distance_m = Math.round(pe.rowRef.d);
+        }
+        events.push(pe.event);
+      } else if (pe.seg === raceStartSeg && raceStartRows.length >= 10) {
+        events.push(pe.event);
       }
     }
 
@@ -1346,17 +1524,36 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let bestLapTime = Infinity;
     let bestLapIdx = -1;
 
-    for (const bucket of sortedRawLaps) {
+    for (let segIdx = 0; segIdx < sortedRawLaps.length; segIdx++) {
+      const bucket = sortedRawLaps[segIdx];
       if (bucket.rows.length < 10) continue;
-      const lapNumber = bucket.rawLap + lapOffset;
+      const lapNumber = lapNumbers[segIdx];
       const rows = bucket.rows;
       const last = rows[rows.length - 1];
       const first = rows[0];
-      const maxDist = rows.reduce((m, r) => (r.d > m ? r.d : m), 0);
+      let minDist = Infinity;
+      let maxDist = 0;
+      for (const r of rows) {
+        if (r.d < minDist) minDist = r.d;
+        if (r.d > maxDist) maxDist = r.d;
+      }
+      if (!Number.isFinite(minDist)) minDist = 0;
       const coveragePct =
-        trackLengthM > 0 ? round1(Math.min(100, (maxDist / trackLengthM) * 100)) : 100;
+        trackLengthM > 0
+          ? round1(Math.min(100, Math.max(0, ((maxDist - minDist) / trackLengthM) * 100)))
+          : 100;
       const isPartial = coveragePct < 85;
-      const lapTimeS = round3(Math.max(0, last.t));
+      let lapTimeS = round3(Math.max(0, bucket.maxT));
+      if (segIdx + 1 < sortedRawLaps.length && bucket.maxT > 10) {
+        const nextRows = sortedRawLaps[segIdx + 1].rows;
+        for (let k = 0; k < Math.min(20, nextRows.length); k++) {
+          const llt = nextRows[k].lastLapTime;
+          if (llt > 0 && llt < 3600 && Math.abs(llt - bucket.maxT) <= 3.0) {
+            lapTimeS = round3(llt);
+            break;
+          }
+        }
+      }
       const anyInvalid = rows.some((r) => r.invalid);
       const isValid = !isPartial && !anyInvalid && lapTimeS > 10;
 
@@ -1507,9 +1704,9 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       });
 
       const compound =
-        rainStatusMax >= 2
+        rainStatusMax >= 2 || (isAcc && last.compoundCode === 1)
           ? "Wet"
-          : last.compoundCode >= 0 && isAcc
+          : isAcc
             ? "Dry Slick"
             : last.compoundCode >= 0
               ? `Compound ${last.compoundCode}`
@@ -1643,8 +1840,9 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let lastPosEvTime = -10;
     let lastEmittedPos = firstPos;
 
-    for (const b of sortedRawLaps) {
-      const lapNumber = b.rawLap + lapOffset;
+    for (let bIdx = 0; bIdx < sortedRawLaps.length; bIdx++) {
+      const b = sortedRawLaps[bIdx];
+      const lapNumber = segToLapNumber.get(b) ?? lapNumbers[bIdx];
       let stablePos = 0;
       let pendingPos = 0;
       let pendingCount = 0;
@@ -1789,10 +1987,17 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         "Unconfirmed / Likely Incomplete — No Checkered Flag Observed (SRT discards incomplete final laps if retired/quit early — verify with driver)";
     }
 
+    const completeLapCount = laps.filter((l) => !l.is_partial).length;
+    const partialLapCount = laps.length - completeLapCount;
+    const lapBreakdown =
+      partialLapCount > 0
+        ? `${completeLapCount} complete lap${completeLapCount === 1 ? "" : "s"}, ${partialLapCount} partial`
+        : `${completeLapCount} complete lap${completeLapCount === 1 ? "" : "s"}`;
+
     const sessionRules: Record<string, string> = {
       "Session Type": `${sessionType} (${modeLabel})`,
       "Completion Status": completionStatus,
-      "Recorded Driving Time": `${formatDurationHuman(totalDrivingTimeS)} (${laps.length} complete lap${laps.length === 1 ? "" : "s"}; SRT omits out-laps & incomplete laps)`,
+      "Recorded Driving Time": `${formatDurationHuman(totalDrivingTimeS)} (${lapBreakdown}; SRT omits out-laps & incomplete laps)`,
       "Classification Basis": classification.reason,
     };
 

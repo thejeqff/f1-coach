@@ -287,6 +287,7 @@ function startRecorder(opts) {
   let lastDist = 0;
   let lastStageLen = 0;
   let lastPacketAt = 0;
+  let lastFrameCount = "";
 
   const closeStage = (reason) => {
     if (!stream) return;
@@ -299,6 +300,7 @@ function startRecorder(opts) {
     finalPath = "";
     rows = 0;
     lastDist = 0;
+    lastFrameCount = "";
     s.end(() => {
       if (count >= 30) {
         fs.renameSync(tPath, fPath);
@@ -337,6 +339,13 @@ function startRecorder(opts) {
       return;
     }
     lastPacketAt = Date.now();
+
+    // Skip paused or duplicate simulation frames
+    if (p.game_delta_time <= 0) return;
+    if (p.game_frame_count && p.game_frame_count !== "0") {
+      if (p.game_frame_count === lastFrameCount) return;
+      lastFrameCount = p.game_frame_count;
+    }
 
     // Detect stage restart or finish
     if (stream && lastDist > 200 && p.stage_current_distance < 50) {

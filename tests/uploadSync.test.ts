@@ -926,4 +926,146 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
     expect(saved.regulation_year).toBe("");
     expect(saved.user_notes).toBe("Keep my note");
   });
+
+  it("upgrades broken 60hz session (0m track, 0 valid laps, null best lap) in place and triggers folderSync re-parse", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    db.sessions.set("broken-acc-misano", {
+      id: "broken-acc-misano",
+      sim: "acc",
+      game_display_name: "Assetto Corsa Competizione",
+      filename: "ACC-1750000000000.csv",
+      car_id: "BMW M4 GT3",
+      track_raw: "misano",
+      track_city: "Misano",
+      track_length_m: 0,
+      regulation_year: "",
+      discipline: "gt",
+      car_class: "GT3",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      capabilities_json: JSON.stringify({ has_tyre_temps: true, max_gear: 6 }),
+      session_type: "PRACTICE",
+      session_confidence: "medium",
+      session_reason: "old parser",
+      game_mode_label: "Practice",
+      recorded_at: "2025-06-15T12:00:00.000Z",
+      weather: "Dry",
+      track_temp_c: 28,
+      air_temp_c: 22,
+      best_lap_s: null,
+      valid_lap_count: 0,
+      total_lap_count: 3,
+      constant_groups_json: JSON.stringify({ "Session & Rules": { "Completion Status": "Non-Race" } }),
+      assists_json: "{}",
+      setup_json: "{}",
+      events_json: "[]",
+      preamble_text: "",
+      r2_trace_key: "traces/broken-acc-misano.json",
+      trace_resolution: "60hz",
+      source_file_size: 50000,
+      user_notes: "Misano session note",
+      created_at: "2025-06-15T12:05:00.000Z",
+    });
+
+    // /filenames returns track_length_m
+    const fnRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const fnBody = (await fnRes.json()) as { files: KnownTelemetryFile[] };
+    expect(fnBody.files[0]).toMatchObject({
+      id: "broken-acc-misano",
+      track_length_m: 0,
+      total_lap_count: 3,
+    });
+
+    // folderSync queues broken 0m session with laps, but skips valid track_length_m > 0 even with 0 valid laps
+    const oldTime = Date.now() - 60_000;
+    const dir = makeFakeDir("Telemetry", [
+      makeFakeFileHandle("ACC-1750000000000.csv", 50000, oldTime),
+      makeFakeFileHandle("ACC-1750000000001.csv", 50000, oldTime),
+    ]);
+    const known = new Map<string, KnownTelemetryFile>([
+      [
+        "acc-1750000000000.csv",
+        {
+          id: "broken-acc-misano",
+          filename: "ACC-1750000000000.csv",
+          sim: "acc",
+          trace_resolution: "60hz",
+          source_file_size: 50000,
+          total_lap_count: 3,
+          track_length_m: 0,
+          has_capabilities: true,
+          has_session_rules: true,
+        },
+      ],
+      [
+        "acc-1750000000001.csv",
+        {
+          id: "valid-but-offtrack",
+          filename: "ACC-1750000000001.csv",
+          sim: "acc",
+          trace_resolution: "60hz",
+          source_file_size: 50000,
+          total_lap_count: 3,
+          track_length_m: 4226,
+          has_capabilities: true,
+          has_session_rules: true,
+        },
+      ],
+    ]);
+    const queued = await scanFolderForNewTelemetry(dir, known, { minAgeMs: 5000 });
+    expect(queued.map((f) => f.name)).toEqual(["ACC-1750000000000.csv"]);
+
+    // POST / upgrades broken 60hz session in place
+    const fixedPayload: ParsedSessionPayload = {
+      sim: "acc",
+      game_display_name: "Assetto Corsa Competizione",
+      filename: "ACC-1750000000000.csv",
+      car_id: "BMW M4 GT3",
+      track_raw: "misano",
+      track_city: "Misano",
+      track_length_m: 4226,
+      regulation_year: "",
+      discipline: "gt",
+      car_class: "GT3",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      session_type: "PRACTICE",
+      session_confidence: "medium",
+      session_reason: "re-parsed",
+      game_mode_label: "Practice",
+      recorded_at: "2025-06-15T12:00:00.000Z",
+      weather: "Dry",
+      track_temp_c: 28,
+      air_temp_c: 22,
+      best_lap_s: 110.842,
+      valid_lap_count: 2,
+      total_lap_count: 3,
+      constant_groups: { "Session & Rules": { "Completion Status": "Non-Race" } },
+      assists: {},
+      setup: {},
+      events: [],
+      preamble_text: "",
+      laps: [],
+      traces: [],
+      source_file_size: 50000,
+    };
+
+    const upRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(fixedPayload) },
+      env
+    );
+    expect(upRes.status).toBe(200);
+    expect(await upRes.json()).toMatchObject({ id: "broken-acc-misano", status: "upgraded", upgraded: true });
+    const updated = db.sessions.get("broken-acc-misano")!;
+    expect(updated.track_length_m).toBe(4226);
+    expect(updated.valid_lap_count).toBe(2);
+    expect(updated.best_lap_s).toBe(110.842);
+    expect(updated.user_notes).toBe("Misano session note");
+  });
 });
