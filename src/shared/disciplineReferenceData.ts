@@ -498,6 +498,14 @@ export function getGameFolderName(sim: string, gameDisplayName?: string): string
   return cleaned || "Other";
 }
 
+export const GT3_ACC_RACE_FORMAT_GUIDE = `GT3 / ACC Race Formats, Rules & Completion Parameters:
+- **Non-Race Sessions vs Races:** \`PRACTICE\`, \`QUALIFYING\`, \`SUPERPOLE\`, \`HOTLAP\`, \`HOTSTINT\`, \`TIME ATTACK\`, and \`TIME TRIAL\` are **NEVER races**. Any \`Timing P#\` shown in Practice/Qualifying is live timing-sheet rank by fastest lap — NOT a race finishing position.
+- **Time-Based Races:** Unlike F1's fixed lap count, ACC / SRO GT World Challenge races run on a **countdown clock** (e.g., 10/15/20/30/60 min Sprint, 3H/6H/24H Endurance, or scaled Career/single-player durations) plus finishing the current lap after \`0:00\` to the checkered flag.
+- **ACC Sprint Cup Rules:** 1 mandatory pit stop inside a centered **Pit Window** (e.g., 10 min in a 60-min race; 6 min in a 10-min Career sprint) requiring tyre change + driver swap with **NO refueling allowed**. Missing the pit window or mandatory stop causes **DSQ (\`Disqualified_IgnoredMandatoryPit\`)**.
+- **ACC Endurance Rules:** Longer timed races with **driver stint timers** (e.g., 65 min max driver stint in 3H Endurance), refueling + tyres + driver swaps. Exceeding stint limits or ignoring mandatory pits triggers a Drive-Through or **DSQ**.
+- **Starts, Pit Lane & Penalties:** Rolling starts (70 kph / ~43 mph limiter until green), 50 kph (~31 mph) pit lane speed limit (Drive-Through / Stop & Go 30s / DSQ), and track-cut warnings escalating to Drive-Through / Stop & Go / Post-Race Time Penalty / DSQ.
+- **Telemetry Recording Limits (SRT & MoTeC):** Sim Racing Telemetry (\`.csv\`) **discards out-laps and incomplete laps** — so if a driver crashes, retires, or quits mid-race, the last recorded lap is still \`[VALID]\` with a \`P#\` and NO checkered flag! MoTeC (\`.ld\`) stops at its \`Telemetry Laps\` cap and has no checkered-flag channel. Never assume a driver finished a race just because the last recorded lap is \`[VALID]\`!`;
+
 export const GT_SETUP_MECHANICS_GUIDE = `GT / Sportscar Setup Reference (ACC & GT3/GT4):
 - Tyre Pressures (Hot): In ACC v1.9+, target **26.0–27.0 PSI** hot on dry slicks (~29.5–30.5 PSI on wets). Under-pressure overheats shoulders and feels sluggish; over-pressure narrows contact patch and triggers ABS/TC early.
 - Electronics (Factory Race Aids): In GT3/GT4 cars, **ABS and TC are real racing tools — NOT beginner crutches!** Lower ABS only if you're smoothly threshold braking without buzz; raise TC/TC2 as tyres degrade or rain increases.
@@ -541,6 +549,8 @@ export function getDisciplineMechanicsGuide(args: {
       "- **IMPORTANT:** Factory ABS and Traction Control are authentic race systems in GT3/GT4 cars — NEVER tell the driver to turn them off as a beginner goal! Instead, coach on *minimizing excessive ABS/TC intervention %* through cleaner trail braking and progressive throttle.",
       "- Heavier (~1,250–1,400 kg) with softer suspension than formula cars: smooth weight transfer and deep trail braking rotate the nose cleanly into the apex.",
       "- Optimal GT3 dry slick core tyre temps: typically **~167–203°F (75–95°C)**; brake discs operate hot under heavy braking (~350–650°C depending on compound).",
+      "",
+      GT3_ACC_RACE_FORMAT_GUIDE,
       "",
       GT_SETUP_MECHANICS_GUIDE,
     ].join("\n");

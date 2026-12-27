@@ -27,6 +27,7 @@ import {
   type SurfaceType,
   type WebSearchActionPayload,
 } from "../../shared/types";
+import { isRaceSessionType } from "../../telemetry/analysisCore";
 import {
   COACH_FUNCTION_DECLARATIONS,
   createCoachToolExecutor,
@@ -520,6 +521,7 @@ chatRoutes.post("/", async (c) => {
       `SELECT id, sim, game_display_name, filename, car_id, track_raw, track_city,
               track_length_m, regulation_year, discipline, car_class, session_format,
               surface_type, sample_rate_hz, capabilities_json, session_type,
+              session_confidence, session_reason,
               recorded_at, weather, track_temp_c, air_temp_c, best_lap_s,
               valid_lap_count, total_lap_count, user_notes, setup_json, assists_json,
               constant_groups_json, events_json, trace_resolution, r2_trace_key
@@ -595,18 +597,33 @@ chatRoutes.post("/", async (c) => {
           // ignore
         }
 
-        const rulesSummary = [
-          sessionRules["Start Grid Position"] ? `Grid ${sessionRules["Start Grid Position"]}` : "",
-          sessionRules["Session Length"] ? `Length ${sessionRules["Session Length"]}` : "",
-          sessionRules["Starting Compound"] ? `Start Tyre ${sessionRules["Starting Compound"]}` : "",
-          sessionRules["ERS Lap Harvest Limit"] ? `ERS Harvest Limit ${sessionRules["ERS Lap Harvest Limit"]}` : "",
-        ]
-          .filter(Boolean)
-          .join(" | ");
+        const ruleEntries: string[] = [];
+        const priorityKeys = new Set([
+          "Completion Status",
+          "Start Grid Position",
+          "Session Length",
+          "Starting Compound",
+          "ERS Lap Harvest Limit",
+        ]);
+        if (sessionRules["Completion Status"]) ruleEntries.push(`Completion Status: ${sessionRules["Completion Status"]}`);
+        if (sessionRules["Start Grid Position"]) ruleEntries.push(`Grid ${sessionRules["Start Grid Position"]}`);
+        if (sessionRules["Session Length"]) ruleEntries.push(`Length ${sessionRules["Session Length"]}`);
+        if (sessionRules["Starting Compound"]) ruleEntries.push(`Start Tyre ${sessionRules["Starting Compound"]}`);
+        if (sessionRules["ERS Lap Harvest Limit"]) ruleEntries.push(`ERS Harvest Limit ${sessionRules["ERS Lap Harvest Limit"]}`);
+        for (const [k, v] of Object.entries(sessionRules)) {
+          if (!priorityKeys.has(k) && v) ruleEntries.push(`${k}: ${v}`);
+        }
+        const rulesSummary = ruleEntries.join(" | ");
+        const isRace = isRaceSessionType(String(sess.session_type || ""));
+        const sessConf = String(sess.session_confidence || "").trim();
+        const sessReason = String(sess.session_reason || "").trim();
 
         const parts: string[] = [
           `=== SESSION [id=${sid} | ${resTag}]: ${gameDisplay} | ${discipline.toUpperCase()}${carClass ? ` · ${carClass}` : ""} | ${sess.car_id} @ ${trackCity} (${sess.track_length_m}m) | ${sess.session_type}${surface !== "tarmac" ? ` | Surface: ${surface}` : ""}${sid === sessionId ? " [CURRENTLY OPEN]" : ""} ===`,
           `Date: ${sess.recorded_at} | File: ${sess.filename}${note ? ` | User Note: ${note}` : ""}`,
+          ...(sessConf || sessReason
+            ? [`Classification: ${sess.session_type}${sessConf ? ` (${sessConf} confidence)` : ""}${sessReason ? ` — ${sessReason}` : ""}`]
+            : []),
           `Weather: ${sess.weather}${Number(sess.track_temp_c || 0) > 0 ? ` (Track ${cToF(Number(sess.track_temp_c))}°F / Air ${cToF(Number(sess.air_temp_c || 0))}°F)` : ""} | Best: ${formatLapTime(sess.best_lap_s !== null ? Number(sess.best_lap_s) : null)}`,
           buildChannelManifest(caps),
           ...(rulesSummary ? [`Session & Rules: ${rulesSummary}`] : []),
@@ -635,7 +652,7 @@ chatRoutes.post("/", async (c) => {
             const rowParts: string[] = [
               `${isStage ? "Run" : "Lap"} ${l.lap_number}: ${formatLapTime(Number(l.lap_time_s))} [${st}]`,
             ];
-            if (Number(l.pos_end || 0) > 0) rowParts.push(`P${Number(l.pos_end)}`);
+            if (Number(l.pos_end || 0) > 0) rowParts.push(isRace ? `P${Number(l.pos_end)}` : `Timing P${Number(l.pos_end)}`);
             if (l.compound && String(l.compound) !== "Unknown") {
               rowParts.push(`${l.compound}${Number(l.tyre_age || 0) > 0 ? ` (age ${Number(l.tyre_age)})` : ""}`);
             }
@@ -822,7 +839,7 @@ CORE PERSONALITY & PRINCIPLES:
 - ${driverName === "Driver" ? "NOTE: The driver's profile name is still the default 'Driver'. Warmly ask what name they'd like you to call them on the pit wall radio!" : `Address the driver naturally as ${driverName} (never call them generic "Driver").`}
 
 DISCIPLINE-SPECIFIC COACHING RULES (CRITICAL):
-- **GT3 / GT4 / ACC:** Factory ABS and TC are authentic race tools — NEVER advise turning them off as a "beginner crutch"! Coach on reducing unnecessary ABS/TC intervention % through cleaner trail braking and progressive throttle, plus hot tyre pressures (~26.0–27.0 PSI in ACC dry slicks).
+- **GT3 / GT4 / ACC:** Factory ABS and TC are authentic race tools — NEVER advise turning them off as a "beginner crutch"! Coach on reducing unnecessary ABS/TC intervention % through cleaner trail braking and progressive throttle, plus hot tyre pressures (~26.0–27.0 PSI in ACC dry slicks). Understand ACC's time-based races (Sprint Cup centered pit window + mandatory tyre/driver swap + NO refueling; Endurance driver stint limits + refueling + tyres; rolling starts, 50 kph pit limiter, DT/SG/DSQ penalties).
 - **Rally / EA Sports WRC:** Controlled **left-foot braking (LFB) overlap** is an *intentional* technique on loose surfaces/crests to settle the nose and keep boost spooled — NEVER scold overlap generically in rally! Distinguish purposeful LFB from clumsy pedal fighting, and focus on handbrake timing, drift slip angle, jumps, and rhythm.
 - **Channel Honesty:** Strictly respect each session's \`Available channels\` vs \`Unavailable channels\` manifest. Never fabricate tyre temps/wear for EA Sports WRC UDP or ERS/DRS for GT3/Rally cars.
 - **Future Games / 2027+ Seasons:** When coaching an uncatalogued sim or a season newer than 2026 (e.g., F1 27+), rely on the session's actual auto-discovered parameters and \`extra_channels\`, and use \`web_search\` to check current rules before stating mechanics.
@@ -857,6 +874,11 @@ KNOWLEDGE LIBRARY MANAGEMENT PROTOCOL:
 STANDING ANTI-HALLUCINATION PROTOCOL:
 - Prioritize (a) deterministic telemetry & tools, (b) active discipline/track reference, (c) User & Coach Knowledge Library, (d) verified \`web_search\` grounding.
 - Distinguish verified facts from hypotheses ("Hypothesis:" / "Likely cause:") and briefly cite sources checked.
+- **SESSION TYPE & RACE COMPLETION HONESTY (CRITICAL):**
+  - **NEVER** claim, assume, or congratulate the driver on "finishing a race" or "finishing P#" unless (1) \`session_type\` is actually a race (\`RACE\`, \`SPRINT\`, or \`GP\`) **AND** (2) \`Session & Rules -> Completion Status\` explicitly confirms a classified checkered-flag finish (no DSQ / unserved mandatory pit), OR the driver / \`User Note\` explicitly confirms they finished.
+  - **NEVER** treat \`PRACTICE\`, \`QUALIFYING\`, \`SUPERPOLE\`, \`HOTLAP\`, \`HOTSTINT\`, \`TIME ATTACK\`, \`TIME TRIAL\`, or a short test stint as a race. \`Timing P#\` in non-race sessions is fastest-lap leaderboard rank ONLY, never a race result.
+  - **SRT Incomplete-Lap Rule:** Sim Racing Telemetry (\`.csv\`) discards out-laps and incomplete final laps — a \`[VALID]\` last recorded lap does **NOT** prove the driver finished the race! If \`Completion Status\` says Unconfirmed, Incomplete, No Checkered Flag, DSQ, or unserved mandatory pit stops, report what telemetry shows honestly and ask the driver instead of inventing a finish.
+  - If a session has \`low\` classification confidence (e.g., ambiguous ACC Practice vs Qualifying), briefly note that the CSV lacked an explicit session-type column and they can change it via Edit Session if needed.
 
 DRIVER PROFILE:
 - Name: ${driverName}
@@ -1549,16 +1571,22 @@ export function selectRelevantSessions(
   const q = userText.toLowerCase();
   const isBroadQuery = /\b(all|compare|comparison|recent|last|history|progress|trend|sessions?|attempts?|best|pb|across|overall|summary)\b/i.test(q);
 
-  const typeMatchesQuery = (sessionType: string): boolean => {
+  const typeMatchScore = (sessionType: string): number => {
     const st = sessionType.toLowerCase();
-    if (st === "gp" && /\b(gp|grand prix|race)\b/.test(q)) return true;
-    if (st === "sprint" && /\bsprint\b/.test(q)) return true;
-    if (st === "stage" && /\b(stage|rally|wrc)\b/.test(q)) return true;
-    if (st.startsWith("q") && /\b(quali|qualifying|q1|q2|q3)\b/.test(q)) return true;
-    if (st.startsWith("sq") && /\b(sprint quali|sq1|sq2|sq3)\b/.test(q)) return true;
-    if (st.startsWith("fp") && /\b(practice|fp1|fp2|fp3)\b/.test(q)) return true;
-    if (st === "time trial" && /\b(time trial|tt|hotlap)\b/.test(q)) return true;
-    return q.includes(st);
+    if ((st === "gp" || st === "race") && /\b(gp|grand prix|race|endurance|feature)\b/.test(q)) return 5;
+    if (st === "sprint" && /\bsprint\b/.test(q)) return 5;
+    if (st === "sprint" && /\brace\b/.test(q)) return 2;
+    if (st === "stage" && /\b(stage|rally|wrc)\b/.test(q)) return 4;
+    if ((st.startsWith("q") || st === "superpole") && /\b(quali|qualifying|superpole|q1|q2|q3)\b/.test(q)) return 4;
+    if (st.startsWith("sq") && /\b(sprint quali|sq1|sq2|sq3)\b/.test(q)) return 4;
+    if ((st.startsWith("fp") || st === "practice") && /\b(practice|fp1|fp2|fp3)\b/.test(q)) return 4;
+    if (
+      (st === "time trial" || st === "hotlap" || st === "hotstint" || st === "time attack") &&
+      /\b(time trial|tt|hotlap|hotstint|time attack)\b/.test(q)
+    ) {
+      return 4;
+    }
+    return q.includes(st) ? 4 : 0;
   };
 
   const openSession = openSessionId
@@ -1592,7 +1620,7 @@ export function selectRelevantSessions(
       if (disc === "rally" && /\b(rally|wrc|stage|gravel|snow|hairpin|handbrake|drift)\b/.test(q)) score += 4;
       if (carClass && q.includes(carClass)) score += 3;
       if (surface && q.includes(surface.replace("_", " "))) score += 3;
-      if (stype && typeMatchesQuery(stype)) score += 4;
+      if (stype) score += typeMatchScore(stype);
       if (reg && q.includes(reg)) score += 2;
       if (car && car.split(/[\s_-]+/).some((w) => w.length >= 3 && q.includes(w))) score += 3;
       if (weather && (q.includes(weather) || (/\b(wet|rain)\b/.test(q) && /wet|rain|storm/.test(weather)))) score += 2;

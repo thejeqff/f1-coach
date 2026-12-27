@@ -296,11 +296,23 @@ describe("simUiConfig centralized UI resolution", () => {
 
     const accFilters = getAvailableBrowserTypeFilters([
       { session_type: "PRACTICE" },
+      { session_type: "QUALIFYING" },
+      { session_type: "SPRINT" },
+      { session_type: "RACE" },
       { session_type: "SUPERPOLE" },
       { session_type: "HOTLAP" },
     ]).map((f) => f.id);
-    expect(accFilters).toEqual(["ALL", "QUALI", "PRACTICE", "TIME TRIAL"]);
+    expect(accFilters).toEqual(["ALL", "RACE", "SPRINT", "QUALI", "PRACTICE", "TIME TRIAL"]);
     expect(accFilters).not.toContain("GP");
     expect(accFilters).not.toContain("STAGE");
+
+    const accProfile = resolveSimUiConfig({ sim: "acc", discipline: "gt" });
+    expect(accProfile.editForm.sessionTypes).toEqual(
+      expect.arrayContaining(["PRACTICE", "QUALIFYING", "SPRINT", "RACE", "SUPERPOLE", "HOTLAP", "HOTSTINT"])
+    );
+    expect(matchesBrowserTypeFilter("SPRINT", "SPRINT")).toBe(true);
+    expect(matchesBrowserTypeFilter("RACE", "RACE")).toBe(true);
+    expect(matchesBrowserTypeFilter("QUALIFYING", "QUALI")).toBe(true);
+    expect(matchesBrowserTypeFilter("PRACTICE", "PRACTICE")).toBe(true);
   });
 });

@@ -12,6 +12,7 @@ import {
   type TraceResolution,
 } from "../../shared/types";
 import { cToF, formatLapTime, kgToLbs, kphToMph } from "../../shared/units";
+import { isRaceSessionType } from "../../telemetry/analysisCore";
 import {
   computeInputMetricsFromTracePoints,
   detectLapCorners,
@@ -292,11 +293,12 @@ async function handleGetSessionOverview(
     return true;
   });
 
+  const isRace = isRaceSessionType(String(sess.session_type || ""));
   const res = normalizeResolution(sess.trace_resolution);
   const lapLines = filteredLaps.map((l) => {
     const st = l.is_partial ? "PARTIAL" : l.is_best ? "BEST" : l.is_valid ? "VALID" : "INVALID";
     const cols: string[] = [`${isStage ? "R" : "L"}${l.lap_number} ${formatLapTime(l.lap_time_s)} [${st}]`];
-    if (l.pos_end > 0) cols.push(`P${l.pos_end}`);
+    if (l.pos_end > 0) cols.push(isRace ? `P${l.pos_end}` : `Timing P${l.pos_end}`);
     if (l.compound && l.compound !== "Unknown") cols.push(`${l.compound}${l.tyre_age > 0 ? `(age ${l.tyre_age})` : ""}`);
     cols.push(`Top ${kphToMph(l.max_speed_kph)}mph`);
     if (caps.has_tyre_temps && l.avg_tyre_temp_c > 0) {
@@ -330,6 +332,8 @@ async function handleGetSessionOverview(
     },
   ];
 
+  const sessionRules = constantGroups["Session & Rules"] ?? {};
+
   return {
     sources,
     response: {
@@ -342,6 +346,10 @@ async function handleGetSessionOverview(
       sample_rate_hz: Number(sess.sample_rate_hz || 60),
       trace_resolution: res,
       capabilities: caps,
+      session_type: String(sess.session_type || ""),
+      session_confidence: String(sess.session_confidence || ""),
+      session_reason: String(sess.session_reason || ""),
+      completion_status: sessionRules["Completion Status"] ?? null,
       summary: `${sess.game_display_name} | ${sess.car_id} @ ${sess.track_city} (${sess.track_length_m}m) | ${sess.session_type} | Best ${formatLapTime(sess.best_lap_s !== null ? Number(sess.best_lap_s) : null)} | ${sess.valid_lap_count}/${sess.total_lap_count} valid`,
       date: sess.recorded_at,
       filename: sess.filename,
@@ -350,7 +358,7 @@ async function handleGetSessionOverview(
         Number(sess.track_temp_c || 0) > 0
           ? `${sess.weather} (Track ${cToF(Number(sess.track_temp_c))}°F / Air ${cToF(Number(sess.air_temp_c || 0))}°F)`
           : String(sess.weather || "Unknown"),
-      session_rules: constantGroups["Session & Rules"] ?? {},
+      session_rules: sessionRules,
       auto_discovered_parameters: constantGroups["Auto-Discovered Parameters"] ?? {},
       setup: safeParseJson<Record<string, string>>(sess.setup_json, {}),
       assists: safeParseJson<Record<string, string>>(sess.assists_json, {}),

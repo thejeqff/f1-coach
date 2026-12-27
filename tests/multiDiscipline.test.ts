@@ -9,11 +9,13 @@ import {
   detectLapCorners60Hz,
 } from "../src/telemetry/analysisCore";
 import {
+  isAccMissingSessionRules,
   moveBundleToProcessed,
   scanFolderForSync,
   type DirectoryHandleLike,
   type FileHandleLike,
 } from "../src/client/folderSync";
+import { getDisciplineMechanicsGuide } from "../src/shared/disciplineReferenceData";
 import { inferSessionCapabilities, type KnownTelemetryFile, type ParsedSessionPayload } from "../src/shared/types";
 import { buildPbKey, telemetryRoutes } from "../src/worker/routes/telemetry";
 import { buildChannelManifest, selectRelevantSessions } from "../src/worker/routes/chat";
@@ -634,5 +636,389 @@ describe("Multi-discipline telemetry & future-proofing", () => {
     expect(adapter.canHandle(probe("F12026-1746605532257.csv", ["lap_number", "activeAero_mode", "regulations_2026"]))).toBe(true);
     expect(adapter.canHandle(probe("F12027-1800000000000.csv", ["lap_number", "ers_store_energy"]))).toBe(true);
     expect(adapter.canHandle(probe("ACC-1746605532257.csv", ["lapNum", "tc_lvl", "abs_lvl", "ers_store"]))).toBe(false);
+  });
+
+  function buildAccCsvFile(
+    filename: string,
+    lapsSpec: Array<{
+      lapNum: number;
+      lapFlag?: number;
+      startSpdMs?: number;
+      cruiseSpdMs?: number;
+      fuelStart?: number;
+      fuelEnd?: number;
+      pos?: number | ((i: number) => number);
+      flags?: number | ((i: number) => number);
+      penaltyType?: number;
+      penalties?: number;
+      pitStatus?: number | ((i: number) => number);
+      mandatoryPit?: number | ((i: number) => number);
+      missingPits?: number | ((i: number) => number);
+      pitWinStart?: number;
+      pitWinEnd?: number;
+      ai?: number | ((i: number) => number);
+      networkGame?: number;
+      tyreSet?: number;
+      rows?: number;
+    }>
+  ): File {
+    const header = [
+      "validBin", "carId", "trackId", "trackLength", "lapNum", "lapFlag", "lap_distance", "lap_time",
+      "velocity_X", "velocity_Y", "velocity_Z", "throttle", "brake", "clutch", "steering",
+      "gear", "rpm", "gforce_X", "gforce_Y", "world_position_X", "world_position_Y",
+      "tyre_press_0", "tyre_press_1", "tyre_press_2", "tyre_press_3",
+      "tyre_tempCore_0", "tyre_tempCore_1", "tyre_tempCore_2", "tyre_tempCore_3",
+      "abs", "traction_ctrl", "tc_lvl", "abs_lvl", "fuel", "race_position",
+      "flags_status", "penalty_type", "penalties", "pit_status", "mandatory_pit", "missing_pits",
+      "pit_win_start", "pit_win_end", "ai", "networkGame", "tyre_set",
+    ];
+    const lines = [header.join("\t")];
+    for (const lp of lapsSpec) {
+      const n = lp.rows ?? 30;
+      const startSpd = lp.startSpdMs ?? 55;
+      const cruiseSpd = lp.cruiseSpdMs ?? 55;
+      const fStart = lp.fuelStart ?? 40;
+      const fEnd = lp.fuelEnd ?? fStart - 2.5;
+      for (let i = 0; i < n; i++) {
+        const frac = i / Math.max(1, n - 1);
+        const spd = i < 3 ? startSpd : cruiseSpd;
+        const pos = typeof lp.pos === "function" ? lp.pos(i) : lp.pos ?? 1;
+        const flags = typeof lp.flags === "function" ? lp.flags(i) : lp.flags ?? 0;
+        const pitStatus = typeof lp.pitStatus === "function" ? lp.pitStatus(i) : lp.pitStatus ?? 0;
+        const mandatoryPit = typeof lp.mandatoryPit === "function" ? lp.mandatoryPit(i) : lp.mandatoryPit ?? 0;
+        const missingPits = typeof lp.missingPits === "function" ? lp.missingPits(i) : lp.missingPits ?? -1;
+        const ai = typeof lp.ai === "function" ? lp.ai(i) : lp.ai ?? 0;
+        lines.push([
+          "1", "bmw_m4_gt3", "Monza", "5793", String(lp.lapNum), String(lp.lapFlag ?? 0),
+          String(Math.round(frac * 5700)), (frac * 108).toFixed(3),
+          spd.toFixed(1), "0", "0", "1", "0", "1", "0",
+          "5", "6800", "0.2", "0.1", String(i * 15), String(Math.sin(i / 4) * 30),
+          "184000", "184000", "184000", "184000",
+          "82", "82", "81", "81",
+          "0", "0", "5", "5", (fStart + (fEnd - fStart) * frac).toFixed(2), String(pos),
+          String(flags), String(lp.penaltyType ?? 0), String(lp.penalties ?? 0), String(pitStatus),
+          String(mandatoryPit), String(missingPits),
+          String(lp.pitWinStart ?? -1), String(lp.pitWinEnd ?? -1), String(ai),
+          String(lp.networkGame ?? 0), String(lp.tyreSet ?? 1),
+        ].join("\t"));
+      }
+    }
+    return new File([lines.join("\n")], filename);
+  }
+
+  it("classifies ACC Sprint (finished), Race (incomplete), Race (DSQ), Pit-Window Practice trap, Qualifying, and filename hints", async () => {
+    // 1. ACC Sprint finished (lapFlag=1 rolling start, active pit window, mandatory pit completed, checkered flag)
+    const sprintFile = buildAccCsvFile("ACC-1746605532258.csv", [
+      { lapNum: 0, lapFlag: 1, startSpdMs: 19, cruiseSpdMs: 55, pos: 8, flags: (i) => (i < 2 ? 7 : 0), missingPits: 1, mandatoryPit: 0, pitWinStart: 120000, pitWinEnd: 480000, ai: (i) => (i < 2 ? 1 : 0), tyreSet: 1 },
+      { lapNum: 1, lapFlag: 0, startSpdMs: 55, cruiseSpdMs: 55, pos: 7, pitStatus: (i) => (i >= 10 && i <= 14 ? 1 : 0), missingPits: (i) => (i >= 14 ? 0 : 1), mandatoryPit: (i) => (i >= 14 ? 1 : 0), pitWinStart: 120000, pitWinEnd: 480000, tyreSet: 2 },
+      { lapNum: 2, lapFlag: 0, startSpdMs: 55, cruiseSpdMs: 55, pos: 6, flags: (i) => (i >= 27 ? 5 : 0), missingPits: 0, mandatoryPit: 1, pitWinStart: 120000, pitWinEnd: 480000, tyreSet: 2 },
+    ]);
+    const sprintRes = await parseTelemetryFile({ file: sprintFile });
+    expect(sprintRes.payload.session_type).toBe("SPRINT");
+    expect(sprintRes.payload.session_confidence).toBe("high");
+    expect(sprintRes.payload.laps.every((l) => l.is_valid)).toBe(true); // lapFlag=1 NOT treated as invalid
+    expect(sprintRes.payload.laps).toHaveLength(3);
+    expect(sprintRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toBe("Race Finished (Checkered Flag Observed)");
+    expect(sprintRes.payload.constant_groups["Session & Rules"]?.["Mandatory Pit Stop"]).toBe("Completed");
+    expect(sprintRes.payload.constant_groups["Session & Rules"]?.["Pit Window"]).toContain("6m 00s");
+    expect(sprintRes.payload.events.some((e) => e.category === "PIT" && e.message.includes("Mandatory pit stop completed"))).toBe(true);
+    expect(sprintRes.payload.events.some((e) => e.category === "FLAG" && e.message.includes("Checkered flag"))).toBe(true);
+    expect(sprintRes.payload.preamble_text).toContain("[SESSION & RULES]");
+
+    // 2. ACC Race incomplete (rolling start, mid-lap overtakes, unserved mandatory pit, NO checkered flag)
+    const incompleteRaceFile = buildAccCsvFile("ACC-1746605532259.csv", [
+      { lapNum: 0, startSpdMs: 19, cruiseSpdMs: 55, pos: (i) => (i >= 8 && i <= 20 ? 9 : 10), missingPits: 1, mandatoryPit: 0, pitWinStart: -1, pitWinEnd: -1 },
+      { lapNum: 1, startSpdMs: 55, cruiseSpdMs: 55, pos: (i) => (i >= 10 && i <= 22 ? 8 : 9), missingPits: 1, mandatoryPit: 0, pitWinStart: -1, pitWinEnd: -1 },
+    ]);
+    const incRes = await parseTelemetryFile({ file: incompleteRaceFile });
+    expect(incRes.payload.session_type).toBe("RACE");
+    expect(incRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Incomplete / Did Not Finish");
+    expect(incRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("1 Mandatory Pit Stop(s) Unserved");
+    expect(incRes.payload.constant_groups["Session & Rules"]?.["Position Context"]).toContain("NOT confirmed finish");
+
+    // 3. ACC Race DSQ (penalty_type=13 + black flag)
+    const dsqRaceFile = buildAccCsvFile("ACC-1746605532260.csv", [
+      { lapNum: 0, startSpdMs: 19, cruiseSpdMs: 55, pos: 5, penaltyType: 13, flags: 3, missingPits: 1, mandatoryPit: 0 },
+      { lapNum: 1, startSpdMs: 55, cruiseSpdMs: 55, pos: 5, penaltyType: 13, flags: 3, missingPits: 1, mandatoryPit: 0 },
+    ]);
+    const dsqRes = await parseTelemetryFile({ file: dsqRaceFile });
+    expect(dsqRes.payload.session_type).toBe("RACE");
+    expect(dsqRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Disqualified (DSQ");
+    expect(dsqRes.payload.events.some((e) => e.category === "PENALTY" && e.message.includes("Ignored Mandatory Pit Stop"))).toBe(true);
+    expect(dsqRes.payload.events.some((e) => e.category === "FLAG" && e.message.includes("Black flag"))).toBe(true);
+
+    // 4. ACC Sprint weekend Practice pit-window trap (pit_win_* populated in static memory during solo flying-start Practice!)
+    const trapPracticeFile = buildAccCsvFile("ACC-1746605532261.csv", [
+      { lapNum: 0, startSpdMs: 55, cruiseSpdMs: 55, fuelStart: 62, fuelEnd: 59, pos: 1, pitWinStart: 120000, pitWinEnd: 480000, missingPits: -1 },
+      { lapNum: 1, startSpdMs: 55, cruiseSpdMs: 55, fuelStart: 59, fuelEnd: 56, pos: 1, pitWinStart: 120000, pitWinEnd: 480000, missingPits: -1 },
+    ]);
+    const trapRes = await parseTelemetryFile({ file: trapPracticeFile });
+    expect(trapRes.payload.session_type).toBe("PRACTICE");
+    expect(trapRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Non-Race Session");
+    expect(trapRes.payload.constant_groups["Session & Rules"]?.["Pit Window"]).toBeUndefined();
+
+    // 5. ACC Qualifying (multi-car short low-fuel run, checkered flag at session timer end)
+    const qualiFile = buildAccCsvFile("ACC-1746605532262.csv", [
+      { lapNum: 0, startSpdMs: 55, cruiseSpdMs: 55, fuelStart: 22, fuelEnd: 19.5, pos: 4 },
+      { lapNum: 1, startSpdMs: 55, cruiseSpdMs: 55, fuelStart: 19.5, fuelEnd: 17, pos: 3 },
+      { lapNum: 2, startSpdMs: 55, cruiseSpdMs: 55, fuelStart: 17, fuelEnd: 14.5, pos: 2, flags: (i) => (i >= 27 ? 5 : 0) },
+    ]);
+    const qualiRes = await parseTelemetryFile({ file: qualiFile });
+    expect(qualiRes.payload.session_type).toBe("QUALIFYING");
+    expect(qualiRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Non-Race Session (Qualifying)");
+    expect(qualiRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("NOT a race finish");
+    expect(qualiRes.payload.preamble_text).toContain("Timing P2");
+
+    // 6. ACC filename hints
+    const fnSprint = await parseTelemetryFile({ file: buildAccCsvFile("ACC-Monza-Sprint.csv", [{ lapNum: 0 }]) });
+    expect(fnSprint.payload.session_type).toBe("SPRINT");
+    expect(fnSprint.payload.session_confidence).toBe("high");
+    const fnQuali = await parseTelemetryFile({ file: buildAccCsvFile("ACC-BrandsHatch-Quali.csv", [{ lapNum: 0 }]) });
+    expect(fnQuali.payload.session_type).toBe("QUALIFYING");
+    expect(fnQuali.payload.session_confidence).toBe("high");
+  });
+
+  it("upgrades non-manual 60Hz ACC sessions in place on re-upload while preserving manual edits and notes", async () => {
+    const sessions = new Map<string, Record<string, unknown>>([
+      [
+        "old-acc-auto",
+        {
+          id: "old-acc-auto",
+          sim: "acc",
+          game_display_name: "Assetto Corsa Competizione (SRT)",
+          filename: "ACC-1746605599999.csv",
+          car_id: "BMW M4 GT3",
+          track_raw: "Monza",
+          track_city: "Monza",
+          track_length_m: 5793,
+          regulation_year: "",
+          discipline: "gt",
+          car_class: "GT3",
+          session_format: "circuit",
+          surface_type: "tarmac",
+          sample_rate_hz: 60,
+          capabilities_json: JSON.stringify(inferSessionCapabilities({ sim: "acc", discipline: "gt" })),
+          constant_groups_json: "{}",
+          session_type: "PRACTICE",
+          session_confidence: "medium",
+          session_reason: "old parser",
+          game_mode_label: "Practice",
+          recorded_at: "2026-12-01T12:00:00.000Z",
+          weather: "Dry",
+          track_temp_c: 25,
+          air_temp_c: 20,
+          best_lap_s: 108.5,
+          valid_lap_count: 3,
+          total_lap_count: 3,
+          user_notes: "My Monza sprint",
+          r2_trace_key: "traces/old-acc-auto.json",
+          trace_resolution: "60hz",
+          source_file_size: 15000,
+          created_at: "2026-12-01T12:00:00.000Z",
+        },
+      ],
+      [
+        "old-acc-manual",
+        {
+          id: "old-acc-manual",
+          sim: "acc",
+          game_display_name: "Assetto Corsa Competizione (SRT)",
+          filename: "ACC-1746605588888.csv",
+          car_id: "BMW M4 GT3",
+          track_raw: "Imola",
+          track_city: "Imola",
+          track_length_m: 4959,
+          regulation_year: "",
+          discipline: "gt",
+          car_class: "GT3",
+          session_format: "circuit",
+          surface_type: "tarmac",
+          sample_rate_hz: 60,
+          capabilities_json: JSON.stringify(inferSessionCapabilities({ sim: "acc", discipline: "gt" })),
+          constant_groups_json: "{}",
+          session_type: "QUALIFYING",
+          session_confidence: "manual",
+          session_reason: "Manually edited by user",
+          game_mode_label: "Qualifying",
+          recorded_at: "2026-12-02T12:00:00.000Z",
+          weather: "Dry",
+          track_temp_c: 25,
+          air_temp_c: 20,
+          best_lap_s: 109.1,
+          valid_lap_count: 2,
+          total_lap_count: 2,
+          user_notes: "Keep manual Quali",
+          r2_trace_key: "traces/old-acc-manual.json",
+          trace_resolution: "60hz",
+          source_file_size: 14000,
+          created_at: "2026-12-02T12:00:00.000Z",
+        },
+      ],
+    ]);
+
+    const db = {
+      prepare(sql: string) {
+        let params: unknown[] = [];
+        const stmt = {
+          bind(...args: unknown[]) { params = args; return stmt; },
+          async first() {
+            if (sql.includes("FROM sessions") && sql.includes("LOWER(filename) = LOWER(?)")) {
+              const [fn, rec, city] = params as [string, string, string];
+              for (const s of sessions.values()) {
+                if (String(s.filename).toLowerCase() === fn.toLowerCase() && (s.recorded_at === rec || s.track_city === city)) {
+                  return { ...s };
+                }
+              }
+              return null;
+            }
+            if (sql.includes("FROM driver_profile")) return { latest_assists_json: "{}", assists_by_sim_json: "{}", track_pbs_json: "{}" };
+            return null;
+          },
+          async all() {
+            if (sql.includes("FROM sessions")) return { results: [...sessions.values()] };
+            return { results: [] };
+          },
+          async run() {
+            if (sql.startsWith("UPDATE sessions") && sql.includes("SET sim = ?, game_display_name = ?")) {
+              const [
+                sim, game_display_name, car_id, track_raw, track_city, track_length_m,
+                regulation_year, discipline, car_class, session_format, surface_type,
+                sample_rate_hz, capabilities_json, session_type, session_confidence,
+                session_reason, game_mode_label, weather, track_temp_c, air_temp_c,
+                best_lap_s, valid_lap_count, total_lap_count, constant_groups_json,
+                assists_json, setup_json, events_json, preamble_text, r2_trace_key,
+                source_file_size, id,
+              ] = params;
+              const s = sessions.get(String(id));
+              if (s) {
+                Object.assign(s, {
+                  sim, game_display_name, car_id, track_raw, track_city, track_length_m,
+                  regulation_year, discipline, car_class, session_format, surface_type,
+                  sample_rate_hz, capabilities_json, session_type, session_confidence,
+                  session_reason, game_mode_label, weather, track_temp_c, air_temp_c,
+                  best_lap_s, valid_lap_count, total_lap_count, constant_groups_json,
+                  assists_json, setup_json, events_json, preamble_text, r2_trace_key,
+                  trace_resolution: "adaptive_650", source_file_size,
+                });
+              }
+            }
+            return { success: true };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+        for (const s of stmts) await s.run();
+      },
+    } as unknown as D1Database;
+    const env = { DB: db, TELEMETRY_BUCKET: { async put() {}, async get() { return null; } } } as unknown as Env;
+
+    const fnRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const fnBody = (await fnRes.json()) as { files: KnownTelemetryFile[] };
+    const autoKnown = fnBody.files.find((f) => f.filename === "ACC-1746605599999.csv")!;
+    expect(autoKnown.has_session_rules).toBe(false);
+    expect(isAccMissingSessionRules(autoKnown.filename, autoKnown)).toBe(true);
+
+    const upgradedPayload: ParsedSessionPayload = {
+      sim: "acc",
+      game_display_name: "Assetto Corsa Competizione (SRT)",
+      filename: "ACC-1746605599999.csv",
+      car_id: "BMW M4 GT3",
+      track_raw: "Monza",
+      track_city: "Monza",
+      track_length_m: 5793,
+      regulation_year: "",
+      discipline: "gt",
+      car_class: "GT3",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      capabilities: inferSessionCapabilities({ sim: "acc", discipline: "gt" }),
+      session_type: "SPRINT",
+      session_confidence: "high",
+      session_reason: "Inferred Sprint",
+      game_mode_label: "Sprint",
+      recorded_at: "2026-12-01T12:00:00.000Z",
+      weather: "Dry",
+      track_temp_c: 25,
+      air_temp_c: 20,
+      best_lap_s: 108.5,
+      valid_lap_count: 3,
+      total_lap_count: 3,
+      constant_groups: {
+        "Session & Rules": {
+          "Session Type": "SPRINT (Sprint)",
+          "Completion Status": "Race Finished (Checkered Flag Observed)",
+          "Checkered Flag": "Observed",
+        },
+      },
+      assists: {},
+      setup: {},
+      events: [],
+      preamble_text: "",
+      laps: [],
+      traces: [],
+      source_file_size: 15000,
+    };
+
+    const upRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(upgradedPayload) },
+      env
+    );
+    expect(await upRes.json()).toMatchObject({ id: "old-acc-auto", status: "upgraded", upgraded: true });
+    const savedAuto = sessions.get("old-acc-auto")!;
+    expect(savedAuto.session_type).toBe("SPRINT");
+    expect(savedAuto.user_notes).toBe("My Monza sprint");
+    expect(String(savedAuto.constant_groups_json)).toContain("Race Finished (Checkered Flag Observed)");
+
+    // Second upload skips as duplicate once 60hz committed
+    savedAuto.trace_resolution = "60hz";
+    const dupRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(upgradedPayload) },
+      env
+    );
+    expect(await dupRes.json()).toEqual({ id: "old-acc-auto", status: "duplicate", skipped: true });
+
+    // Manual edit preserved on re-upload while Session & Rules backfill cleanly
+    const manualPayload: ParsedSessionPayload = {
+      ...upgradedPayload,
+      filename: "ACC-1746605588888.csv",
+      track_city: "Imola",
+      recorded_at: "2026-12-02T12:00:00.000Z",
+      session_type: "RACE",
+    };
+    const manRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(manualPayload) },
+      env
+    );
+    expect(await manRes.json()).toMatchObject({ id: "old-acc-manual", status: "upgraded", upgraded: true });
+    const savedManual = sessions.get("old-acc-manual")!;
+    expect(savedManual.session_type).toBe("QUALIFYING");
+    expect(savedManual.session_confidence).toBe("manual");
+    expect(savedManual.user_notes).toBe("Keep manual Quali");
+    expect(String(savedManual.constant_groups_json)).toContain("Non-Race Session (QUALIFYING)");
+  });
+
+  it("matches ACC session types in selectRelevantSessions and includes GT3/ACC race rules in coach guide", () => {
+    const sessions = [
+      { id: "p", sim: "acc", discipline: "gt", track_city: "Monza", session_type: "PRACTICE", car_id: "BMW M4 GT3", recorded_at: "2026-12-01" },
+      { id: "q", sim: "acc", discipline: "gt", track_city: "Monza", session_type: "QUALIFYING", car_id: "BMW M4 GT3", recorded_at: "2026-12-02" },
+      { id: "s", sim: "acc", discipline: "gt", track_city: "Monza", session_type: "SPRINT", car_id: "BMW M4 GT3", recorded_at: "2026-12-03" },
+      { id: "r", sim: "acc", discipline: "gt", track_city: "Spa", session_type: "RACE", car_id: "BMW M4 GT3", recorded_at: "2026-12-04" },
+    ];
+    expect(selectRelevantSessions(sessions, null, "How was my sprint?", 1)[0].id).toBe("s");
+    expect(selectRelevantSessions(sessions, null, "Review my endurance race", 1)[0].id).toBe("r");
+    expect(selectRelevantSessions(sessions, null, "Check my quali lap", 1)[0].id).toBe("q");
+    expect(selectRelevantSessions(sessions, null, "Look at my practice stint", 1)[0].id).toBe("p");
+
+    const guide = getDisciplineMechanicsGuide({ discipline: "gt", sim: "acc", gameDisplayName: "ACC" });
+    expect(guide).toContain("countdown clock");
+    expect(guide).toContain("Pit Window");
+    expect(guide).toContain("NO refueling");
+    expect(guide).toContain("driver stint timers");
+    expect(guide).toContain("discards out-laps and incomplete laps");
   });
 });

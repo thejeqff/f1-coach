@@ -17,7 +17,10 @@ import {
   createEmptyFullLapTrace,
   detectLapCorners60Hz,
   downsampleLapTrace,
+  extractSessionTypeHintFromText,
+  formatDurationHuman,
   inferDisciplineFromTelemetry,
+  isRaceSessionType,
   reconstructTrackMapXY,
   recordExtraChannelSample,
   round1,
@@ -567,6 +570,44 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       constantGroups["Auto-Discovered Parameters"] = autoConstants;
     }
 
+    let sessionType = sessionFormat === "stage" ? "STAGE" : "PRACTICE";
+    let gameModeLabel = meta["session"] || (sessionFormat === "stage" ? "Stage" : "Practice");
+    let sessionConfidence: "high" | "medium" | "low" = "low";
+    let classificationBasis = "No explicit session metadata or filename hint (defaulted to Practice)";
+    if (sessionFormat !== "stage") {
+      const hintCandidates: Array<{ label: string; text?: string }> = [
+        { label: "CSV Session", text: meta["session"] },
+        { label: "CSV Session Type", text: meta["session type"] },
+        { label: "CSV Event", text: meta["event"] },
+        { label: "Filename", text: file.name },
+      ];
+      for (const cand of hintCandidates) {
+        if (!cand.text) continue;
+        const hint = extractSessionTypeHintFromText(cand.text, simGuess);
+        if (hint) {
+          sessionType = hint.sessionType;
+          gameModeLabel = hint.gameModeLabel;
+          sessionConfidence = "high";
+          classificationBasis = `${cand.label} hint ("${hint.matchedToken}")`;
+          break;
+        }
+      }
+    } else {
+      classificationBasis = "Stage format telemetry";
+    }
+
+    const totalDrivingTimeS = round1(laps.reduce((s, l) => s + l.lap_time_s, 0));
+    const isRace = isRaceSessionType(sessionType);
+    const completionStatus = isRace
+      ? "Unconfirmed Finish — Generic CSV export does not include checkered-flag/finish telemetry (verify with driver)"
+      : `Non-Race Session (${gameModeLabel}) — Practice/Qualifying/Stint Only (NOT a race finish)`;
+    constantGroups["Session & Rules"] = {
+      "Session Type": `${sessionType} (${gameModeLabel})`,
+      "Completion Status": completionStatus,
+      "Recorded Driving Time": `${formatDurationHuman(totalDrivingTimeS)} (${laps.length} recorded ${sessionFormat === "stage" ? "run" : "lap"}${laps.length === 1 ? "" : "s"})`,
+      "Classification Basis": classificationBasis,
+    };
+
     const basePayload: Omit<ParsedSessionPayload, "preamble_text"> = {
       sim: simGuess,
       game_display_name: displayGuess,
@@ -581,10 +622,10 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       surface_type: "tarmac",
       sample_rate_hz: sampleRateHz,
       capabilities: caps,
-      session_type: sessionFormat === "stage" ? "STAGE" : "PRACTICE",
-      session_confidence: "low",
-      session_reason: `Generic CSV auto-detected (${headers.length} cols @ ${sampleRateHz} Hz)`,
-      game_mode_label: meta["session"] || "Session",
+      session_type: sessionType,
+      session_confidence: sessionConfidence,
+      session_reason: `Generic CSV auto-detected (${headers.length} cols @ ${sampleRateHz} Hz) · ${classificationBasis}`,
+      game_mode_label: gameModeLabel,
       recorded_at: recordedAt,
       weather: "Dry",
       track_temp_c: 0,

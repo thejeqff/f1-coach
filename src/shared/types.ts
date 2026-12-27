@@ -406,6 +406,7 @@ export interface KnownTelemetryFile {
   total_lap_count: number;
   companion_count?: number;
   has_capabilities?: boolean;
+  has_session_rules?: boolean;
 }
 
 export interface ParsedSessionPayload {

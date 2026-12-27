@@ -19,7 +19,10 @@ import {
   createEmptyFullLapTrace,
   detectLapCorners60Hz,
   downsampleLapTrace,
+  extractSessionTypeHintFromText,
+  formatDurationHuman,
   inferDisciplineFromTelemetry,
+  isRaceSessionType,
   reconstructTrackMapXY,
   recordExtraChannelSample,
   round1,
@@ -61,6 +64,7 @@ interface MotecParsed {
   shortComment: string;
   eventName: string;
   sessionName: string;
+  eventComment: string;
   vehicleType: string;
   channels: MotecChannel[];
   durationS: number;
@@ -113,10 +117,12 @@ export function parseMotecLdBuffer(buffer: ArrayBuffer): MotecParsed {
 
   let eventName = "";
   let sessionName = "";
+  let eventComment = "";
   let vehicleType = "";
   if (eventPtr > 0 && eventPtr + 1154 <= bytes.length) {
     eventName = readCStr(bytes, eventPtr, 64);
     sessionName = readCStr(bytes, eventPtr + 64, 64);
+    eventComment = readCStr(bytes, eventPtr + 128, 1024);
     const venuePtr = dv.getUint16(eventPtr + 1152, true);
     if (venuePtr > 0 && venuePtr + 1100 <= bytes.length) {
       const vName = readCStr(bytes, venuePtr, 64);
@@ -195,6 +201,7 @@ export function parseMotecLdBuffer(buffer: ArrayBuffer): MotecParsed {
     shortComment,
     eventName,
     sessionName,
+    eventComment,
     vehicleType,
     channels,
     durationS,
@@ -822,6 +829,47 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
       constantGroups["Auto-Discovered Parameters"] = autoConstants;
     }
 
+    let sessionType = sessionFormat === "stage" ? "STAGE" : "PRACTICE";
+    let gameModeLabel = parsed.sessionName || (sessionFormat === "stage" ? "Stage" : "Practice");
+    let sessionConfidence: "high" | "medium" | "low" = ldxFile ? "medium" : "low";
+    let classificationBasis = "No explicit session metadata or filename hint (defaulted to Practice)";
+    if (sessionFormat !== "stage") {
+      const hintCandidates: Array<{ label: string; text?: string }> = [
+        { label: "MoTeC Session", text: parsed.sessionName },
+        { label: ".ldx Session", text: ldxDetails["Session"] },
+        { label: ".ldx Event", text: ldxDetails["Event"] },
+        { label: "MoTeC Event", text: parsed.eventName },
+        { label: "MoTeC Short Comment", text: parsed.shortComment },
+        { label: "MoTeC Event Comment", text: parsed.eventComment },
+        { label: "Filename", text: file.name },
+      ];
+      for (const cand of hintCandidates) {
+        if (!cand.text) continue;
+        const hint = extractSessionTypeHintFromText(cand.text, simInfo.sim);
+        if (hint) {
+          sessionType = hint.sessionType;
+          gameModeLabel = hint.gameModeLabel;
+          sessionConfidence = "high";
+          classificationBasis = `${cand.label} hint ("${hint.matchedToken}")`;
+          break;
+        }
+      }
+    } else {
+      classificationBasis = "Stage format telemetry";
+    }
+
+    const totalDrivingTimeS = round1(laps.reduce((s, l) => s + l.lap_time_s, 0));
+    const isRace = isRaceSessionType(sessionType);
+    const completionStatus = isRace
+      ? "Unconfirmed Finish — MoTeC .ld logs stint channels up to the Telemetry Laps cap and does not include checkered-flag/finish telemetry (verify with driver)"
+      : `Non-Race Session (${gameModeLabel}) — Practice/Qualifying/Stint Only (NOT a race finish)`;
+    constantGroups["Session & Rules"] = {
+      "Session Type": `${sessionType} (${gameModeLabel})`,
+      "Completion Status": completionStatus,
+      "Recorded Driving Time": `${formatDurationHuman(totalDrivingTimeS)} (${laps.length} recorded ${sessionFormat === "stage" ? "run" : "lap"}${laps.length === 1 ? "" : "s"})`,
+      "Classification Basis": classificationBasis,
+    };
+
     const basePayload: Omit<ParsedSessionPayload, "preamble_text"> = {
       sim: simInfo.sim,
       game_display_name: simInfo.display,
@@ -837,10 +885,10 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
       surface_type: "tarmac",
       sample_rate_hz: sampleRateHz,
       capabilities: caps,
-      session_type: sessionFormat === "stage" ? "STAGE" : "PRACTICE",
-      session_confidence: ldxFile ? "high" : "medium",
-      session_reason: `${simInfo.display} · ${parsed.channels.length} ch @ ${sampleRateHz} Hz${ldxFile ? " + .ldx beacons" : " (no .ldx)"}`,
-      game_mode_label: parsed.sessionName || (sessionFormat === "stage" ? "Stage" : "Practice"),
+      session_type: sessionType,
+      session_confidence: sessionConfidence,
+      session_reason: `${simInfo.display} · ${parsed.channels.length} ch @ ${sampleRateHz} Hz${ldxFile ? " + .ldx beacons" : " (no .ldx)"} · ${classificationBasis}`,
+      game_mode_label: gameModeLabel,
       recorded_at: recordedAt,
       weather: "Dry",
       track_temp_c: 0,

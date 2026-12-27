@@ -201,8 +201,9 @@ export const SIM_UI_PROFILES: Record<string, SimUiProfile> = {
     sessionTypes: [
       "PRACTICE",
       "QUALIFYING",
-      "SUPERPOLE",
+      "SPRINT",
       "RACE",
+      "SUPERPOLE",
       "HOTLAP",
       "HOTSTINT",
       "TIME ATTACK",

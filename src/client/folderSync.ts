@@ -200,6 +200,17 @@ export function isLegacyNonF1NeedingReparse(
   );
 }
 
+export function isAccMissingSessionRules(
+  filename: string,
+  existing?: KnownTelemetryFile
+): boolean {
+  return Boolean(
+    existing &&
+      existing.has_session_rules === false &&
+      (existing.sim === "acc" || /^acc[-_]/i.test(filename))
+  );
+}
+
 /**
  * Rich multi-format folder scan pairing sibling `.ld` + `.ldx` files, skipping
  * `Processed/` subfolders, and separating files to upload vs already-uploaded
@@ -287,6 +298,8 @@ export async function scanFolderForSync(
       } else if (isLd && compFiles.length > (existing.companion_count ?? 0)) {
         discovered.push({ bundle, priority: 1 });
       } else if (isLegacyNonF1NeedingReparse(p.handle.name, existing)) {
+        discovered.push({ bundle, priority: 1 });
+      } else if (isAccMissingSessionRules(p.handle.name, existing)) {
         discovered.push({ bundle, priority: 1 });
       } else if (existing.trace_resolution !== "60hz") {
         discovered.push({ bundle, priority: 2 });

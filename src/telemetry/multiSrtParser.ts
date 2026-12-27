@@ -23,7 +23,10 @@ import {
   createEmptyFullLapTrace,
   detectLapCorners60Hz,
   downsampleLapTrace,
+  extractSessionTypeHintFromText,
+  formatDurationHuman,
   inferDisciplineFromTelemetry,
+  isRaceSessionType,
   reconstructTrackMapXY,
   recordExtraChannelSample,
   selectExtraChannels,
@@ -93,6 +96,271 @@ const ACC_PAD_LABELS: Record<number, string> = {
   2: "Pad 3 (Wet/Low-Temp)",
   3: "Pad 4",
 };
+
+const ACC_FLAG_LABELS: Record<number, string> = {
+  0: "None",
+  1: "Blue flag",
+  2: "Yellow flag",
+  3: "Black flag (Disqualified)",
+  4: "White flag (final lap)",
+  5: "Checkered flag waved",
+  6: "Penalty flag",
+  7: "Green flag",
+  8: "Mechanical (orange/black) flag",
+};
+
+const ACC_PENALTY_LABELS: Record<number, string> = {
+  1: "Drive-Through (Track Cutting)",
+  2: "Stop & Go 10s (Track Cutting)",
+  3: "Stop & Go 20s (Track Cutting)",
+  4: "Stop & Go 30s (Track Cutting)",
+  5: "Disqualified (Track Cutting)",
+  6: "Best Lap Removed (Track Cutting)",
+  7: "Drive-Through (Pit Speeding)",
+  8: "Stop & Go 10s (Pit Speeding)",
+  9: "Stop & Go 20s (Pit Speeding)",
+  10: "Stop & Go 30s (Pit Speeding)",
+  11: "Disqualified (Pit Speeding)",
+  12: "Best Lap Removed (Pit Speeding)",
+  13: "Disqualified (Ignored Mandatory Pit Stop)",
+  14: "Post-Race Time Penalty",
+  15: "Disqualified (Trolling)",
+  16: "Disqualified (Pit Entry Violation)",
+  17: "Disqualified (Pit Exit Violation)",
+  18: "Disqualified (Wrong Way)",
+  19: "Drive-Through (Ignored Driver Stint)",
+  20: "Disqualified (Ignored Driver Stint)",
+  21: "Disqualified (Exceeded Driver Stint Limit)",
+  22: "Disqualified (Pit Speeding / Rule Violation)",
+};
+
+const ACC_RACE_ONLY_PENALTIES = new Set([1, 2, 3, 4, 7, 8, 9, 10, 13, 14, 19, 20, 21]);
+const ACC_DSQ_PENALTIES = new Set([5, 11, 13, 15, 16, 17, 18, 20, 21, 22]);
+
+export interface AccSessionClassificationInput {
+  isAcc: boolean;
+  sim: string;
+  filename: string;
+  gameModeCode: number;
+  gameModeRawStr: string;
+  sawRaceStartFlag: boolean;
+  hadRaceOnlyPenalty: boolean;
+  mandatoryPitFlippedToDone: boolean;
+  missingPitsDecremented: boolean;
+  rollingStartDetected: boolean;
+  sawGreenStartFlag: boolean;
+  midLapPosGains: number;
+  pitLaneVisits: number;
+  maxMissingPits: number;
+  pitWindowConfigured: boolean;
+  refueledMidSession: boolean;
+  totalDrivingTimeS: number;
+  lapCount: number;
+  maxPos: number;
+  hasFuelPositive: boolean;
+  firstLapStartFuel: number;
+  allLapsSameStartFuel: boolean;
+  lap1StartSpeed: number;
+  networkGame: number;
+  penaltiesEnabled: number;
+}
+
+export interface AccSessionClassificationResult {
+  sessionType: string;
+  gameModeLabel: string;
+  confidence: "high" | "medium" | "low";
+  reason: string;
+}
+
+export function classifyAccSrtSession(
+  signals: AccSessionClassificationInput
+): AccSessionClassificationResult {
+  const filenameHint = extractSessionTypeHintFromText(signals.filename, signals.sim);
+  const canClassifyAsSprint =
+    signals.pitWindowConfigured &&
+    signals.maxMissingPits <= 1 &&
+    !signals.refueledMidSession &&
+    signals.totalDrivingTimeS <= 4500;
+
+  // Priority 1: Explicit session column
+  if (signals.gameModeCode >= 0) {
+    const rawLabel = GAME_MODE_MAP[signals.gameModeCode] ?? "Practice";
+    if (rawLabel === "Qualifying") {
+      return { sessionType: "QUALIFYING", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+    }
+    if (rawLabel === "Hotlap Superpole") {
+      return { sessionType: "SUPERPOLE", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+    }
+    if (rawLabel === "Race") {
+      if (signals.isAcc && (filenameHint?.sessionType === "SPRINT" || canClassifyAsSprint)) {
+        const basis = filenameHint?.sessionType === "SPRINT"
+          ? `filename hint "${filenameHint.matchedToken}"`
+          : "configured pit window, <=1 mandatory pit, no refueling";
+        return {
+          sessionType: "SPRINT",
+          gameModeLabel: "Sprint",
+          confidence: "high",
+          reason: `Explicit race session refined to Sprint (${basis})`,
+        };
+      }
+      return { sessionType: "RACE", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+    }
+    if (rawLabel === "Hotlap") {
+      return { sessionType: signals.isAcc ? "HOTLAP" : "TIME TRIAL", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+    }
+    if (rawLabel === "Time Attack") {
+      return { sessionType: "TIME ATTACK", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+    }
+    if (rawLabel === "Hotstint") {
+      return { sessionType: "HOTSTINT", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+    }
+    return { sessionType: "PRACTICE", gameModeLabel: rawLabel, confidence: "high", reason: `Explicit session column (gameMode=${signals.gameModeCode}: ${rawLabel})` };
+  }
+
+  if (signals.gameModeRawStr) {
+    const colHint = extractSessionTypeHintFromText(signals.gameModeRawStr, signals.sim);
+    if (colHint) {
+      if (signals.isAcc && colHint.sessionType === "RACE" && (filenameHint?.sessionType === "SPRINT" || canClassifyAsSprint)) {
+        return {
+          sessionType: "SPRINT",
+          gameModeLabel: "Sprint",
+          confidence: "high",
+          reason: `Explicit session column ("${signals.gameModeRawStr}") refined to Sprint`,
+        };
+      }
+      return {
+        sessionType: colHint.sessionType,
+        gameModeLabel: colHint.gameModeLabel,
+        confidence: "high",
+        reason: `Explicit session column ("${signals.gameModeRawStr}")`,
+      };
+    }
+  }
+
+  // Priority 2: Filename hint
+  if (filenameHint) {
+    return {
+      sessionType: filenameHint.sessionType,
+      gameModeLabel: filenameHint.gameModeLabel,
+      confidence: "high",
+      reason: `Filename hint ("${filenameHint.matchedToken}")`,
+    };
+  }
+
+  // Priority 3: ACC telemetry-based inference
+  if (signals.isAcc) {
+    const definitive: string[] = [];
+    if (signals.sawRaceStartFlag) definitive.push("lapFlag=1 race-start segment");
+    if (signals.hadRaceOnlyPenalty) definitive.push("race-only penalty");
+    if (signals.mandatoryPitFlippedToDone) definitive.push("mandatory pit stop completed");
+    if (signals.missingPitsDecremented) definitive.push("missing_pits decremented");
+
+    const strong: string[] = [];
+    if (signals.rollingStartDetected) strong.push("rolling/formation start");
+    if (signals.sawGreenStartFlag) strong.push("green flag at Lap 1 start");
+    if (signals.midLapPosGains >= 2 || (signals.midLapPosGains >= 1 && signals.networkGame !== 1)) {
+      strong.push(`${signals.midLapPosGains} mid-lap overtake(s)`);
+    }
+    if (signals.pitLaneVisits >= 1) strong.push(`${signals.pitLaneVisits} pit lane visit(s)`);
+
+    const hadValidMissingPits = signals.maxMissingPits >= 1 && signals.maxMissingPits < 200;
+    if (
+      hadValidMissingPits &&
+      (definitive.length > 0 ||
+        strong.length > 0 ||
+        signals.lapCount === 1 ||
+        (signals.lap1StartSpeed > 0 && signals.lap1StartSpeed < 140))
+    ) {
+      strong.push(`missing_pits=${signals.maxMissingPits}`);
+    }
+
+    if (definitive.length > 0 || strong.length > 0) {
+      const evidence = [...definitive, ...strong].join(", ");
+      const confidence: "high" | "medium" =
+        definitive.length > 0 || strong.length >= 2 ? "high" : "medium";
+      if (canClassifyAsSprint) {
+        return {
+          sessionType: "SPRINT",
+          gameModeLabel: "Sprint",
+          confidence,
+          reason: `Inferred Sprint (${evidence}; active pit window, <=1 mandatory pit, no refueling)`,
+        };
+      }
+      return {
+        sessionType: "RACE",
+        gameModeLabel: "Race",
+        confidence,
+        reason: `Inferred Race (${evidence})`,
+      };
+    }
+
+    // Non-race: Hotlap vs Qualifying vs Practice
+    if (
+      signals.lapCount >= 2 &&
+      signals.maxPos <= 1 &&
+      signals.hasFuelPositive &&
+      signals.allLapsSameStartFuel
+    ) {
+      return {
+        sessionType: "HOTLAP",
+        gameModeLabel: "Hotlap",
+        confidence: "medium",
+        reason: "Inferred Hotlap (solo run with constant resetting lap start fuel)",
+      };
+    }
+
+    if (
+      signals.maxPos > 1 &&
+      signals.lapCount <= 10 &&
+      signals.totalDrivingTimeS <= 1500 &&
+      signals.hasFuelPositive &&
+      signals.firstLapStartFuel > 0 &&
+      signals.firstLapStartFuel <= 32 &&
+      !signals.refueledMidSession &&
+      signals.penaltiesEnabled !== 0
+    ) {
+      return {
+        sessionType: "QUALIFYING",
+        gameModeLabel: "Qualifying",
+        confidence: "medium",
+        reason: `Inferred Qualifying (multi-car short run, ${signals.lapCount} laps, ${round1(signals.firstLapStartFuel)} L start fuel, no race-start or overtake signals)`,
+      };
+    }
+
+    if (signals.maxPos > 1 && signals.lapCount <= 10 && signals.totalDrivingTimeS <= 1500) {
+      return {
+        sessionType: "PRACTICE",
+        gameModeLabel: "Practice",
+        confidence: "low",
+        reason: "Inferred Practice (ACC SRT CSV has no session-type column; multi-car short run on >32 L fuel could also be Qualifying — edit session type if needed)",
+      };
+    }
+
+    return {
+      sessionType: "PRACTICE",
+      gameModeLabel: "Practice",
+      confidence: "medium",
+      reason: "Inferred Practice (solo / long / default-fuel stint with no race-start or overtake signals)",
+    };
+  }
+
+  // Non-ACC multi-SRT fallback
+  if (signals.sawRaceStartFlag || signals.rollingStartDetected || signals.midLapPosGains >= 2) {
+    return {
+      sessionType: "RACE",
+      gameModeLabel: "Race",
+      confidence: "medium",
+      reason: "Inferred Race from telemetry start/position signals (no explicit session column)",
+    };
+  }
+
+  return {
+    sessionType: "PRACTICE",
+    gameModeLabel: "Practice",
+    confidence: "low",
+    reason: "No explicit session column or filename hint (defaulted to Practice)",
+  };
+}
 
 function detectSimFromFile(filename: string, headerCols: Set<string>): {
   sim: string;
@@ -170,6 +438,8 @@ interface RawSrtRow {
   compoundCode: number;
   tyreAge: number;
   pos: number;
+  pitStatus: number;
+  lapFlag: number;
   invalid: boolean;
   extra: Record<string, number>;
 }
@@ -232,8 +502,45 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let rainStatusMax = 0;
     let gripStatusLast = -1;
     let gameModeCode = -1;
+    let gameModeRawStr = "";
     let totalRows = 0;
     let validRows = 0;
+
+    // Race-state & outcome trackers
+    let firstObservedRawLap: number | null = null;
+    let sawRaceStartFlag = false;
+    let sawCheckeredFlag = false;
+    let sawWhiteFlag = false;
+    let sawBlackFlag = false;
+    let sawGreenStartFlag = false;
+    let prevFlag = -1;
+    let prevPenaltyType = 0;
+    let maxPenaltySec = 0;
+    let hadRaceOnlyPenalty = false;
+    let wasDisqualified = false;
+    const dsqReasons = new Set<string>();
+    const penaltyLabelsSeen = new Set<string>();
+    let prevPitStatus = -1;
+    let pitLaneVisits = 0;
+    let tyreSetChanges = 0;
+    let mandatoryPitSawZero = false;
+    let mandatoryPitDone = false;
+    let mandatoryPitFlippedToDone = false;
+    let emittedMandatoryPitDone = false;
+    let initialMissingPits = -1;
+    let maxMissingPits = -1;
+    let lastMissingPits = -1;
+    let missingPitsDecremented = false;
+    let pitWinStartRaw: number | null = null;
+    let pitWinEndRaw: number | null = null;
+    let startAiControl = false;
+    let startPitLimiterOnTrack = false;
+    let networkGame = -1;
+    let penaltiesEnabled = -1;
+    let firstPos = 0;
+    let lastPos = 0;
+    let maxPos = 0;
+    const raceStartRows: RawSrtRow[] = [];
 
     // Setup / assists trackers
     let lastTcLvl = -1;
@@ -308,6 +615,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let idxLapDist = -1;
     let idxLapTime = -1;
     let idxLapInvalid = -1;
+    let idxLapFlag = -1;
     let idxVx = -1, idxVy = -1, idxVz = -1;
     let idxSpeed = -1;
     let idxThr = -1, idxBrk = -1, idxClt = -1, idxStr = -1, idxHb = -1;
@@ -326,6 +634,9 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let idxTerrain: number[] = [-1, -1, -1, -1];
     let idxCompound = -1, idxTyreAge = -1, idxPos = -1;
     let idxTrackTemp = -1, idxAirTemp = -1, idxRain = -1, idxGrip = -1, idxGameMode = -1;
+    let idxFlags = -1, idxPenalties = -1, idxPenaltyType = -1, idxPenaltiesEnabled = -1;
+    let idxPitStatus = -1, idxPitLimiter = -1, idxMandatoryPit = -1, idxMissingPits = -1;
+    let idxPitWinStart = -1, idxPitWinEnd = -1, idxAi = -1, idxNetworkGame = -1;
     let idxTcLvl = -1, idxTcCutLvl = -1, idxAbsLvl = -1, idxEngMap = -1;
     let idxBrakeBias = -1, idxFrontPad = -1, idxRearPad = -1, idxTyreSet = -1;
     let idxAutoShift = -1, idxAidStab = -1, idxAidClt = -1, idxAidBlip = -1, idxAidLine = -1;
@@ -347,7 +658,8 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       idxLapNum = getIdx("lapNum", "lap_number", "lapIndex");
       idxLapDist = getIdx("lap_distance");
       idxLapTime = getIdx("lap_time");
-      idxLapInvalid = getIdx("lap_time_invalid", "lapFlag");
+      idxLapInvalid = getIdx("lap_time_invalid");
+      idxLapFlag = getIdx("lapFlag");
       idxVx = getIdx("velocity_X");
       idxVy = getIdx("velocity_Y");
       idxVz = getIdx("velocity_Z");
@@ -386,7 +698,25 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       idxAirTemp = getIdx("air_temp");
       idxRain = getIdx("rain_status", "weather");
       idxGrip = getIdx("track_grip_status");
-      idxGameMode = getIdx("gameMode");
+      idxGameMode = getIdx("gameMode", "sessionType", "session_type", "session", "eventType");
+      idxFlags = getIdx("flags_status");
+      idxPenalties = getIdx("penalties");
+      idxPenaltyType = getIdx("penalty_type");
+      idxPenaltiesEnabled = getIdx("penaltiesEnabled");
+      idxPitStatus = getIdx("pit_status");
+      idxPitLimiter = getIdx("pit_limiter");
+      idxMandatoryPit = getIdx("mandatory_pit");
+      idxMissingPits = getIdx("missing_pits");
+      idxPitWinStart = getIdx("pit_win_start", "pit_win_open", "pit_win_begin");
+      if (idxPitWinStart < 0) {
+        idxPitWinStart = headerCols.findIndex((c) => /^pit_win_(start|open|begin)/i.test(c));
+      }
+      idxPitWinEnd = getIdx("pit_win_end", "pit_win_close", "pit_win_finish");
+      if (idxPitWinEnd < 0) {
+        idxPitWinEnd = headerCols.findIndex((c) => /^pit_win_(end|close|finish)/i.test(c));
+      }
+      idxAi = getIdx("ai");
+      idxNetworkGame = getIdx("networkGame");
       idxTcLvl = getIdx("tc_lvl");
       idxTcCutLvl = getIdx("tccut_lvl");
       idxAbsLvl = getIdx("abs_lvl");
@@ -472,14 +802,182 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         const g = Math.round(numAt(parts, idxGrip, -1));
         if (g >= 0) gripStatusLast = g;
       }
-      if (gameModeCode < 0 && idxGameMode >= 0) {
-        const gm = Math.round(numAt(parts, idxGameMode, -1));
-        if (gm >= 0) gameModeCode = gm;
+      if (gameModeCode < 0 && !gameModeRawStr && idxGameMode >= 0 && idxGameMode < parts.length) {
+        const rawGm = (parts[idxGameMode] || "").trim();
+        if (rawGm !== "") {
+          const gmNum = Number(rawGm);
+          if (Number.isFinite(gmNum)) {
+            const gmInt = Math.round(gmNum);
+            if (gmInt >= 0) gameModeCode = gmInt;
+          } else {
+            gameModeRawStr = rawGm;
+          }
+        }
       }
 
       const rawLap = idxLapNum >= 0 ? Math.round(numAt(parts, idxLapNum, 0)) : 0;
+      const lapFlag = idxLapFlag >= 0 ? Math.round(numAt(parts, idxLapFlag, 0)) : 0;
       const dist = numAt(parts, idxLapDist, 0);
       const time = numAt(parts, idxLapTime, 0);
+      if (firstObservedRawLap === null) firstObservedRawLap = rawLap;
+
+      const flags = idxFlags >= 0 ? Math.round(numAt(parts, idxFlags, 0)) : 0;
+      const penaltyType = idxPenaltyType >= 0 ? Math.round(numAt(parts, idxPenaltyType, 0)) : 0;
+      const penaltySec = idxPenalties >= 0 ? numAt(parts, idxPenalties, 0) : 0;
+      const pitStatus = idxPitStatus >= 0 ? Math.round(numAt(parts, idxPitStatus, 0)) : 0;
+      const pitLimiter = idxPitLimiter >= 0 ? Math.round(numAt(parts, idxPitLimiter, 0)) : 0;
+      const mandatoryPit = idxMandatoryPit >= 0 ? Math.round(numAt(parts, idxMandatoryPit, -1)) : -1;
+      const missingPitsRaw = idxMissingPits >= 0 ? Math.round(numAt(parts, idxMissingPits, -1)) : -1;
+      const aiCtrl = idxAi >= 0 ? Math.round(numAt(parts, idxAi, 0)) : 0;
+      const netGame = idxNetworkGame >= 0 ? Math.round(numAt(parts, idxNetworkGame, -1)) : -1;
+      const penEnabled = idxPenaltiesEnabled >= 0 ? Math.round(numAt(parts, idxPenaltiesEnabled, -1)) : -1;
+
+      if (networkGame < 0 && netGame >= 0) networkGame = netGame;
+      if (penaltiesEnabled < 0 && penEnabled >= 0) penaltiesEnabled = penEnabled;
+
+      if (idxPitWinStart >= 0 && pitWinStartRaw === null && idxPitWinStart < parts.length) {
+        const sVal = Number(parts[idxPitWinStart]);
+        if (parts[idxPitWinStart] !== "" && Number.isFinite(sVal)) pitWinStartRaw = sVal;
+      }
+      if (idxPitWinEnd >= 0 && pitWinEndRaw === null && idxPitWinEnd < parts.length) {
+        const eVal = Number(parts[idxPitWinEnd]);
+        if (parts[idxPitWinEnd] !== "" && Number.isFinite(eVal)) pitWinEndRaw = eVal;
+      }
+
+      if (missingPitsRaw >= 0 && missingPitsRaw < 200) {
+        if (initialMissingPits < 0) initialMissingPits = missingPitsRaw;
+        if (missingPitsRaw > maxMissingPits) maxMissingPits = missingPitsRaw;
+        if (initialMissingPits >= 1 && missingPitsRaw < initialMissingPits) {
+          missingPitsDecremented = true;
+        }
+        lastMissingPits = missingPitsRaw;
+        if (initialMissingPits >= 1 && missingPitsRaw === 0 && !emittedMandatoryPitDone) {
+          emittedMandatoryPitDone = true;
+          events.push({
+            lap: rawLap + 1,
+            distance_m: Math.round(dist),
+            lap_time_s: round2(time),
+            category: "PIT",
+            message: "Mandatory pit stop completed",
+          });
+        }
+      }
+
+      if (mandatoryPit === 0) mandatoryPitSawZero = true;
+      if (mandatoryPit === 1) {
+        mandatoryPitDone = true;
+        if (mandatoryPitSawZero && !mandatoryPitFlippedToDone) {
+          mandatoryPitFlippedToDone = true;
+          if (!emittedMandatoryPitDone) {
+            emittedMandatoryPitDone = true;
+            events.push({
+              lap: rawLap + 1,
+              distance_m: Math.round(dist),
+              lap_time_s: round2(time),
+              category: "PIT",
+              message: "Mandatory pit stop completed",
+            });
+          }
+        }
+      }
+
+      if (idxFlags >= 0) {
+        if (prevFlag === -1) {
+          if (flags === 5) {
+            sawCheckeredFlag = true;
+            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[5] });
+          } else if (flags === 4) {
+            sawWhiteFlag = true;
+            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[4] });
+          } else if (flags === 3) {
+            sawBlackFlag = true;
+            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[3] });
+          } else if (flags === 7 && (rawLap === firstObservedRawLap || lapFlag === 1) && dist <= 500) {
+            sawGreenStartFlag = true;
+            events.push({ lap: rawLap + 1, distance_m: Math.round(dist), lap_time_s: round2(time), category: "FLAG", message: ACC_FLAG_LABELS[7] });
+          }
+        } else if (flags !== prevFlag) {
+          if (flags === 5) sawCheckeredFlag = true;
+          if (flags === 4) sawWhiteFlag = true;
+          if (flags === 3) sawBlackFlag = true;
+          if (flags === 7 && (rawLap === firstObservedRawLap || lapFlag === 1) && dist <= 500 && prevFlag !== 2) {
+            sawGreenStartFlag = true;
+          }
+          if (flags > 0 && ACC_FLAG_LABELS[flags]) {
+            events.push({
+              lap: rawLap + 1,
+              distance_m: Math.round(dist),
+              lap_time_s: round2(time),
+              category: "FLAG",
+              message: ACC_FLAG_LABELS[flags],
+            });
+          }
+        }
+        prevFlag = flags;
+      }
+
+      if (idxPenaltyType >= 0 && penaltyType > 0 && penaltyType !== prevPenaltyType) {
+        const label = ACC_PENALTY_LABELS[penaltyType] ?? `Penalty #${penaltyType}`;
+        penaltyLabelsSeen.add(label);
+        events.push({
+          lap: rawLap + 1,
+          distance_m: Math.round(dist),
+          lap_time_s: round2(time),
+          category: "PENALTY",
+          message: label,
+        });
+        if (ACC_RACE_ONLY_PENALTIES.has(penaltyType)) hadRaceOnlyPenalty = true;
+        if (ACC_DSQ_PENALTIES.has(penaltyType)) {
+          wasDisqualified = true;
+          dsqReasons.add(label);
+        }
+      }
+      prevPenaltyType = penaltyType;
+
+      if (idxPenalties >= 0 && penaltySec > maxPenaltySec + 0.5) {
+        maxPenaltySec = penaltySec;
+        events.push({
+          lap: rawLap + 1,
+          distance_m: Math.round(dist),
+          lap_time_s: round2(time),
+          category: "PENALTY",
+          message: `Time penalty updated: ${round1(penaltySec)}s`,
+        });
+      }
+
+      if (idxPitStatus >= 0) {
+        if (prevPitStatus === 0 && pitStatus > 0) {
+          pitLaneVisits++;
+          events.push({
+            lap: rawLap + 1,
+            distance_m: Math.round(dist),
+            lap_time_s: round2(time),
+            category: "PIT",
+            message: "Entered pit lane",
+          });
+        } else if (prevPitStatus > 0 && pitStatus === 0) {
+          events.push({
+            lap: rawLap + 1,
+            distance_m: Math.round(dist),
+            lap_time_s: round2(time),
+            category: "PIT",
+            message: "Exited pit lane",
+          });
+        }
+        prevPitStatus = pitStatus;
+      }
+
+      if (lapFlag === 1 || (rawLap === firstObservedRawLap && dist <= 250)) {
+        if (aiCtrl === 1 && pitStatus === 0) startAiControl = true;
+        if (pitLimiter === 1 && pitStatus === 0) startPitLimiterOnTrack = true;
+      }
+
+      const posVal = idxPos >= 0 ? Math.round(numAt(parts, idxPos, 0)) : 0;
+      if (posVal > 0) {
+        if (firstPos === 0) firstPos = posVal;
+        lastPos = posVal;
+        if (posVal > maxPos) maxPos = posVal;
+      }
 
       if (rawLap === lastLapKey && lastLapTimeGlobal >= 0) {
         const dt = time - lastLapTimeGlobal;
@@ -606,6 +1104,16 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       if (bBias >= 0) lastBrakeBias = bBias;
       if (fPad >= 0) lastFrontPad = fPad;
       if (rPad >= 0) lastRearPad = rPad;
+      if (tSet >= 0 && lastTyreSet >= 0 && tSet !== lastTyreSet) {
+        tyreSetChanges++;
+        events.push({
+          lap: rawLap + 1,
+          distance_m: Math.round(dist),
+          lap_time_s: round2(time),
+          category: "PIT",
+          message: `Tyre set changed: Set ${lastTyreSet} -> Set ${tSet}`,
+        });
+      }
       if (tSet >= 0) lastTyreSet = tSet;
 
       if (idxAutoShift >= 0) {
@@ -649,16 +1157,10 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         extra[cand.name] = v;
       }
 
-      let bucket = lapBuckets.get(rawLap);
-      if (!bucket) {
-        bucket = { rawLap, rows: [] };
-        lapBuckets.set(rawLap, bucket);
-      }
-
       const avgSlipA =
         (Math.abs(slipAngle[0]) + Math.abs(slipAngle[1]) + Math.abs(slipAngle[2]) + Math.abs(slipAngle[3])) / 4;
 
-      bucket.rows.push({
+      const rowObj: RawSrtRow = {
         d: dist,
         t: time,
         spd,
@@ -690,10 +1192,25 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         terrain,
         compoundCode: idxCompound >= 0 ? Math.round(numAt(parts, idxCompound, -1)) : -1,
         tyreAge: idxTyreAge >= 0 ? Math.round(numAt(parts, idxTyreAge, 0)) : 0,
-        pos: idxPos >= 0 ? Math.round(numAt(parts, idxPos, 0)) : 0,
+        pos: posVal,
+        pitStatus,
+        lapFlag,
         invalid: idxLapInvalid >= 0 ? numAt(parts, idxLapInvalid, 0) > 0 : false,
         extra,
-      });
+      };
+
+      if (lapFlag === 1) {
+        sawRaceStartFlag = true;
+        raceStartRows.push(rowObj);
+        return;
+      }
+
+      let bucket = lapBuckets.get(rawLap);
+      if (!bucket) {
+        bucket = { rawLap, rows: [] };
+        lapBuckets.set(rawLap, bucket);
+      }
+      bucket.rows.push(rowObj);
     };
 
     while (true) {
@@ -713,6 +1230,15 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     }
     buffer += decoder.decode();
     if (buffer.trim()) processLine(buffer.replace(/\r$/, ""));
+
+    let raceStartSeparateTimeS = 0;
+    if (raceStartRows.length >= 10 && !lapBuckets.has(0)) {
+      lapBuckets.set(0, { rawLap: 0, rows: raceStartRows });
+    } else if (raceStartRows.length > 0) {
+      const firstT = raceStartRows[0].t;
+      const lastT = raceStartRows[raceStartRows.length - 1].t;
+      raceStartSeparateTimeS = Math.max(0, lastT - firstT);
+    }
 
     if (validRows === 0 || lapBuckets.size === 0) {
       throw new Error(`No valid telemetry rows found in ${file.name}.`);
@@ -1055,15 +1581,272 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       constantGroups["Auto-Discovered Parameters"] = autoConstants;
     }
 
-    const modeLabel = GAME_MODE_MAP[gameModeCode] ?? "Practice";
-    const sessionType =
-      modeLabel === "Qualifying" || modeLabel === "Hotlap Superpole"
-        ? "QUALI"
-        : modeLabel === "Race"
-          ? "RACE"
-          : modeLabel === "Hotlap" || modeLabel === "Time Attack"
-            ? "TIME TRIAL"
-            : "PRACTICE";
+    // Post-lap race-state analysis using finalized trackLengthM & lap summaries
+    const totalDrivingTimeS = round1(
+      laps.reduce((s, l) => s + l.lap_time_s, 0) + raceStartSeparateTimeS
+    );
+
+    let refueledMidSession = false;
+    for (let i = 1; i < laps.length; i++) {
+      if (laps[i - 1].fuel_end_kg > 0 && laps[i].fuel_start_kg - laps[i - 1].fuel_end_kg >= 4) {
+        refueledMidSession = true;
+        break;
+      }
+    }
+    if (!refueledMidSession) {
+      for (const b of sortedRawLaps) {
+        for (let i = 1; i < b.rows.length; i++) {
+          if (b.rows[i - 1].fuel > 0 && b.rows[i].fuel - b.rows[i - 1].fuel >= 4) {
+            refueledMidSession = true;
+            break;
+          }
+        }
+        if (refueledMidSession) break;
+      }
+    }
+
+    const startBandM = Math.max(150, trackLengthM * 0.05);
+    const lap1Row = sortedRawLaps[0]?.rows.find(
+      (r) => r.pitStatus === 0 && r.d >= 0 && r.d <= startBandM
+    );
+    const lap1StartSpeed = lap1Row?.spd ?? 0;
+
+    const flyingStartSpeeds: number[] = [];
+    for (let i = 1; i < sortedRawLaps.length; i++) {
+      const prevRows = sortedRawLaps[i - 1].rows;
+      if (prevRows.length > 0 && prevRows[prevRows.length - 1].pitStatus > 0) continue;
+      const startRow = sortedRawLaps[i].rows.find(
+        (r) => r.pitStatus === 0 && r.d >= 0 && r.d <= startBandM
+      );
+      if (startRow && startRow.spd > 0) flyingStartSpeeds.push(startRow.spd);
+    }
+    const flyingStartSpeed = medianOf(flyingStartSpeeds);
+
+    const rollingStartDetected = Boolean(
+      startAiControl ||
+        startPitLimiterOnTrack ||
+        (lap1StartSpeed > 0 &&
+          flyingStartSpeed >= 150 &&
+          lap1StartSpeed < 130 &&
+          lap1StartSpeed <= flyingStartSpeed * 0.72) ||
+        (sortedRawLaps.length === 1 &&
+          lap1StartSpeed > 0 &&
+          lap1StartSpeed < 95 &&
+          maxSpeedObserved > 160 &&
+          maxPos > 1)
+    );
+
+    // Mid-lap overtake detection & debounced race position events
+    let midLapPosGains = 0;
+    const candidatePosEvents: TelemetryEvent[] = [];
+    let lastPosEvLap = -1;
+    let lastPosEvTime = -10;
+    let lastEmittedPos = firstPos;
+
+    for (const b of sortedRawLaps) {
+      const lapNumber = b.rawLap + lapOffset;
+      let stablePos = 0;
+      let pendingPos = 0;
+      let pendingCount = 0;
+      let lastGainTime = -10;
+      for (const r of b.rows) {
+        if (r.pos <= 0 || r.pitStatus > 0) continue;
+        if (
+          r.pos !== lastEmittedPos &&
+          lastEmittedPos > 0 &&
+          (lapNumber !== lastPosEvLap || r.t - lastPosEvTime >= 2)
+        ) {
+          const dir = r.pos < lastEmittedPos ? "gained" : "lost";
+          candidatePosEvents.push({
+            lap: lapNumber,
+            distance_m: Math.round(r.d),
+            lap_time_s: round2(r.t),
+            category: "POSITION",
+            message: `Position ${dir}: P${lastEmittedPos} -> P${r.pos}`,
+          });
+          lastEmittedPos = r.pos;
+          lastPosEvLap = lapNumber;
+          lastPosEvTime = r.t;
+        }
+        const inMidLap = r.d > 250 && (trackLengthM <= 0 || r.d < trackLengthM - 250);
+        if (!inMidLap) {
+          stablePos = r.pos;
+          pendingPos = 0;
+          pendingCount = 0;
+          continue;
+        }
+        if (stablePos === 0) {
+          stablePos = r.pos;
+          continue;
+        }
+        if (r.pos < stablePos) {
+          if (r.pos === pendingPos) pendingCount++;
+          else {
+            pendingPos = r.pos;
+            pendingCount = 1;
+          }
+          if (pendingCount >= 3 && (lastGainTime < 0 || r.t - lastGainTime >= 2)) {
+            midLapPosGains++;
+            stablePos = r.pos;
+            pendingPos = 0;
+            pendingCount = 0;
+            lastGainTime = r.t;
+          }
+        } else {
+          stablePos = r.pos;
+          pendingPos = 0;
+          pendingCount = 0;
+        }
+      }
+    }
+
+    const hasPitWinCols = idxPitWinStart >= 0 && idxPitWinEnd >= 0;
+    let pitWinStartSec: number | null = null;
+    let pitWinEndSec: number | null = null;
+    if (hasPitWinCols && pitWinStartRaw !== null && pitWinEndRaw !== null) {
+      const scale = pitWinEndRaw > 20000 ? 0.001 : 1;
+      pitWinStartSec = pitWinStartRaw * scale;
+      pitWinEndSec = pitWinEndRaw * scale;
+    }
+    const pitWindowConfigured =
+      hasPitWinCols &&
+      pitWinStartSec !== null &&
+      pitWinEndSec !== null &&
+      pitWinStartSec >= 0 &&
+      pitWinEndSec > pitWinStartSec;
+
+    const firstLapStartFuel = laps[0]?.fuel_start_kg ?? 0;
+    const allLapsSameStartFuel =
+      laps.length >= 2 &&
+      firstLapStartFuel > 0 &&
+      laps.every((l) => l.fuel_start_kg > 0 && Math.abs(l.fuel_start_kg - firstLapStartFuel) < 0.25);
+
+    const classification = classifyAccSrtSession({
+      isAcc,
+      sim: simInfo.sim,
+      filename: file.name,
+      gameModeCode,
+      gameModeRawStr,
+      sawRaceStartFlag,
+      hadRaceOnlyPenalty,
+      mandatoryPitFlippedToDone,
+      missingPitsDecremented,
+      rollingStartDetected,
+      sawGreenStartFlag,
+      midLapPosGains,
+      pitLaneVisits,
+      maxMissingPits,
+      pitWindowConfigured,
+      refueledMidSession,
+      totalDrivingTimeS,
+      lapCount: laps.length,
+      maxPos,
+      hasFuelPositive,
+      firstLapStartFuel,
+      allLapsSameStartFuel,
+      lap1StartSpeed,
+      networkGame,
+      penaltiesEnabled,
+    });
+
+    const sessionType = classification.sessionType;
+    const modeLabel = classification.gameModeLabel;
+    const isRace = isRaceSessionType(sessionType);
+
+    if (isRace && candidatePosEvents.length > 0) {
+      events.push(...candidatePosEvents);
+    }
+    events.sort(
+      (a, b) => a.lap - b.lap || a.lap_time_s - b.lap_time_s || a.distance_m - b.distance_m
+    );
+
+    const dsqSummary =
+      dsqReasons.size > 0
+        ? [...dsqReasons].join("; ")
+        : sawBlackFlag
+          ? "Black flag"
+          : "Disqualified";
+
+    let completionStatus: string;
+    if (!isRace) {
+      if (wasDisqualified || sawBlackFlag) {
+        completionStatus = `Non-Race Session (${modeLabel}) — Disqualified (${dsqSummary})`;
+      } else if (sawCheckeredFlag) {
+        completionStatus = `Non-Race Session (${modeLabel}) — Session Timer Ended (Checkered Flag Observed; NOT a race finish)`;
+      } else {
+        completionStatus = `Non-Race Session (${modeLabel}) — Practice/Qualifying/Stint Only (NOT a race finish)`;
+      }
+    } else if (wasDisqualified || sawBlackFlag) {
+      completionStatus = `Disqualified (DSQ: ${dsqSummary}) — Did NOT Finish Classified`;
+    } else if (sawCheckeredFlag && lastMissingPits > 0) {
+      completionStatus = `Checkered Flag Observed — WARNING: ${lastMissingPits} Mandatory Pit Stop(s) Unserved (DSQ Risk)`;
+    } else if (sawCheckeredFlag) {
+      completionStatus = "Race Finished (Checkered Flag Observed)";
+    } else if (lastMissingPits > 0) {
+      completionStatus = `Incomplete / Did Not Finish — No Checkered Flag Observed & ${lastMissingPits} Mandatory Pit Stop(s) Unserved (SRT discards incomplete final laps)`;
+    } else {
+      completionStatus =
+        "Unconfirmed / Likely Incomplete — No Checkered Flag Observed (SRT discards incomplete final laps if retired/quit early — verify with driver)";
+    }
+
+    const sessionRules: Record<string, string> = {
+      "Session Type": `${sessionType} (${modeLabel})`,
+      "Completion Status": completionStatus,
+      "Recorded Driving Time": `${formatDurationHuman(totalDrivingTimeS)} (${laps.length} complete lap${laps.length === 1 ? "" : "s"}; SRT omits out-laps & incomplete laps)`,
+      "Classification Basis": classification.reason,
+    };
+
+    if (idxFlags >= 0) {
+      sessionRules["Checkered Flag"] = sawCheckeredFlag ? "Observed" : "Not Observed";
+      if (sawWhiteFlag) sessionRules["White Flag (Final Lap)"] = "Observed";
+    }
+
+    if (isRace && (firstPos > 0 || lastPos > 0)) {
+      const startP = firstPos || lastPos;
+      const endP = lastPos || firstPos;
+      sessionRules["Position Context"] =
+        sawCheckeredFlag && !wasDisqualified && !sawBlackFlag
+          ? `Start P${startP} -> Checkered Flag P${endP}`
+          : `Start P${startP} -> Last Recorded Lap P${endP} (NOT confirmed finish)`;
+    } else if (!isRace && lastPos > 0) {
+      sessionRules["Position Context"] = `Timing Sheet Rank P${lastPos} (fastest-lap leaderboard only — NOT a race finish)`;
+    }
+
+    if (isRace && (idxMissingPits >= 0 || idxMandatoryPit >= 0)) {
+      if (mandatoryPitDone || (initialMissingPits >= 1 && lastMissingPits === 0)) {
+        sessionRules["Mandatory Pit Stop"] = "Completed";
+      } else if (lastMissingPits > 0) {
+        sessionRules["Mandatory Pit Stop"] = `${lastMissingPits} remaining (NOT served)`;
+      } else {
+        sessionRules["Mandatory Pit Stop"] = "None required";
+      }
+    }
+
+    if (isRace && pitWindowConfigured && pitWinStartSec !== null && pitWinEndSec !== null) {
+      sessionRules["Pit Window"] = `${formatDurationHuman(pitWinEndSec - pitWinStartSec)} window (${formatDurationHuman(pitWinStartSec)}–${formatDurationHuman(pitWinEndSec)})`;
+    }
+
+    if (pitLaneVisits > 0 || tyreSetChanges > 0) {
+      sessionRules["Pit Stops Recorded"] = `${pitLaneVisits} pit lane visit(s)${tyreSetChanges > 0 ? `, ${tyreSetChanges} tyre set change(s)` : ""}`;
+    }
+
+    if (wasDisqualified || sawBlackFlag || maxPenaltySec > 0 || penaltyLabelsSeen.size > 0) {
+      const parts: string[] = [];
+      if (wasDisqualified || sawBlackFlag) parts.push(`DSQ (${dsqSummary})`);
+      for (const lbl of penaltyLabelsSeen) {
+        if (!parts.some((p) => p.includes(lbl))) parts.push(lbl);
+      }
+      if (maxPenaltySec > 0) parts.push(`Max time penalty: ${round1(maxPenaltySec)}s`);
+      sessionRules["Penalties / DSQ"] = parts.join(" | ");
+    } else if (idxPenaltyType >= 0 || idxPenalties >= 0) {
+      sessionRules["Penalties / DSQ"] = "None";
+    }
+
+    if (idxNetworkGame >= 0 && networkGame >= 0) {
+      sessionRules["Session Mode"] = networkGame === 1 ? "Multiplayer" : "Single Player";
+    }
+
+    constantGroups["Session & Rules"] = sessionRules;
 
     const validCount = laps.filter((l) => l.is_valid).length;
     const basePayload: Omit<ParsedSessionPayload, "preamble_text"> = {
@@ -1082,8 +1865,8 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       sample_rate_hz: sampleRateHz,
       capabilities: caps,
       session_type: sessionType,
-      session_confidence: gameModeCode >= 0 ? "high" : "medium",
-      session_reason: `${simInfo.display} · ${validRows}/${totalRows} valid rows @ ${sampleRateHz} Hz`,
+      session_confidence: classification.confidence,
+      session_reason: `${classification.reason} · ${validRows}/${totalRows} valid rows @ ${sampleRateHz} Hz`,
       game_mode_label: modeLabel,
       recorded_at: simInfo.recordedAt,
       weather: weatherStr,

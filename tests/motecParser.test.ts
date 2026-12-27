@@ -201,4 +201,60 @@ describe("MoTeC .ld + .ldx parser", () => {
     expect(payload.session_reason).toContain("(no .ldx)");
     expect(payload.laps[0].max_speed_kph).toBeCloseTo(180, 0);
   });
+
+  it("classifies MoTeC .ld / .ldx sessions from sessionName, .ldx Session, and filename with honest Completion Status", async () => {
+    const adapter = new MotecLdAdapter();
+    const baseChannels: SynthChan[] = [
+      { name: "Speed", shortName: "SPD", unit: "km/h", freq: 20, kind: "f32", data: Array(400).fill(180) },
+      { name: "Throttle", shortName: "THR", unit: "%", freq: 20, kind: "f32", data: Array(400).fill(100) },
+    ];
+
+    const withEventSession = (sessionName: string): ArrayBuffer => {
+      const base = buildSyntheticMotecLd({
+        venue: "Monza",
+        vehicle: "bmw_m4_gt3",
+        comment: "Assetto Corsa Competizione",
+        channels: baseChannels,
+      });
+      const eventOffset = base.byteLength;
+      const extended = new ArrayBuffer(eventOffset + 1154);
+      new Uint8Array(extended).set(new Uint8Array(base), 0);
+      const dv = new DataView(extended);
+      const bytes = new Uint8Array(extended);
+      dv.setUint32(36, eventOffset, true);
+      writeCStr(bytes, eventOffset + 64, sessionName, 64);
+      return extended;
+    };
+
+    const qualiRes = await adapter.parseFile({
+      file: new File([withEventSession("Qualifying")], "monza_log.ld"),
+    });
+    expect(qualiRes.payload.session_type).toBe("QUALIFYING");
+    expect(qualiRes.payload.session_confidence).toBe("high");
+    expect(qualiRes.payload.session_reason).toContain("(no .ldx)");
+    expect(qualiRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Non-Race Session");
+
+    const sprintBuf = buildSyntheticMotecLd({
+      venue: "Monza",
+      vehicle: "bmw_m4_gt3",
+      comment: "Assetto Corsa Competizione",
+      channels: baseChannels,
+    });
+    const sprintLdx = `<?xml version="1.0"?><LDXFile><Details><String Id="Session" Value="Sprint Cup"/></Details></LDXFile>`;
+    const sprintRes = await adapter.parseFile({
+      file: new File([sprintBuf], "monza_log.ld"),
+      companionFiles: [new File([sprintLdx], "monza_log.ldx")],
+    });
+    expect(sprintRes.payload.session_type).toBe("SPRINT");
+    expect(sprintRes.payload.session_confidence).toBe("high");
+    expect(sprintRes.payload.session_reason).toContain("+ .ldx beacons");
+    expect(sprintRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Unconfirmed Finish");
+
+    const raceRes = await adapter.parseFile({
+      file: new File([sprintBuf], "ACC_Spa_Race_1.ld"),
+    });
+    expect(raceRes.payload.session_type).toBe("RACE");
+    expect(raceRes.payload.session_confidence).toBe("high");
+    expect(raceRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Telemetry Laps");
+  });
 });

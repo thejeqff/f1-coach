@@ -1087,11 +1087,96 @@ export function selectExtraChannels(
   };
 }
 
+export function isRaceSessionType(sessionType: string): boolean {
+  const st = (sessionType || "").trim().toUpperCase();
+  return st === "RACE" || st === "SPRINT" || st === "GP" || st === "FEATURE" || st === "ENDURANCE";
+}
+
+export function formatDurationHuman(totalSeconds: number): string {
+  const s = Math.max(0, Math.round(Number.isFinite(totalSeconds) ? totalSeconds : 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) {
+    return `${h}h ${String(m).padStart(2, "0")}m ${String(rem).padStart(2, "0")}s`;
+  }
+  return `${m}m ${String(rem).padStart(2, "0")}s`;
+}
+
+export function extractSessionTypeHintFromText(
+  text: string,
+  sim?: string
+): { sessionType: string; gameModeLabel: string; matchedToken: string } | null {
+  const cleaned = (text || "").replace(/\.(csv|tsv|txt|ld|ldx)$/i, "").trim();
+  if (!cleaned) return null;
+
+  const isF1 = (sim || "").toLowerCase() === "ea_f1";
+  const isAcc = (sim || "").toLowerCase() === "acc";
+  const rules: Array<{
+    re: RegExp;
+    resolve: (matched: string) => { sessionType: string; gameModeLabel: string };
+  }> = [
+    {
+      re: /(?:^|[\s._/()-])(hotlap[\s_-]*superpole|superpole)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: "SUPERPOLE", gameModeLabel: "Hotlap Superpole" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(hot[\s_-]*stint)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: "HOTSTINT", gameModeLabel: "Hotstint" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(hot[\s_-]*lap)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: isAcc ? "HOTLAP" : "TIME TRIAL", gameModeLabel: "Hotlap" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(time[\s_-]*attack)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: "TIME ATTACK", gameModeLabel: "Time Attack" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(time[\s_-]*trial|tt)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: "TIME TRIAL", gameModeLabel: "Time Trial" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(sprint[\s_-]*(?:quali|qualifying|shootout)|sq[123]?)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: isF1 ? "SQ" : "QUALIFYING", gameModeLabel: "Sprint Qualifying" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(sprint(?:[\s_-]*(?:cup|race|[12]))?)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: "SPRINT", gameModeLabel: "Sprint" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(endurance|feature(?:[\s_-]*race)?|grand[\s_-]*prix|gp|race(?:[\s_-]*[12])?)(?:$|[\s._/()-])/i,
+      resolve: (m) => ({
+        sessionType: isF1 ? "GP" : "RACE",
+        gameModeLabel: /endurance/i.test(m) ? "Endurance Race" : "Race",
+      }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(qualifying|quali|qual|q[123])(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: isF1 ? "Q" : "QUALIFYING", gameModeLabel: "Qualifying" }),
+    },
+    {
+      re: /(?:^|[\s._/()-])(free[\s_-]*practice|practice|shakedown|warm[\s_-]*up|fp[123]?)(?:$|[\s._/()-])/i,
+      resolve: () => ({ sessionType: isF1 ? "FP" : "PRACTICE", gameModeLabel: "Practice" }),
+    },
+  ];
+
+  for (const rule of rules) {
+    const match = cleaned.match(rule.re);
+    if (match && match[1]) {
+      const resolved = rule.resolve(match[1]);
+      return { ...resolved, matchedToken: match[1] };
+    }
+  }
+  return null;
+}
+
 export function buildSessionPreamble(
   payload: Omit<ParsedSessionPayload, "preamble_text">
 ): string {
   const caps = payload.capabilities;
   const isStage = payload.session_format === "stage";
+  const isRace = isRaceSessionType(payload.session_type);
   const discLabel = (payload.discipline || "other").toUpperCase();
   const classTag = payload.car_class || (payload.regulation_year ? `${payload.regulation_year} Regs` : discLabel);
   const surfaceTag = payload.surface_type && payload.surface_type !== "tarmac" ? ` | Surface: ${payload.surface_type}` : "";
@@ -1101,6 +1186,13 @@ export function buildSessionPreamble(
     `Date: ${payload.recorded_at} | Weather: ${payload.weather}${payload.track_temp_c > 0 ? ` (Track ${cToF(payload.track_temp_c)}°F / Air ${cToF(payload.air_temp_c)}°F)` : ""} | Rate: ${payload.sample_rate_hz ?? 60} Hz`,
     "",
   ];
+
+  const sessionRules = payload.constant_groups["Session & Rules"];
+  if (sessionRules && Object.keys(sessionRules).length > 0) {
+    lines.push("[SESSION & RULES]");
+    for (const [k, v] of Object.entries(sessionRules)) lines.push(`  ${k}: ${v}`);
+    lines.push("");
+  }
 
   if (Object.keys(payload.setup).length > 0) {
     lines.push("[CAR SETUP / ELECTRONICS]");
@@ -1127,7 +1219,7 @@ export function buildSessionPreamble(
     const parts: string[] = [
       `${isStage ? "Run" : "Lap"} ${l.lap_number}: ${formatLapTime(l.lap_time_s)} [${st}]`,
     ];
-    if (l.pos_end > 0) parts.push(`P${l.pos_end}`);
+    if (l.pos_end > 0) parts.push(isRace ? `P${l.pos_end}` : `Timing P${l.pos_end}`);
     if (l.compound && l.compound !== "Unknown") parts.push(l.compound);
     parts.push(`Top ${kphToMph(l.max_speed_kph)}mph`);
     if (caps?.has_tyre_temps && l.avg_tyre_temp_c > 0) parts.push(`Tyre ${cToF(l.avg_tyre_temp_c)}°F`);

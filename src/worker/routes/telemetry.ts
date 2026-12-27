@@ -19,6 +19,7 @@ import {
   type TrackPbEntry,
   type TraceResolution,
 } from "../../shared/types";
+import { isRaceSessionType } from "../../telemetry/analysisCore";
 import {
   deleteAllSessionTraces,
   getTraceBundle,
@@ -151,7 +152,8 @@ telemetryRoutes.get("/", async (c) => {
 telemetryRoutes.get("/filenames", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT id, filename, sim, game_display_name, session_reason,
-            capabilities_json, trace_resolution, source_file_size, total_lap_count
+            capabilities_json, constant_groups_json, session_confidence,
+            trace_resolution, source_file_size, total_lap_count
      FROM sessions`
   ).all<{
     id: string;
@@ -160,6 +162,8 @@ telemetryRoutes.get("/filenames", async (c) => {
     game_display_name?: string;
     session_reason?: string;
     capabilities_json?: string | null;
+    constant_groups_json?: string | null;
+    session_confidence?: string | null;
     trace_resolution?: string;
     source_file_size?: number;
     total_lap_count?: number;
@@ -170,6 +174,13 @@ telemetryRoutes.get("/filenames", async (c) => {
     const isMotec = String(r.filename).toLowerCase().endsWith(".ld");
     const hasLdx = isMotec && reason.includes("+ .ldx");
     const hasCapabilities = Boolean(r.capabilities_json && String(r.capabilities_json).trim().length > 2);
+    let hasSessionRules = false;
+    try {
+      const cg = JSON.parse(String(r.constant_groups_json || "{}")) as Record<string, Record<string, string>>;
+      hasSessionRules = Boolean(cg["Session & Rules"]?.["Completion Status"]);
+    } catch {
+      hasSessionRules = false;
+    }
     return {
       id: String(r.id),
       filename: String(r.filename),
@@ -179,6 +190,7 @@ telemetryRoutes.get("/filenames", async (c) => {
       source_file_size: Number(r.source_file_size || 0),
       total_lap_count: Number(r.total_lap_count || 0),
       has_capabilities: hasCapabilities,
+      has_session_rules: hasSessionRules,
       ...(isMotec ? { companion_count: hasLdx ? 1 : 0 } : {}),
     };
   });
@@ -389,9 +401,9 @@ telemetryRoutes.post("/", async (c) => {
   const incomingFileSize = Math.max(0, Math.round(Number(payload.source_file_size || 0)));
 
   const existing = await c.env.DB.prepare(
-    `SELECT id, filename, sim, game_display_name, capabilities_json,
+    `SELECT id, filename, sim, game_display_name, capabilities_json, constant_groups_json,
             trace_resolution, source_file_size, total_lap_count,
-            user_notes, session_confidence, session_reason, session_type,
+            user_notes, session_confidence, session_reason, session_type, game_mode_label,
             track_city, car_id, regulation_year, discipline, car_class,
             session_format, surface_type, r2_trace_key
      FROM sessions
@@ -422,8 +434,32 @@ telemetryRoutes.post("/", async (c) => {
     );
     const simChanged = String(existing.sim || "ea_f1") !== sim;
     const legacyNonF1Reparse = !existingHasCaps && sim !== "ea_f1";
+    const isManual = existing.session_confidence === "manual";
+    let existingSessionRules: Record<string, string> = {};
+    try {
+      const existingCg = JSON.parse(String(existing.constant_groups_json || "{}")) as Record<string, Record<string, string>>;
+      existingSessionRules = existingCg["Session & Rules"] ?? {};
+    } catch {
+      existingSessionRules = {};
+    }
+    const incomingSessionRules = payload.constant_groups?.["Session & Rules"] ?? {};
+    const gainedSessionRules =
+      Object.keys(incomingSessionRules).length > 0 &&
+      (Object.keys(existingSessionRules).length === 0 ||
+        (Boolean(incomingSessionRules["Completion Status"]) && !existingSessionRules["Completion Status"]));
+    const autoSessionTypeChanged =
+      !isManual &&
+      Boolean(payload.session_type) &&
+      String(existing.session_type || "").toUpperCase() !== String(payload.session_type || "").toUpperCase();
     const needsUpgrade =
-      existingRes !== "60hz" || gainedLaps || fileGrew || gainedLdx || simChanged || legacyNonF1Reparse;
+      existingRes !== "60hz" ||
+      gainedLaps ||
+      fileGrew ||
+      gainedLdx ||
+      simChanged ||
+      legacyNonF1Reparse ||
+      autoSessionTypeChanged ||
+      gainedSessionRules;
 
     if (!needsUpgrade) {
       console.log(
@@ -438,8 +474,8 @@ telemetryRoutes.post("/", async (c) => {
 
     const sessionId = String(existing.id);
     const r2Key = String(existing.r2_trace_key || `traces/${sessionId}.json`);
-    const isManual = existing.session_confidence === "manual";
     const keptSessionType = isManual ? String(existing.session_type || payload.session_type) : payload.session_type;
+    const keptGameModeLabel = isManual ? String(existing.game_mode_label || payload.game_mode_label) : payload.game_mode_label;
     const keptConfidence = isManual ? "manual" : payload.session_confidence;
     const keptReason = isManual ? String(existing.session_reason || "Manually edited by user") : payload.session_reason;
     const keptTrackCity = isManual ? String(existing.track_city || payload.track_city) : payload.track_city;
@@ -449,6 +485,33 @@ telemetryRoutes.post("/", async (c) => {
         ? String(existing.regulation_year || normalizedRegYear)
         : normalizedRegYear
       : "";
+
+    let updatedConstantGroups = payload.constant_groups ?? {};
+    if (
+      isManual &&
+      updatedConstantGroups["Session & Rules"] &&
+      keptSessionType.toUpperCase() !== String(payload.session_type || "").toUpperCase()
+    ) {
+      const clonedRules = { ...updatedConstantGroups["Session & Rules"] };
+      clonedRules["Session Type"] = `${keptSessionType} (Manual)`;
+      const manualIsRace = isRaceSessionType(keptSessionType);
+      if (clonedRules["Completion Status"]) {
+        const hasCheckered = clonedRules["Checkered Flag"] === "Observed";
+        const isDsq = /Disqualified|DSQ/i.test(clonedRules["Completion Status"]);
+        if (!manualIsRace) {
+          clonedRules["Completion Status"] = isDsq
+            ? `Non-Race Session (${keptSessionType}) — Disqualified`
+            : hasCheckered
+              ? `Non-Race Session (${keptSessionType}) — Session Timer Ended (Checkered Flag Observed; NOT a race finish)`
+              : `Non-Race Session (${keptSessionType}) — Practice/Qualifying/Stint Only (NOT a race finish)`;
+        } else if (!isDsq) {
+          clonedRules["Completion Status"] = hasCheckered
+            ? "Race Finished (Checkered Flag Observed)"
+            : "Unconfirmed / Likely Incomplete — No Checkered Flag Observed (verify with driver)";
+        }
+      }
+      updatedConstantGroups = { ...updatedConstantGroups, "Session & Rules": clonedRules };
+    }
 
     await putTraceBundle(c.env.TELEMETRY_BUCKET, r2Key, payload.traces ?? []);
 
@@ -483,14 +546,14 @@ telemetryRoutes.post("/", async (c) => {
         keptSessionType,
         keptConfidence,
         keptReason,
-        payload.game_mode_label,
+        keptGameModeLabel,
         payload.weather,
         payload.track_temp_c,
         payload.air_temp_c,
         payload.best_lap_s,
         payload.valid_lap_count,
         payload.total_lap_count,
-        JSON.stringify(payload.constant_groups ?? {}),
+        JSON.stringify(updatedConstantGroups),
         JSON.stringify(payload.assists ?? {}),
         JSON.stringify(payload.setup ?? {}),
         JSON.stringify(payload.events ?? []),
