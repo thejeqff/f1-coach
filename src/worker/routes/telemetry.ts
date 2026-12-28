@@ -19,7 +19,11 @@ import {
   type TrackPbEntry,
   type TraceResolution,
 } from "../../shared/types";
-import { isRaceSessionType } from "../../telemetry/analysisCore";
+import {
+  ACC_MIN_LAP_COVERAGE_PCT,
+  isPhysicallyPlausibleLapTime,
+  isRaceSessionType,
+} from "../../telemetry/analysisCore";
 import {
   deleteAllSessionTraces,
   deleteFullLapTraces60Hz,
@@ -186,9 +190,31 @@ telemetryRoutes.get("/filenames", async (c) => {
        FROM laps l
        JOIN sessions s ON s.id = l.session_id
        WHERE COALESCE(s.session_format, 'circuit') != 'stage'
-         AND (s.total_lap_count > 1 OR LOWER(COALESCE(s.sim, 'ea_f1')) IN ('ea_f1', 'acc'))
-         AND l.coverage_pct < 95
-         AND (l.is_partial = 0 OR l.is_valid = 1 OR l.is_best = 1)`
+         AND (
+           (
+             (s.total_lap_count > 1 OR LOWER(COALESCE(s.sim, 'ea_f1')) IN ('ea_f1', 'acc'))
+             AND (l.is_partial = 0 OR l.is_valid = 1 OR l.is_best = 1)
+             AND (
+               l.coverage_pct < 95
+               OR (
+                 s.track_length_m > 500
+                 AND l.lap_time_s > 0
+                 AND ((s.track_length_m * 0.95) / l.lap_time_s) * 3.6 >
+                   CASE WHEN LOWER(COALESCE(s.sim, 'ea_f1')) = 'acc' THEN 280 ELSE 350 END
+               )
+             )
+           )
+           OR (
+             LOWER(COALESCE(s.sim, 'ea_f1')) = 'acc'
+             AND s.total_lap_count > 1
+             AND s.track_length_m > 100
+             AND l.coverage_pct < ${ACC_MIN_LAP_COVERAGE_PCT}
+             AND EXISTS (
+               SELECT 1 FROM laps l2
+               WHERE l2.session_id = s.id AND l2.coverage_pct >= ${ACC_MIN_LAP_COVERAGE_PCT}
+             )
+           )
+         )`
     ).all<{ session_id: string }>();
     for (const row of brokenLapRows) {
       if (row.session_id) brokenPartialSessionIds.add(String(row.session_id));
@@ -594,18 +620,29 @@ telemetryRoutes.post("/", async (c) => {
 
     if (!needsUpgrade && String(existing.session_format || "circuit") !== "stage") {
       const { results: existingLapRows } = await c.env.DB.prepare(
-        "SELECT coverage_pct, is_partial, is_valid, is_best FROM laps WHERE session_id = ?"
+        "SELECT lap_time_s, coverage_pct, is_partial, is_valid, is_best FROM laps WHERE session_id = ?"
       )
         .bind(existing.id)
         .all<Record<string, unknown>>();
-      if (
+      const hasBrokenPartial =
         (existingLapRows.length > 1 || sim === "ea_f1" || sim === "acc") &&
-        existingLapRows.some(
-          (l) =>
-            Number(l.coverage_pct ?? 100) < 95 &&
-            (Number(l.is_partial ?? 0) === 0 || Number(l.is_valid ?? 0) === 1 || Number(l.is_best ?? 0) === 1)
-        )
-      ) {
+        existingLapRows.some((l) => {
+          const markedCompleteOrBest =
+            Number(l.is_partial ?? 0) === 0 ||
+            Number(l.is_valid ?? 0) === 1 ||
+            Number(l.is_best ?? 0) === 1;
+          if (!markedCompleteOrBest) return false;
+          if (Number(l.coverage_pct ?? 100) < 95) return true;
+          const lt = Number(l.lap_time_s ?? 0);
+          return existingTrackLen > 500 && lt > 0 && !isPhysicallyPlausibleLapTime(lt, existingTrackLen, sim);
+        });
+      const hasAccShortStub =
+        sim === "acc" &&
+        existingLapRows.length > 1 &&
+        existingTrackLen > 100 &&
+        existingLapRows.some((l) => Number(l.coverage_pct ?? 100) < ACC_MIN_LAP_COVERAGE_PCT) &&
+        existingLapRows.some((l) => Number(l.coverage_pct ?? 100) >= ACC_MIN_LAP_COVERAGE_PCT);
+      if (hasBrokenPartial || hasAccShortStub) {
         needsUpgrade = true;
       }
     }

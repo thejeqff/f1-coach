@@ -18,10 +18,12 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ACC_MIN_LAP_COVERAGE_PCT,
   ACC_SRT_COLUMNS,
   AccSessionState,
   buildLiveAccTelemetrySnapshot,
   decodeAccUdpPacket,
+  filterShortAccLapsInCsvFile,
   isAccUdpPacket,
 } from "./acc-udp-protocol.mjs";
 import {
@@ -1386,6 +1388,30 @@ export function createF1RecorderController(opts) {
     }
     s.end(() => {
       if (count >= minRows) {
+        if (prevGame === "acc") {
+          try {
+            const filtered = filterShortAccLapsInCsvFile(tPath, fPath);
+            if (filtered.keptRows >= minRows) {
+              savedCount++;
+              lastSavedFile = fName;
+              const trimNote =
+                filtered.droppedLaps > 0
+                  ? `, omitted ${filtered.droppedLaps} short lap(s) <${ACC_MIN_LAP_COVERAGE_PCT}% (${filtered.droppedRows} rows)`
+                  : "";
+              console.log(`[saved] ${fPath} (${filtered.keptRows} rows${trimNote}, reason: ${reason})`);
+              emitStatus();
+            } else {
+              fs.rmSync(tPath, { force: true });
+              fs.rmSync(fPath, { force: true });
+              console.log(
+                `[discarded] short ACC session after omitting <${ACC_MIN_LAP_COVERAGE_PCT}% laps (${filtered.keptRows} kept / ${count} total rows, reason: ${reason})`
+              );
+            }
+            return;
+          } catch (err) {
+            console.error(`[warn] ACC short-lap filter failed (${err?.message || err}); saving unfiltered CSV`);
+          }
+        }
         fs.renameSync(tPath, fPath);
         savedCount++;
         lastSavedFile = fName;

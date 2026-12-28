@@ -141,15 +141,29 @@ function createMockTelemetryD1() {
               const s = sessions.get(sid);
               if (!s) continue;
               const fmt = String(s.session_format || "circuit");
+              if (fmt === "stage") continue;
               const sim = String(s.sim || "ea_f1").toLowerCase();
               const totalLaps = Number(s.total_lap_count || 0);
+              const trackLen = Number(s.track_length_m || 0);
+              const lapTime = Number(l.lap_time_s || 0);
+              const maxAvgKph = sim === "acc" ? 280 : 350;
+              const impossibleSpeed =
+                trackLen > 500 && lapTime > 0 && ((trackLen * 0.95) / lapTime) * 3.6 > maxAvgKph;
               if (
-                fmt !== "stage" &&
                 (totalLaps > 1 || sim === "ea_f1" || sim === "acc") &&
-                Number(l.coverage_pct ?? 100) < 95 &&
                 (Number(l.is_partial ?? 0) === 0 ||
                   Number(l.is_valid ?? 0) === 1 ||
-                  Number(l.is_best ?? 0) === 1)
+                  Number(l.is_best ?? 0) === 1) &&
+                (Number(l.coverage_pct ?? 100) < 95 || impossibleSpeed)
+              ) {
+                found.add(sid);
+              }
+              if (
+                sim === "acc" &&
+                totalLaps > 1 &&
+                trackLen > 100 &&
+                Number(l.coverage_pct ?? 100) < 12 &&
+                laps.some((l2) => String(l2.session_id || "") === sid && Number(l2.coverage_pct ?? 0) >= 12)
               ) {
                 found.add(sid);
               }
@@ -1824,5 +1838,156 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
     expect(afterById.get("drs-bug")?.needs_reparse).toBe(false);
     expect(afterById.get("partial-bug")?.needs_reparse).toBe(false);
     expect(afterById.get("ers-bug")?.needs_reparse).toBe(true);
+  });
+
+  it("flags already-uploaded ACC sessions with poisoned 99% short-time best laps or <12% stub laps as needs_reparse and upgrades them in place", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket } = createMockBucket();
+    const env = { DB: db as unknown as D1Database, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    const makeAccSession = (overrides: Record<string, unknown>) => ({
+      id: "s-acc",
+      sim: "acc",
+      game_display_name: "Assetto Corsa Competizione (SRT)",
+      filename: "ACC-1798400000000.csv",
+      car_id: "BMW M4 GT3",
+      track_raw: "misano",
+      track_city: "Misano",
+      track_length_m: 4226,
+      regulation_year: "",
+      discipline: "gt",
+      car_class: "GT3",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      capabilities_json: JSON.stringify({ has_tyre_temps: true }),
+      session_type: "RACE",
+      session_confidence: "high",
+      session_reason: "Explicit session column",
+      game_mode_label: "Race",
+      recorded_at: "2026-12-28T10:00:00.000Z",
+      weather: "Dry",
+      track_temp_c: 28,
+      air_temp_c: 21,
+      best_lap_s: 12.5,
+      valid_lap_count: 2,
+      total_lap_count: 2,
+      constant_groups_json: JSON.stringify({ "Session & Rules": { "Completion Status": "Race Finished" } }),
+      assists_json: "{}",
+      setup_json: "{}",
+      events_json: "[]",
+      preamble_text: "",
+      r2_trace_key: "traces/s-acc.json",
+      trace_resolution: "60hz",
+      source_file_size: 20000,
+      user_notes: "",
+      created_at: "2026-12-28T10:05:00.000Z",
+      ...overrides,
+    });
+
+    // Session 1: 12.5s cooldown lap that got poisoned 99.8% coverage and stole BEST
+    db.sessions.set("acc-poisoned-best", makeAccSession({ id: "acc-poisoned-best", filename: "ACC-1798400000001.csv" }));
+    db.laps.push(
+      { id: "l1", session_id: "acc-poisoned-best", lap_number: 1, lap_time_s: 101.2, coverage_pct: 99.9, is_partial: 0, is_valid: 1, is_best: 0 },
+      { id: "l2", session_id: "acc-poisoned-best", lap_number: 2, lap_time_s: 12.5, coverage_pct: 99.8, is_partial: 0, is_valid: 1, is_best: 1 }
+    );
+
+    // Session 2: clean best lap, but still carries a <12% trailing stub lap alongside a full lap
+    db.sessions.set("acc-short-stub", makeAccSession({ id: "acc-short-stub", filename: "ACC-1798400000002.csv", best_lap_s: 96.4, valid_lap_count: 1 }));
+    db.laps.push(
+      { id: "l3", session_id: "acc-short-stub", lap_number: 1, lap_time_s: 96.4, coverage_pct: 100, is_partial: 0, is_valid: 1, is_best: 1 },
+      { id: "l4", session_id: "acc-short-stub", lap_number: 2, lap_time_s: 5.2, coverage_pct: 6.8, is_partial: 1, is_valid: 0, is_best: 0 }
+    );
+
+    // Session 3: clean ACC race (all laps >= 95%, plausible lap times) -> should NOT be flagged
+    db.sessions.set("acc-clean", makeAccSession({ id: "acc-clean", filename: "ACC-1798400000003.csv", best_lap_s: 95.1, valid_lap_count: 2 }));
+    db.laps.push(
+      { id: "l5", session_id: "acc-clean", lap_number: 1, lap_time_s: 97.0, coverage_pct: 99.5, is_partial: 0, is_valid: 1, is_best: 0 },
+      { id: "l6", session_id: "acc-clean", lap_number: 2, lap_time_s: 95.1, coverage_pct: 100.0, is_partial: 0, is_valid: 1, is_best: 1 }
+    );
+
+    const fnRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const fnBody = (await fnRes.json()) as { files: KnownTelemetryFile[] };
+    const byId = new Map(fnBody.files.map((f) => [f.id, f]));
+    expect(byId.get("acc-poisoned-best")?.needs_reparse).toBe(true);
+    expect(byId.get("acc-short-stub")?.needs_reparse).toBe(true);
+    expect(byId.get("acc-clean")?.needs_reparse).toBe(false);
+
+    // Re-uploading acc-poisoned-best without force_reparse upgrades it in place and clears needs_reparse
+    const fixRes = await telemetryRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sim: "acc",
+          game_display_name: "Assetto Corsa Competizione (SRT)",
+          filename: "ACC-1798400000001.csv",
+          car_id: "BMW M4 GT3",
+          track_raw: "misano",
+          track_city: "Misano",
+          track_length_m: 4226,
+          regulation_year: "",
+          discipline: "gt",
+          car_class: "GT3",
+          session_type: "RACE",
+          session_confidence: "high",
+          session_reason: "re-parsed",
+          game_mode_label: "Race",
+          recorded_at: "2026-12-28T10:00:00.000Z",
+          weather: "Dry",
+          track_temp_c: 28,
+          air_temp_c: 21,
+          best_lap_s: 101.2,
+          valid_lap_count: 1,
+          total_lap_count: 1,
+          constant_groups: { "Session & Rules": { "Completion Status": "Race Finished" } },
+          assists: {},
+          setup: {},
+          events: [],
+          preamble_text: "",
+          laps: [
+            {
+              lap_number: 1,
+              lap_time_s: 101.2,
+              is_valid: true,
+              is_partial: false,
+              is_best: true,
+              coverage_pct: 99.9,
+              compound: "Dry Slick",
+              tyre_age: 0,
+              fuel_start_kg: 40,
+              fuel_end_kg: 37,
+              wear_fl_pct: 99,
+              wear_fr_pct: 99,
+              wear_rl_pct: 99,
+              wear_rr_pct: 99,
+              max_speed_kph: 255,
+              avg_tyre_temp_c: 85,
+              max_tyre_temp_c: 92,
+              ers_end_pct: 0,
+              pos_end: 3,
+              lockup_events: 0,
+              wheelspin_events: 0,
+              corner_metrics: [],
+            },
+          ],
+          traces: [],
+          source_file_size: 20000,
+        }),
+      },
+      env
+    );
+    expect(await fixRes.json()).toEqual({
+      id: "acc-poisoned-best",
+      status: "upgraded",
+      upgraded: true,
+      gained_laps: false,
+    });
+
+    const afterRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const afterBody = (await afterRes.json()) as { files: KnownTelemetryFile[] };
+    const afterById = new Map(afterBody.files.map((f) => [f.id, f]));
+    expect(afterById.get("acc-poisoned-best")?.needs_reparse).toBe(false);
   });
 });

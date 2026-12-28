@@ -16,7 +16,9 @@ import type {
 } from "../shared/types";
 import { round1, round2, round3 } from "./analysisCore";
 import {
+  ACC_MIN_LAP_COVERAGE_PCT,
   buildSessionPreamble,
+  computeLapCoveragePct,
   computeLapDisciplineMetrics,
   computeLapInputMetricsFrom60Hz,
   computeMedianDt,
@@ -27,6 +29,7 @@ import {
   extractSessionTypeHintFromText,
   formatDurationHuman,
   inferDisciplineFromTelemetry,
+  isPhysicallyPlausibleLapTime,
   isRaceSessionType,
   reconstructTrackMapXY,
   recordExtraChannelSample,
@@ -1374,7 +1377,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     const { dynamic: extraChannels, constants: autoConstants } = selectExtraChannels(disc, 8);
 
     // Drop tiny orphan segments (< 10 rows) and trim stray S/F desync boundary frames
-    const sortedRawLaps = lapSegments.filter((seg) => seg.rows.length >= 10);
+    let sortedRawLaps = lapSegments.filter((seg) => seg.rows.length >= 10);
     for (const seg of sortedRawLaps) {
       let trimmed = 0;
       while (
@@ -1453,6 +1456,61 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
           else if (r.d < 0) r.d = 0;
         }
       }
+      // Trim stale leading S/F distance-wrap frames (normalizedCarPosition still >85% while lap_time already reset)
+      for (const seg of sortedRawLaps) {
+        const checkLim = Math.min(6, seg.rows.length - 1);
+        let distLeadDrop = 0;
+        for (let k = 0; k < checkLim; k++) {
+          if (
+            seg.rows[k].pitStatus === 0 &&
+            seg.rows[k].t < 5 &&
+            seg.rows[k].d > trackLengthM * 0.85 &&
+            seg.rows[k + 1].d < trackLengthM * 0.15
+          ) {
+            distLeadDrop = k + 1;
+            break;
+          }
+        }
+        if (distLeadDrop > 0 && distLeadDrop <= 5 && seg.rows.length - distLeadDrop >= 10) {
+          seg.rows.splice(0, distLeadDrop);
+          seg.maxT = seg.rows.reduce((m, r) => (r.t > m ? r.t : m), 0);
+        }
+      }
+    }
+
+    // Harvest official last_lap_time hints from the following segment before omitting short ACC stub laps
+    const lastLapHintBySeg = new Map<LapBucket, number>();
+    for (let i = 0; i + 1 < sortedRawLaps.length; i++) {
+      const seg = sortedRawLaps[i];
+      if (seg.maxT <= 10) continue;
+      const nextRows = sortedRawLaps[i + 1].rows;
+      for (let k = 0; k < Math.min(20, nextRows.length); k++) {
+        const llt = nextRows[k].lastLapTime;
+        if (llt > 0 && llt < 3600 && Math.abs(llt - seg.maxT) <= 3.0) {
+          lastLapHintBySeg.set(seg, round3(llt));
+          break;
+        }
+      }
+    }
+
+    // Compute true contiguous track coverage per segment and omit <12% ACC post-race/stub laps
+    const segCoverageBySeg = new Map<LapBucket, number>();
+    for (const seg of sortedRawLaps) {
+      const cov =
+        trackLengthM > 0
+          ? computeLapCoveragePct(seg.rows.map((r) => r.d), trackLengthM)
+          : 100;
+      segCoverageBySeg.set(seg, cov);
+    }
+    if (isAcc && trackLengthM > 100 && sortedRawLaps.length > 1) {
+      const substantialLaps = sortedRawLaps.filter(
+        (seg) =>
+          reconstructedSegs.has(seg) ||
+          (segCoverageBySeg.get(seg) ?? 100) >= ACC_MIN_LAP_COVERAGE_PCT
+      );
+      if (substantialLaps.length > 0) {
+        sortedRawLaps = substantialLaps;
+      }
     }
 
     // Assign lap numbers sequentially if segments aren't strictly increasing (e.g., pause splits)
@@ -1469,6 +1527,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     );
     const segToLapNumber = new Map<LapBucket, number>();
     sortedRawLaps.forEach((seg, i) => segToLapNumber.set(seg, lapNumbers[i]));
+    const lastActiveLapNum = lapNumbers.length > 0 ? lapNumbers[lapNumbers.length - 1] : 1;
     for (const pe of pendingEvents) {
       const mappedLap = segToLapNumber.get(pe.seg);
       if (mappedLap !== undefined) {
@@ -1478,6 +1537,14 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         }
         events.push(pe.event);
       } else if (pe.seg === raceStartSeg && raceStartRows.length >= 10) {
+        events.push(pe.event);
+      } else if (
+        pe.event.category === "FLAG" &&
+        pe.event.message === ACC_FLAG_LABELS[5] &&
+        sortedRawLaps.length > 0
+      ) {
+        pe.event.lap = lastActiveLapNum;
+        pe.event.distance_m = Math.round(trackLengthM);
         events.push(pe.event);
       }
     }
@@ -1550,29 +1617,13 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       const rows = bucket.rows;
       const last = rows[rows.length - 1];
       const first = rows[0];
-      let minDist = Infinity;
-      let maxDist = 0;
-      for (const r of rows) {
-        if (r.d < minDist) minDist = r.d;
-        if (r.d > maxDist) maxDist = r.d;
-      }
-      if (!Number.isFinite(minDist)) minDist = 0;
       const coveragePct =
-        trackLengthM > 0
-          ? round1(Math.min(100, Math.max(0, ((maxDist - minDist) / trackLengthM) * 100)))
-          : 100;
-      const isPartial = coveragePct < 95;
-      let lapTimeS = round3(Math.max(0, bucket.maxT));
-      if (segIdx + 1 < sortedRawLaps.length && bucket.maxT > 10) {
-        const nextRows = sortedRawLaps[segIdx + 1].rows;
-        for (let k = 0; k < Math.min(20, nextRows.length); k++) {
-          const llt = nextRows[k].lastLapTime;
-          if (llt > 0 && llt < 3600 && Math.abs(llt - bucket.maxT) <= 3.0) {
-            lapTimeS = round3(llt);
-            break;
-          }
-        }
-      }
+        segCoverageBySeg.get(bucket) ??
+        (trackLengthM > 0 ? computeLapCoveragePct(rows.map((r) => r.d), trackLengthM) : 100);
+      const lapTimeS = lastLapHintBySeg.get(bucket) ?? round3(Math.max(0, bucket.maxT));
+      const plausibleTime =
+        trackLengthM <= 500 || isPhysicallyPlausibleLapTime(lapTimeS, trackLengthM, simInfo.sim);
+      const isPartial = coveragePct < 95 || !plausibleTime;
       const anyInvalid = rows.some((r) => r.invalid);
       const isValid = !isPartial && !anyInvalid && lapTimeS > 10;
 

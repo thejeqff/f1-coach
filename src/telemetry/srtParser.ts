@@ -15,11 +15,13 @@ import { cToF, formatLapTime, kgToLbs, kphToMph } from "../shared/units";
 import type { ParseProgress, TelemetryAdapter } from "./adapter";
 import {
   computeInputMetricsFromTracePoints,
+  computeLapCoveragePct,
   computeLapInputMetricsFrom60Hz,
   createDynamicChannelDiscovery,
   createEmptyFullLap60Hz,
   detectLapCorners60Hz,
   downsampleLapTrace,
+  isPhysicallyPlausibleLapTime,
   recordExtraChannelSample,
   round1,
   round2,
@@ -1315,8 +1317,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
       for (let accIdx = 0; accIdx < accList.length; accIdx++) {
         const acc = accList[accIdx];
         const denomLen = Math.max(1, trackLengthM || acc.maxDist);
-        const coveragePct = round1(Math.min(100, Math.max(0, ((acc.maxDist - acc.minDist) / denomLen) * 100)));
-        const isPartial = coveragePct < 95;
+        const coveragePct = computeLapCoveragePct(acc.full60.d, denomLen);
         let lapTimeS = round3(acc.maxTime);
         if (accIdx + 1 < accList.length && acc.maxTime > 10) {
           const hint = accList[accIdx + 1].lastLapTimeHint;
@@ -1324,6 +1325,9 @@ export class F1SrtAdapter implements TelemetryAdapter {
             lapTimeS = round3(hint);
           }
         }
+        const plausibleTime =
+          denomLen <= 500 || isPhysicallyPlausibleLapTime(lapTimeS, denomLen, "ea_f1");
+        const isPartial = coveragePct < 95 || !plausibleTime;
 
         if (acc.isValid && !isPartial && lapTimeS > 10) {
           if (bestLapS === null || lapTimeS < bestLapS) {

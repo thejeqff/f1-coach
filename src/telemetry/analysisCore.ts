@@ -88,6 +88,80 @@ export function computeMedianDt(dts: number[]): number {
 }
 
 /**
+ * Minimum circuit distance coverage (%) for an ACC lap to be retained in recorded CSVs
+ * and parsed multi-lap sessions. Empirical analysis of completed ACC sessions shows
+ * post-race cooldown stubs consistently fall between 3.5% and 10.9%, while genuine
+ * early-lap incidents/retirements begin at 17%+.
+ */
+export const ACC_MIN_LAP_COVERAGE_PCT = 12;
+
+/**
+ * Compute unique forward distance covered along a circuit lap by merging consecutive
+ * forward distance intervals [d0, d1] and rejecting backward S/F wraps or large
+ * teleport jumps (e.g., stale normalizedCarPosition=0.999 frames at S/F crossing or
+ * post-race teleports back to pit lane).
+ */
+export function computeCoveredDistanceM(distances: number[], trackLengthM: number): number {
+  if (distances.length < 2) return 0;
+  const maxStepM = trackLengthM > 0 ? Math.max(250, trackLengthM * 0.15) : 500;
+  const clampMax = trackLengthM > 0 ? trackLengthM : Number.POSITIVE_INFINITY;
+  const intervals: Array<[number, number]> = [];
+
+  for (let i = 1; i < distances.length; i++) {
+    const raw0 = distances[i - 1];
+    const raw1 = distances[i];
+    if (!Number.isFinite(raw0) || !Number.isFinite(raw1)) continue;
+    const step = raw1 - raw0;
+    if (step <= 0 || step > maxStepM) continue;
+    const d0 = Math.max(0, Math.min(clampMax, raw0));
+    const d1 = Math.max(0, Math.min(clampMax, raw1));
+    if (d1 > d0) intervals.push([d0, d1]);
+  }
+
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+
+  let total = 0;
+  let curStart = intervals[0][0];
+  let curEnd = intervals[0][1];
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i];
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+export function computeLapCoveragePct(distances: number[], trackLengthM: number): number {
+  if (trackLengthM <= 0) return 100;
+  const coveredM = computeCoveredDistanceM(distances, trackLengthM);
+  return round1(Math.min(100, Math.max(0, (coveredM / trackLengthM) * 100)));
+}
+
+/**
+ * Guard against physically impossible lap times being treated as complete valid laps
+ * (e.g., a 12-second post-race partial lap whose distance telemetry was corrupted).
+ * Even Monza F1 averages ~265 km/h and Monza ACC GT3 averages ~198 km/h.
+ */
+export function isPhysicallyPlausibleLapTime(
+  lapTimeS: number,
+  trackLengthM: number,
+  sim?: string
+): boolean {
+  if (!Number.isFinite(lapTimeS) || lapTimeS <= 10) return false;
+  if (!Number.isFinite(trackLengthM) || trackLengthM <= 500) return true;
+  const maxAvgKph = (sim || "").toLowerCase() === "acc" ? 280 : 350;
+  const impliedAvgKph = ((trackLengthM * 0.95) / lapTimeS) * 3.6;
+  return impliedAvgKph <= maxAvgKph;
+}
+
+/**
  * Identify brief mid-braking ECU/auto-blip throttle spikes across downshift gear transitions
  * so they aren't miscounted as two-foot pedal overlap.
  *

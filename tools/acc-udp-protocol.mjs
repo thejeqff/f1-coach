@@ -8,8 +8,19 @@
  * ingests with zero changes.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+
 export const ACC_UDP_PROTO = "pwc-acc-shm";
 export const ACC_UDP_VERSION = 1;
+
+/**
+ * Minimum circuit distance coverage (%) for an ACC lap to be retained in saved CSVs.
+ * Empirical analysis of completed ACC sessions shows post-race cooldown laps land
+ * between 3.5% and 10.9%, while genuine early-lap incidents/retirements start at 17%+.
+ */
+export const ACC_MIN_LAP_COVERAGE_PCT = 12;
 
 /**
  * Canonical track spline lengths (meters) for all 25 official ACC circuits.
@@ -250,6 +261,7 @@ export class AccSessionState {
     this.pendingSfCatchup = false;
     this.wasPausedOrMenu = false;
     this.lastEmittedLap = -1;
+    this.awaitingSfDistWrap = false;
     this.lastPacket = null;
     this.gamePaused = false;
     this.inGarage = false;
@@ -470,13 +482,27 @@ export class AccSessionState {
         : 1 / 60;
     if (emittedLap !== this.lastEmittedLap) {
       this.estLapDistM = 0;
+      this.awaitingSfDistWrap = this.lastEmittedLap >= 0;
     } else {
       this.estLapDistM += Math.max(0, spd / 3.6) * dt;
     }
 
     let lapDist = 0;
     if (trackLen > 100 && hasLapDistN) {
-      lapDist = Math.max(0, Math.min(trackLen * 1.05, lapDistN * trackLen));
+      if (this.awaitingSfDistWrap) {
+        if (lapDistN <= 0.5 || pit > 0) {
+          this.awaitingSfDistWrap = false;
+          lapDist = Math.max(0, Math.min(trackLen * 1.05, lapDistN * trackLen));
+        } else if (lapDistN > 0.85 && lapMs < 3000) {
+          // Pre-wrap S/F spline lag: completedLaps/iCurrentTime flipped before normalizedCarPosition wrapped
+          lapDist = 0;
+        } else {
+          this.awaitingSfDistWrap = false;
+          lapDist = Math.max(0, Math.min(trackLen * 1.05, lapDistN * trackLen));
+        }
+      } else {
+        lapDist = Math.max(0, Math.min(trackLen * 1.05, lapDistN * trackLen));
+      }
     } else if (distTraveled > 0) {
       lapDist = Math.max(0, distTraveled - this.lapStartDistTraveled);
     } else {
@@ -866,5 +892,350 @@ export function buildLiveAccTelemetrySnapshot(accState, { connected = false, now
       center: dmg[4],
       suspension: suspDmg,
     },
+  };
+}
+
+function addForwardInterval(intervals, raw0, raw1, maxStepM) {
+  if (!Number.isFinite(raw0) || !Number.isFinite(raw1)) return;
+  const step = raw1 - raw0;
+  if (step <= 0 || step > maxStepM) return;
+  const last = intervals.length > 0 ? intervals[intervals.length - 1] : null;
+  if (last && raw0 <= last[1] && raw1 >= last[0]) {
+    if (raw0 < last[0]) last[0] = raw0;
+    if (raw1 > last[1]) last[1] = raw1;
+  } else {
+    intervals.push([raw0, raw1]);
+  }
+}
+
+function mergedIntervalLength(intervals, trackLengthM) {
+  if (!intervals || intervals.length === 0) return 0;
+  const clampMax = trackLengthM > 0 ? trackLengthM : Number.POSITIVE_INFINITY;
+  const clamped = [];
+  for (let i = 0; i < intervals.length; i++) {
+    const s = Math.max(0, Math.min(clampMax, intervals[i][0]));
+    const e = Math.max(0, Math.min(clampMax, intervals[i][1]));
+    if (e > s) clamped.push([s, e]);
+  }
+  if (clamped.length === 0) return 0;
+  clamped.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let curStart = clamped[0][0];
+  let curEnd = clamped[0][1];
+  for (let i = 1; i < clamped.length; i++) {
+    const [s, e] = clamped[i];
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+/**
+ * Compute unique forward distance covered along an ACC lap by merging consecutive
+ * forward distance intervals [d0, d1] and rejecting S/F wraps or teleport jumps.
+ */
+export function computeAccCoveredDistanceM(distances, trackLengthM) {
+  if (!Array.isArray(distances) || distances.length < 2) return 0;
+  const maxStepM = trackLengthM > 0 ? Math.max(250, trackLengthM * 0.15) : 500;
+  const intervals = [];
+  for (let i = 1; i < distances.length; i++) {
+    addForwardInterval(intervals, Number(distances[i - 1]), Number(distances[i]), maxStepM);
+  }
+  return mergedIntervalLength(intervals, trackLengthM);
+}
+
+function forEachLineSync(filePath, onLine) {
+  const fd = fs.openSync(filePath, "r");
+  const buf = Buffer.allocUnsafe(256 * 1024);
+  const decoder = new StringDecoder("utf8");
+  let leftover = "";
+  let lineIdx = 0;
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      leftover += decoder.write(buf.subarray(0, bytesRead));
+      let start = 0;
+      let nl = leftover.indexOf("\n", start);
+      while (nl !== -1) {
+        let end = nl;
+        if (end > start && leftover.charCodeAt(end - 1) === 13) end--;
+        onLine(leftover.slice(start, end), lineIdx++);
+        start = nl + 1;
+        nl = leftover.indexOf("\n", start);
+      }
+      leftover = start > 0 ? leftover.slice(start) : leftover;
+    }
+    leftover += decoder.end();
+    if (leftover.length > 0) {
+      const clean = leftover.endsWith("\r") ? leftover.slice(0, -1) : leftover;
+      if (clean.length > 0) onLine(clean, lineIdx++);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Low-memory two-pass filter that omits ACC lap segments whose contiguous forward
+ * distance coverage is below `minCoveragePct` (default 12%) before finalizing the CSV.
+ *
+ * If checkered flag (`flags_status === 5`) was only observed on a dropped trailing
+ * cooldown lap, stamps `flags_status = 5` onto the last kept row so race-finish
+ * detection remains intact.
+ */
+export function filterShortAccLapsInCsvFile(
+  srcPath,
+  dstPath,
+  { minCoveragePct = ACC_MIN_LAP_COVERAGE_PCT } = {}
+) {
+  let idxLapNum = -1;
+  let idxLapDist = -1;
+  let idxLapTime = -1;
+  let idxTrackLen = -1;
+  let idxTrackId = -1;
+  let idxFlags = -1;
+  let idxValidBin = -1;
+  let idxLapFlag = -1;
+
+  let trackLengthM = 0;
+  let trackId = "";
+  let maxRawDist = 0;
+  let totalDataRows = 0;
+  const segments = [];
+  let curSeg = null;
+
+  forEachLineSync(srcPath, (line, lineIdx) => {
+    if (lineIdx === 0) {
+      const cols = line.replace(/^\uFEFF/, "").split("\t").map((s) => s.trim());
+      idxLapNum = cols.findIndex((c) => c === "lapNum" || c === "lap_number" || c === "lapIndex");
+      idxLapDist = cols.indexOf("lap_distance");
+      idxLapTime = cols.indexOf("lap_time");
+      idxTrackLen = cols.indexOf("trackLength");
+      idxTrackId = cols.indexOf("trackId");
+      idxFlags = cols.indexOf("flags_status");
+      idxValidBin = cols.indexOf("validBin");
+      idxLapFlag = cols.indexOf("lapFlag");
+      return;
+    }
+    if (!line) return;
+    const parts = line.split("\t");
+    if (parts.length < 5) return;
+    totalDataRows++;
+
+    const validRow = idxValidBin < 0 || parts[idxValidBin] === "1";
+    if (!validRow) {
+      if (curSeg) {
+        curSeg.endLine = lineIdx;
+        curSeg.rows++;
+      }
+      return;
+    }
+
+    if (!trackId && idxTrackId >= 0) trackId = (parts[idxTrackId] || "").trim();
+    if (trackLengthM <= 100 && idxTrackLen >= 0) {
+      const tl = Number(parts[idxTrackLen]);
+      if (Number.isFinite(tl) && tl > 100) trackLengthM = tl;
+    }
+
+    const rawLap = idxLapNum >= 0 ? Math.round(Number(parts[idxLapNum]) || 0) : 0;
+    const d = idxLapDist >= 0 ? Number(parts[idxLapDist]) : 0;
+    const distVal = Number.isFinite(d) ? d : 0;
+    const t = idxLapTime >= 0 ? Number(parts[idxLapTime]) : 0;
+    const timeVal = Number.isFinite(t) ? t : 0;
+    const flags = idxFlags >= 0 ? Math.round(Number(parts[idxFlags]) || 0) : 0;
+    const lapFlag = idxLapFlag >= 0 ? Math.round(Number(parts[idxLapFlag]) || 0) : 0;
+
+    if (distVal > maxRawDist) maxRawDist = distVal;
+
+    let startNew = false;
+    if (!curSeg) {
+      startNew = true;
+    } else if (rawLap === curSeg.rawLap) {
+      if (curSeg.maxT > 10 && timeVal < 3 && curSeg.prevT - timeVal > 5) {
+        startNew = true;
+      }
+    } else if (
+      rawLap === curSeg.rawLap + 1 &&
+      curSeg.maxT > 10 &&
+      timeVal >= curSeg.prevT - 0.5 &&
+      timeVal > 10
+    ) {
+      // Reverse S/F desync: lap counter flipped while lap_time is still stale from previous lap
+      startNew = false;
+    } else if (
+      rawLap === curSeg.rawLap + 1 &&
+      curSeg.rows <= 8 &&
+      curSeg.maxT < 3 &&
+      timeVal >= curSeg.prevT &&
+      timeVal < 5
+    ) {
+      // Early timer-reset prefix merge
+      curSeg.rawLap = rawLap;
+      startNew = false;
+    } else {
+      startNew = true;
+    }
+
+    if (startNew) {
+      curSeg = {
+        rawLap,
+        startLine: lineIdx,
+        endLine: lineIdx,
+        rows: 0,
+        prevD: null,
+        prevT: timeVal,
+        maxT: timeVal,
+        intervals: [],
+        sawCheckered: false,
+        hasRaceStartFlag: false,
+        keep: true,
+      };
+      segments.push(curSeg);
+    }
+
+    const maxStepM = trackLengthM > 100 ? Math.max(250, trackLengthM * 0.15) : 500;
+    if (curSeg.prevD !== null) {
+      addForwardInterval(curSeg.intervals, curSeg.prevD, distVal, maxStepM);
+    }
+    curSeg.prevD = distVal;
+    curSeg.prevT = timeVal;
+    if (timeVal > curSeg.maxT) curSeg.maxT = timeVal;
+    if (flags === 5) curSeg.sawCheckered = true;
+    if (lapFlag === 1) curSeg.hasRaceStartFlag = true;
+    curSeg.endLine = lineIdx;
+    curSeg.rows++;
+  });
+
+  const effectiveTrackLen =
+    trackLengthM > 100
+      ? trackLengthM
+      : lookupAccTrackLength(trackId) || (maxRawDist > 100 ? Math.round(maxRawDist) : 0);
+
+  if (idxLapNum < 0 || idxLapDist < 0 || effectiveTrackLen <= 100 || segments.length === 0) {
+    if (srcPath !== dstPath) fs.renameSync(srcPath, dstPath);
+    return {
+      keptRows: totalDataRows,
+      droppedRows: 0,
+      droppedLaps: 0,
+      keptLaps: segments.length,
+      preservedCheckered: false,
+    };
+  }
+
+  let keptRows = 0;
+  let droppedRows = 0;
+  let keptLaps = 0;
+  let droppedLaps = 0;
+  let lastKeptSegIdx = -1;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const coveredM = mergedIntervalLength(seg.intervals, effectiveTrackLen);
+    const coveragePct = Math.min(100, Math.max(0, (coveredM / effectiveTrackLen) * 100));
+    seg.keep = seg.hasRaceStartFlag || coveragePct >= minCoveragePct;
+    if (seg.keep) {
+      keptRows += seg.rows;
+      keptLaps++;
+      lastKeptSegIdx = i;
+    } else {
+      droppedRows += seg.rows;
+      droppedLaps++;
+    }
+  }
+
+  if (droppedLaps === 0) {
+    if (srcPath !== dstPath) fs.renameSync(srcPath, dstPath);
+    return {
+      keptRows: totalDataRows,
+      droppedRows: 0,
+      droppedLaps: 0,
+      keptLaps,
+      preservedCheckered: false,
+    };
+  }
+
+  if (keptRows === 0 || lastKeptSegIdx < 0) {
+    fs.rmSync(srcPath, { force: true });
+    return {
+      keptRows: 0,
+      droppedRows,
+      droppedLaps,
+      keptLaps: 0,
+      preservedCheckered: false,
+    };
+  }
+
+  const keptSawCheckered = segments.some((s) => s.keep && s.sawCheckered);
+  const droppedTrailingSawCheckered = segments
+    .slice(lastKeptSegIdx + 1)
+    .some((s) => !s.keep && s.sawCheckered);
+  const shouldStampCheckered = !keptSawCheckered && droppedTrailingSawCheckered && idxFlags >= 0;
+  const lastKeptLineIdx = segments[lastKeptSegIdx].endLine;
+  const keptRanges = segments.filter((s) => s.keep).map((s) => [s.startLine, s.endLine]);
+
+  const writeTarget = path.join(path.dirname(dstPath), `.${path.basename(dstPath)}.filtered.tmp`);
+  const outFd = fs.openSync(writeTarget, "w");
+  let rangePtr = 0;
+  let outBuf = "";
+  const flushOut = () => {
+    if (outBuf.length > 0) {
+      fs.writeSync(outFd, outBuf, null, "utf8");
+      outBuf = "";
+    }
+  };
+  let preservedCheckered = false;
+  try {
+    forEachLineSync(srcPath, (line, lineIdx) => {
+      if (lineIdx === 0) {
+        outBuf += line + "\n";
+        return;
+      }
+      while (rangePtr < keptRanges.length && lineIdx > keptRanges[rangePtr][1]) {
+        rangePtr++;
+      }
+      if (rangePtr >= keptRanges.length) return;
+      const [s, e] = keptRanges[rangePtr];
+      if (lineIdx < s || lineIdx > e) return;
+
+      if (shouldStampCheckered && lineIdx === lastKeptLineIdx) {
+        const parts = line.split("\t");
+        if (idxFlags < parts.length) {
+          parts[idxFlags] = "5";
+          outBuf += parts.join("\t") + "\n";
+          preservedCheckered = true;
+        } else {
+          outBuf += line + "\n";
+        }
+      } else {
+        outBuf += line + "\n";
+      }
+      if (outBuf.length >= 256 * 1024) flushOut();
+    });
+    flushOut();
+  } catch (err) {
+    fs.closeSync(outFd);
+    fs.rmSync(writeTarget, { force: true });
+    throw err;
+  }
+  fs.closeSync(outFd);
+
+  fs.renameSync(writeTarget, dstPath);
+  if (srcPath !== dstPath) {
+    fs.rmSync(srcPath, { force: true });
+  }
+
+  return {
+    keptRows,
+    droppedRows,
+    droppedLaps,
+    keptLaps,
+    preservedCheckered,
   };
 }

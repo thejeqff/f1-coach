@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { parseTelemetryFile } from "../src/telemetry/registry";
 import {
+  ACC_MIN_LAP_COVERAGE_PCT,
   ACC_SRT_COLUMNS,
   ACC_UDP_PROTO,
   ACC_UDP_VERSION,
   AccSessionState,
   decodeAccUdpPacket,
+  filterShortAccLapsInCsvFile,
   isAccUdpPacket,
 } from "../tools/acc-udp-protocol.mjs";
 import { createF1RecorderController } from "../tools/f1-udp-recorder.mjs";
@@ -752,5 +754,273 @@ describe("ACC UDP protocol & recorder", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("clamps S/F distance-wrap lag, omits <12% post-race cooldown laps from saved ACC CSVs, and preserves checkered flag", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-acc-cooldown-"));
+    try {
+      const ctrl = createF1RecorderController({
+        out: tmpDir,
+        port: 0,
+        controlPort: 0,
+        noControl: true,
+        idleMs: 15000,
+      });
+
+      const lapRows = 80;
+      let pkt = 1;
+      // 2 full Misano race laps (4226m each, 102.0s and 100.5s)
+      for (let lap = 0; lap < 2; lap++) {
+        const targetMs = lap === 0 ? 102000 : 100500;
+        for (let i = 0; i < lapRows; i++) {
+          const frac = i / (lapRows - 1);
+          ctrl.handleMessage(
+            toBuf(
+              makeAccPacket({
+                pkt: pkt++,
+                track: "misano",
+                trackLen: 4226,
+                session: 2,
+                lap,
+                lapDistN: frac,
+                lapMs: Math.round(frac * targetMs),
+                lastLapMs: lap === 1 ? 102000 : 0,
+                flag: lap === 1 && i === lapRows - 1 ? 4 : 7, // white flag at end of lap 2, checkered only on cooldown
+                missPit: 0,
+                mandPit: 1,
+                valid: 1,
+              })
+            )
+          );
+        }
+      }
+
+      // Post-race cooldown lap (lap=2): starts with 2 stale S/F wrap frames (lapDistN=0.999) + 7.5% coasting for 12.5s under checkered flag
+      ctrl.handleMessage(
+        toBuf(
+          makeAccPacket({
+            pkt: pkt++,
+            track: "misano",
+            trackLen: 4226,
+            session: 2,
+            lap: 2,
+            lapDistN: 0.9994,
+            lapMs: 15,
+            lastLapMs: 100500,
+            flag: 5, // Checkered flag fires after crossing S/F!
+            missPit: 0,
+            mandPit: 1,
+            valid: 1,
+          })
+        )
+      );
+      ctrl.handleMessage(
+        toBuf(
+          makeAccPacket({
+            pkt: pkt++,
+            track: "misano",
+            trackLen: 4226,
+            session: 2,
+            lap: 2,
+            lapDistN: 0.9998,
+            lapMs: 32,
+            lastLapMs: 100500,
+            flag: 5,
+            missPit: 0,
+            mandPit: 1,
+            valid: 1,
+          })
+        )
+      );
+      for (let i = 0; i < 40; i++) {
+        const frac = 0.001 + (i / 39) * 0.074; // ~7.5% (< 12%)
+        ctrl.handleMessage(
+          toBuf(
+            makeAccPacket({
+              pkt: pkt++,
+              track: "misano",
+              trackLen: 4226,
+              session: 2,
+              lap: 2,
+              lapDistN: frac,
+              lapMs: Math.round(50 + (i / 39) * 12450), // 12.5s (> 10s!)
+              lastLapMs: 100500,
+              flag: 5,
+              missPit: 0,
+              mandPit: 1,
+              valid: 1,
+            })
+          )
+        );
+      }
+
+      // Verify AccSessionState itself clamps pre-wrap S/F lag to 0m on lap increment
+      const wrapState = new AccSessionState();
+      const colDist = ACC_SRT_COLUMNS.indexOf("lap_distance");
+      wrapState.ingestPacket(makeAccPacket({ pkt: 1, track: "misano", trackLen: 4226, lap: 0, lapDistN: 0.998, lapMs: 100400 }));
+      const wrapRow = wrapState.ingestPacket(makeAccPacket({ pkt: 2, track: "misano", trackLen: 4226, lap: 1, lapDistN: 0.9995, lapMs: 15 }));
+      expect(Number(wrapRow.row!.split("\t")[colDist])).toBe(0);
+      const afterWrapRow = wrapState.ingestPacket(makeAccPacket({ pkt: 3, track: "misano", trackLen: 4226, lap: 1, lapDistN: 0.002, lapMs: 32 }));
+      expect(Number(afterWrapRow.row!.split("\t")[colDist])).toBeCloseTo(8.45, 1);
+
+      // ACC_OFF finalizes and runs filterShortAccLapsInCsvFile
+      ctrl.handleMessage(toBuf({ proto: ACC_UDP_PROTO, v: ACC_UDP_VERSION, ts: Date.now(), status: 0 }));
+      await new Promise((r) => setTimeout(r, 120));
+
+      const status = ctrl.getStatus();
+      expect(status.recording).toBe(false);
+      expect(status.savedCount).toBe(1);
+      expect(status.lastSavedFile).toMatch(/^ACC-\d+\.csv$/);
+
+      const savedPath = path.join(tmpDir, status.lastSavedFile!);
+      const savedCsv = fs.readFileSync(savedPath, "utf8");
+      const savedLines = savedCsv.trim().split("\n");
+      const header = savedLines[0].split("\t");
+      const idxLap = header.indexOf("lapNum");
+      const idxFlags = header.indexOf("flags_status");
+      const lapNumsInCsv = new Set(savedLines.slice(1).map((l) => Number(l.split("\t")[idxLap])));
+
+      // Post-race lap 2 (< 12%) was completely omitted from the saved CSV
+      expect(lapNumsInCsv).toEqual(new Set([0, 1]));
+      expect(savedLines.length - 1).toBe(lapRows * 2);
+      // Checkered flag (5) was preserved on the final kept row
+      expect(Number(savedLines[savedLines.length - 1].split("\t")[idxFlags])).toBe(5);
+
+      // Parse saved CSV end-to-end
+      const { payload } = await parseTelemetryFile({
+        file: new File([savedCsv], status.lastSavedFile!, { type: "text/csv" }),
+      });
+      expect(payload.laps).toHaveLength(2);
+      expect(payload.best_lap_s).toBeCloseTo(100.5, 0);
+      expect(payload.laps[1].is_best).toBe(true);
+      expect(payload.constant_groups["Session & Rules"]?.["Checkered Flag"]).toBe("Observed");
+      expect(payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Race Finished");
+
+      await ctrl.shutdown();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents S/F wrap lag, pit teleports, and impossible lap times from turning partial ACC laps into BEST in MultiSrtAdapter", async () => {
+    const colIdx = (name: string) => ACC_SRT_COLUMNS.indexOf(name);
+    const makeCsvRow = (overrides: Record<string, string | number>) => {
+      const base: Record<string, string | number> = {
+        validBin: 1,
+        carId: "bmw_m4_gt3",
+        trackId: "misano",
+        trackLength: 4226,
+        gameMode: 2,
+        lapNum: 0,
+        lap_distance: 0,
+        lap_time: 0,
+        last_lap_time: 0,
+        lap_time_invalid: 0,
+        lapFlag: 0,
+        race_position: 3,
+        flags_status: 7,
+        pit_status: 0,
+        velocity_X: 45,
+        velocity_Y: 0,
+        velocity_Z: 0,
+        throttle: 1,
+        brake: 0,
+        clutch: 1,
+        gear: 4,
+        rpm: 7200,
+        tyre_tempCore_0: 85,
+        tyre_tempCore_1: 85,
+        tyre_tempCore_2: 83,
+        tyre_tempCore_3: 83,
+        fuel: 40,
+      };
+      const merged = { ...base, ...overrides };
+      return ACC_SRT_COLUMNS.map((c) => String(merged[c] ?? 0)).join("\t");
+    };
+
+    const lines: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    // Lap 1 (full 104.0s)
+    for (let i = 0; i < 60; i++) {
+      const frac = i / 59;
+      lines.push(makeCsvRow({ lapNum: 0, lap_distance: (frac * 4226).toFixed(2), lap_time: (frac * 104).toFixed(4) }));
+    }
+    // Lap 2 (20% partial retirement with a pit-teleport spike to 4150m at the end -> must stay ~20% INCOMPLETE, NOT 98% BEST!)
+    for (let i = 0; i < 25; i++) {
+      const frac = (i / 24) * 0.2;
+      lines.push(
+        makeCsvRow({
+          lapNum: 1,
+          lap_distance: (frac * 4226).toFixed(2),
+          lap_time: (0.1 + (i / 24) * 22).toFixed(4),
+          last_lap_time: "104.0000",
+        })
+      );
+    }
+    lines.push(makeCsvRow({ lapNum: 1, lap_distance: "4150.00", lap_time: "22.5000", pit_status: 2 }));
+    lines.push(makeCsvRow({ lapNum: 1, lap_distance: "4152.00", lap_time: "22.6000", pit_status: 2 }));
+
+    // Lap 3 (7% post-race cooldown lap with stale 4224m S/F wrap frame + 12.5s duration + checkered flag -> must be omitted!)
+    lines.push(makeCsvRow({ lapNum: 2, lap_distance: "4224.00", lap_time: "0.0150", flags_status: 5 }));
+    for (let i = 0; i < 20; i++) {
+      const frac = 0.001 + (i / 19) * 0.07;
+      lines.push(
+        makeCsvRow({
+          lapNum: 2,
+          lap_distance: (frac * 4226).toFixed(2),
+          lap_time: (0.032 + (i / 19) * 12.5).toFixed(4),
+          flags_status: 5,
+        })
+      );
+    }
+
+    // Verify raw CSV parser directly (e.g., when re-parsing an older unfiltered CSV)
+    const { payload } = await parseTelemetryFile({
+      file: new File([lines.join("\n") + "\n"], "ACC-1735000006000.csv", { type: "text/csv" }),
+    });
+    expect(payload.laps).toHaveLength(2); // Lap 3 (7% < 12%) omitted; Lap 2 (20% >= 12%) kept as INCOMPLETE
+    expect(payload.laps[0].is_best).toBe(true);
+    expect(payload.laps[0].lap_time_s).toBeCloseTo(104.0, 2);
+    expect(payload.laps[1].coverage_pct).toBeLessThan(25);
+    expect(payload.laps[1].is_partial).toBe(true);
+    expect(payload.laps[1].is_valid).toBe(false);
+    expect(payload.laps[1].is_best).toBe(false);
+    expect(payload.best_lap_s).toBeCloseTo(104.0, 2);
+    expect(payload.constant_groups["Session & Rules"]?.["Checkered Flag"]).toBe("Observed");
+
+    // Verify filterShortAccLapsInCsvFile on disk keeps Lap 1 & Lap 2 (>= 12%) and omits Lap 3 (< 12%)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-acc-filter-"));
+    try {
+      const src = path.join(tmpDir, "raw.csv");
+      const dst = path.join(tmpDir, "clean.csv");
+      fs.writeFileSync(src, lines.join("\n") + "\n", "utf8");
+      const res = filterShortAccLapsInCsvFile(src, dst, { minCoveragePct: ACC_MIN_LAP_COVERAGE_PCT });
+      expect(res.keptLaps).toBe(2);
+      expect(res.droppedLaps).toBe(1);
+      expect(res.preservedCheckered).toBe(true);
+      const outLines = fs.readFileSync(dst, "utf8").trim().split("\n");
+      const outLaps = new Set(outLines.slice(1).map((l) => Number(l.split("\t")[colIdx("lapNum")])));
+      expect(outLaps).toEqual(new Set([0, 1]));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Verify impossible-speed guard catches a corrupted 15-second 100%-distance lap on 4226m Misano
+    const speedLines: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    for (let i = 0; i < 60; i++) {
+      const frac = i / 59;
+      speedLines.push(makeCsvRow({ lapNum: 0, lap_distance: (frac * 4226).toFixed(2), lap_time: (frac * 104).toFixed(4) }));
+    }
+    for (let i = 0; i < 60; i++) {
+      const frac = i / 59;
+      speedLines.push(makeCsvRow({ lapNum: 1, lap_distance: (frac * 4226).toFixed(2), lap_time: (frac * 15).toFixed(4) }));
+    }
+    const speedParsed = await parseTelemetryFile({
+      file: new File([speedLines.join("\n") + "\n"], "ACC-1735000007000.csv", { type: "text/csv" }),
+    });
+    expect(speedParsed.payload.laps[0].is_best).toBe(true);
+    expect(speedParsed.payload.laps[1].is_partial).toBe(true);
+    expect(speedParsed.payload.laps[1].is_valid).toBe(false);
+    expect(speedParsed.payload.laps[1].is_best).toBe(false);
+    expect(speedParsed.payload.best_lap_s).toBeCloseTo(104.0, 2);
   });
 });
