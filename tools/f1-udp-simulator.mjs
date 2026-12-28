@@ -213,10 +213,10 @@ const timer = setInterval(() => {
     fuelRemainingLaps,
     tyreAgeLaps: currentLap + 1,
     wear: [
-      clamp(32 + t * 0.18, 0, 95), // RL
-      clamp(29 + t * 0.16, 0, 95), // RR
-      clamp(44 + t * 0.24, 0, 95), // FL (loaded corner)
-      clamp(35 + t * 0.19, 0, 95), // FR
+      clamp(1 + t * 0.85, 0, 95), // RL
+      clamp(0.5 + t * 0.78, 0, 95), // RR
+      clamp(2 + t * 1.15, 0, 95), // FL (loaded corner wears fastest)
+      clamp(1.2 + t * 0.92, 0, 95), // FR
     ],
     surfTemp: [
       98 + Math.sin(t * 0.7) * 6,

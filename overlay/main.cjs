@@ -351,11 +351,12 @@ function registerIpc() {
 
   ipcMain.handle("overlay:resize-height", (_ev, requestedHeight) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    const h = Math.max(420, Math.min(920, Math.round(Number(requestedHeight) || layoutMod.DEFAULT_OVERLAY_HEIGHT)));
-    const [w] = mainWindow.getSize();
-    mainWindow.setSize(w, h);
     const [x, y] = mainWindow.getPosition();
+    const [w] = mainWindow.getSize();
     const workArea = screen.getDisplayNearestPoint({ x, y }).workArea;
+    const maxH = Math.max(600, Math.min(workArea.height, 1400));
+    const h = Math.max(560, Math.min(maxH, Math.round(Number(requestedHeight) || layoutMod.DEFAULT_OVERLAY_HEIGHT)));
+    mainWindow.setSize(w, h);
     const clamped = layoutMod.clampWindowPosition({ x, y }, workArea, { width: w, height: h });
     mainWindow.setPosition(clamped.x, clamped.y);
   });

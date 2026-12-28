@@ -16,6 +16,8 @@ import {
 } from "../tools/f1-udp-recorder.mjs";
 import {
   DEFAULT_OVERLAY_CONFIG,
+  DEFAULT_OVERLAY_HEIGHT,
+  DEFAULT_OVERLAY_WIDTH,
   clampOpacity,
   clampWindowPosition,
   computeLeftCenterBounds,
@@ -31,6 +33,7 @@ import {
   formatTemp,
   getActiveDamageItems,
   getCompoundColor,
+  getWearColor,
 } from "../overlay/lib/telemetryFormat.mjs";
 
 function writeHeader(
@@ -290,7 +293,9 @@ describe("F1 Overlay Control API (pause/resume, /live, /stream SSE)", () => {
 });
 
 describe("Overlay Layout & Telemetry Format Helpers", () => {
-  it("defaults to 60% opacity, Imperial units, and full left-center positioning", () => {
+  it("defaults to 2x HUD size, 60% opacity, Imperial units, and full left-center positioning", () => {
+    expect(DEFAULT_OVERLAY_WIDTH).toBe(560);
+    expect(DEFAULT_OVERLAY_HEIGHT).toBe(940);
     expect(DEFAULT_OVERLAY_CONFIG.opacity).toBe(0.6);
     expect(DEFAULT_OVERLAY_CONFIG.units).toBe("imperial");
     expect(clampOpacity(0.05)).toBe(0.2);
@@ -299,20 +304,20 @@ describe("Overlay Layout & Telemetry Format Helpers", () => {
 
     const bounds = computeLeftCenterBounds(
       { x: 0, y: 0, width: 1920, height: 1080 },
-      { width: 280, height: 580 },
-      12
+      { width: 560, height: 940 },
+      16
     );
-    expect(bounds).toEqual({ x: 12, y: 250, width: 280, height: 580 });
+    expect(bounds).toEqual({ x: 16, y: 70, width: 560, height: 940 });
 
     expect(
-      clampWindowPosition({ x: -50, y: 900 }, { x: 0, y: 0, width: 1920, height: 1080 }, { width: 280, height: 580 })
-    ).toEqual({ x: 0, y: 500 });
+      clampWindowPosition({ x: -50, y: 900 }, { x: 0, y: 0, width: 1920, height: 1080 }, { width: 560, height: 940 })
+    ).toEqual({ x: 0, y: 140 });
 
     expect(normalizeOverlayConfig({ opacity: 0.75, units: "metric" }).units).toBe("metric");
     expect(normalizeOverlayConfig({ opacity: "bad" }).opacity).toBe(0.6);
   });
 
-  it("formats Imperial (°F / lbs) and Metric (°C / kg) values and classifies states", () => {
+  it("formats Imperial (°F / lbs) and Metric (°C / kg) values, smooth wear gradient, and body-only damage", () => {
     expect(celsiusToFahrenheit(100)).toBe(212);
     expect(formatTemp(28, "imperial")).toBe("82°F");
     expect(formatTemp(28, "metric")).toBe("28°C");
@@ -331,6 +336,16 @@ describe("Overlay Layout & Telemetry Format Helpers", () => {
     expect(classifyTyreTemp(110, { kind: "carcass" })).toBe("warm");
     expect(classifyTyreTemp(118, { kind: "surface" })).toBe("hot");
 
+    // Smooth wear gradient: green (0-20%) -> yellow (45%) -> orange (58%) -> red (70%+)
+    expect(getWearColor(0)).toBe("#22c55e");
+    expect(getWearColor(20)).toBe("#22c55e");
+    expect(getWearColor(32.5)).not.toBe("#22c55e");
+    expect(getWearColor(32.5)).not.toBe("#eab308");
+    expect(getWearColor(45)).toBe("#eab308");
+    expect(getWearColor(58)).toBe("#f97316");
+    expect(getWearColor(70)).toBe("#ef4444");
+    expect(getWearColor(90)).toBe("#ef4444");
+
     expect(classifyWear(15)).toBe("good");
     expect(classifyWear(45)).toBe("warn");
     expect(classifyWear(70)).toBe("crit");
@@ -348,16 +363,24 @@ describe("Overlay Layout & Telemetry Format Helpers", () => {
       floor: 18,
       diffuser: 0,
       sidepod: 64,
-      gearbox: 0,
-      engine: 0,
+      gearbox: 50,
+      engine: 80,
       drsFault: true,
-      ersFault: false,
-      engineBlown: false,
-      engineSeized: false,
+      ersFault: true,
+      engineBlown: true,
+      engineSeized: true,
+      tyres: [12, 0, 0, 0],
+      brakes: [18, 0, 0, 0],
     });
     expect(chips[0].label).toBe("SIDEPOD");
     expect(chips[1].label).toBe("DRS");
     expect(chips.some((c) => c.label === "FLOOR")).toBe(true);
+    expect(chips.some((c) => c.label === "FL WHEEL" && c.valueText === "18%")).toBe(true);
+    // Engine / PU / Gearbox / ERS statuses must be excluded
+    expect(chips.some((c) => c.label === "ENGINE")).toBe(false);
+    expect(chips.some((c) => c.label === "GEARBOX")).toBe(false);
+    expect(chips.some((c) => c.label === "ERS")).toBe(false);
+    expect(chips.some((c) => c.label === "PU")).toBe(false);
     expect(getCompoundColor("S")).toBe("#ef4444");
     expect(getCompoundColor("M")).toBe("#eab308");
   });

@@ -8,6 +8,7 @@ import {
   formatTemp,
   getActiveDamageItems,
   getCompoundColor,
+  getWearColor,
 } from "../lib/telemetryFormat.mjs";
 
 const api = window.overlayApi || null;
@@ -262,14 +263,20 @@ function renderTelemetry() {
     const wear = d?.tires?.wearPct?.[i];
     const wearValEl = el(`wear-val-${i}`);
     const wearBarEl = el(`wear-bar-${i}`);
+    const tyreCellEl = document.querySelector(`.tyre-cell[data-wheel="${i}"]`);
     const wearClass = classifyWear(wear);
+    const wearColor = getWearColor(wear);
     wearValEl.textContent = wear !== undefined ? `${Math.round(wear)}%` : "--%";
     wearValEl.className = `wear-val mono ${wearClass}`;
+    wearValEl.style.color = wear !== undefined ? wearColor : "";
 
     const lifeRemaining = wear !== undefined ? Math.max(0, Math.min(100, 100 - wear)) : 0;
     wearBarEl.style.width = `${lifeRemaining}%`;
-    wearBarEl.style.backgroundColor =
-      wearClass === "crit" ? "#ef4444" : wearClass === "warn" ? "#eab308" : "#22c55e";
+    wearBarEl.style.backgroundColor = wearColor;
+    if (tyreCellEl) {
+      tyreCellEl.style.borderColor =
+        wear !== undefined ? `${wearColor}66` : "rgba(255, 255, 255, 0.12)";
+    }
 
     const surfC = d?.tires?.surfaceTempC?.[i];
     const carcC = d?.tires?.carcassTempC?.[i];
@@ -311,7 +318,7 @@ function renderTelemetry() {
     deltaEl.classList.add("hidden");
   }
 
-  // Car Damage SVG markers
+  // Car Body Damage SVG markers (excludes engine/PU/gearbox)
   const dmg = d?.damage;
   const setPart = (id, pctVal, fault = false) => {
     const node = el(id);
@@ -327,8 +334,6 @@ function renderTelemetry() {
   setPart("dmg-diffuser", dmg?.diffuser ?? 0);
   setPart("dmg-sidepod-l", dmg?.sidepod ?? 0);
   setPart("dmg-sidepod-r", dmg?.sidepod ?? 0);
-  setPart("dmg-engine", dmg?.engine ?? 0, Boolean(dmg?.engineBlown || dmg?.engineSeized));
-  setPart("dmg-gearbox", dmg?.gearbox ?? 0, Boolean(dmg?.ersFault));
   setPart("dmg-wheel-fl", Math.max(dmg?.tyres?.[0] ?? 0, dmg?.brakes?.[0] ?? 0));
   setPart("dmg-wheel-fr", Math.max(dmg?.tyres?.[1] ?? 0, dmg?.brakes?.[1] ?? 0));
   setPart("dmg-wheel-rl", Math.max(dmg?.tyres?.[2] ?? 0, dmg?.brakes?.[2] ?? 0));

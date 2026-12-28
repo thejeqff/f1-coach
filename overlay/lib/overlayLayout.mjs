@@ -1,6 +1,6 @@
-export const DEFAULT_OVERLAY_WIDTH = 280;
-export const DEFAULT_OVERLAY_HEIGHT = 590;
-export const DEFAULT_MARGIN_X = 12;
+export const DEFAULT_OVERLAY_WIDTH = 560;
+export const DEFAULT_OVERLAY_HEIGHT = 940;
+export const DEFAULT_MARGIN_X = 16;
 
 export const DEFAULT_OVERLAY_CONFIG = {
   opacity: 0.6,

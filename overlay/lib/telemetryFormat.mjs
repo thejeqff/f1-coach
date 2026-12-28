@@ -95,6 +95,41 @@ export function classifyTyreTemp(tempC, { isWet = false, kind = "carcass" } = {}
   return "hot";
 }
 
+function interpolateHex(hexA, hexB, t) {
+  const f = Math.max(0, Math.min(1, t));
+  const a = Number.parseInt(hexA.slice(1), 16);
+  const b = Number.parseInt(hexB.slice(1), 16);
+  const ar = (a >> 16) & 255;
+  const ag = (a >> 8) & 255;
+  const ab = a & 255;
+  const br = (b >> 16) & 255;
+  const bg = (b >> 8) & 255;
+  const bb = b & 255;
+  const rr = Math.round(ar + (br - ar) * f);
+  const rg = Math.round(ag + (bg - ag) * f);
+  const rb = Math.round(ab + (bb - ab) * f);
+  return `#${((1 << 24) + (rr << 16) + (rg << 8) + rb).toString(16).slice(1)}`;
+}
+
+/**
+ * Smooth green -> yellow -> orange -> red gradient color for F1 tire wear (0% = fresh, 100% = worn).
+ * - 0%–20%:  Fresh green (#22c55e)
+ * - 20%–45%: Smooth blend green (#22c55e) -> yellow (#eab308)
+ * - 45%–70%: Smooth blend yellow (#eab308) -> orange (#f97316) -> red (#ef4444)
+ * - 70%+:    Critical red (#ef4444)
+ */
+export function getWearColor(wearPct) {
+  if (wearPct === null || wearPct === undefined || !Number.isFinite(Number(wearPct))) {
+    return "#a1a1aa";
+  }
+  const w = Math.max(0, Math.min(100, Number(wearPct)));
+  if (w <= 20) return "#22c55e";
+  if (w <= 45) return interpolateHex("#22c55e", "#eab308", (w - 20) / 25);
+  if (w <= 58) return interpolateHex("#eab308", "#f97316", (w - 45) / 13);
+  if (w <= 70) return interpolateHex("#f97316", "#ef4444", (w - 58) / 12);
+  return "#ef4444";
+}
+
 /**
  * Classify tyre wear percentage (0% = fresh, 100% = worn out).
  */
@@ -103,8 +138,8 @@ export function classifyWear(wearPct) {
     return "muted";
   }
   const w = Number(wearPct);
-  if (w >= 60) return "crit";
-  if (w >= 30) return "warn";
+  if (w >= 65) return "crit";
+  if (w >= 35) return "warn";
   return "good";
 }
 
@@ -128,7 +163,7 @@ export const DAMAGE_COLORS = {
 };
 
 /**
- * Extract active damage callout chips from the normalized damage object.
+ * Extract active body/physical damage callout chips (excludes engine/PU/gearbox/ERS).
  */
 export function getActiveDamageItems(damage) {
   if (!damage) return [];
@@ -145,13 +180,19 @@ export function getActiveDamageItems(damage) {
   pushPct("FLOOR", damage.floor);
   pushPct("DIFFUSER", damage.diffuser);
   pushPct("SIDEPOD", damage.sidepod);
-  pushPct("GEARBOX", damage.gearbox);
-  pushPct("ENGINE", damage.engine);
 
-  if (damage.drsFault) items.push({ label: "DRS", valueText: "FAULT", level: "severe" });
-  if (damage.ersFault) items.push({ label: "ERS", valueText: "FAULT", level: "severe" });
-  if (damage.engineBlown) items.push({ label: "PU", valueText: "BLOWN", level: "severe" });
-  if (damage.engineSeized) items.push({ label: "PU", valueText: "SEIZED", level: "severe" });
+  if (damage.drsFault) {
+    items.push({ label: "DRS", valueText: "FAULT", level: "severe" });
+  }
+
+  const wheelLabels = ["FL WHEEL", "FR WHEEL", "RL WHEEL", "RR WHEEL"];
+  for (let i = 0; i < 4; i++) {
+    const wheelDmg = Math.max(
+      Number(damage.tyres?.[i] ?? 0),
+      Number(damage.brakes?.[i] ?? 0)
+    );
+    pushPct(wheelLabels[i], wheelDmg);
+  }
 
   const order = { severe: 0, moderate: 1, minor: 2, ok: 3 };
   return items.sort((a, b) => (order[a.level] ?? 9) - (order[b.level] ?? 9));
