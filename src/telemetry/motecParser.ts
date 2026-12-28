@@ -642,14 +642,29 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
       let tyreTempCount = 0;
       let maxTyreTemp = 0;
 
+      const pctScaleForChannel = (ch: MotecChannel | null | undefined): number => {
+        if (!ch) return 1;
+        if ((ch.unit || "").includes("%")) return 1;
+        let maxVal = 0;
+        for (let k = 0; k < ch.values.length; k++) {
+          const v = ch.values[k];
+          if (Number.isFinite(v) && v > maxVal) maxVal = v;
+        }
+        return maxVal > 1.2 ? 1 : 100;
+      };
+      const thrScale = pctScaleForChannel(chThr);
+      const brkScale = pctScaleForChannel(chBrk);
+      const cltScale = pctScaleForChannel(chClt);
+      const hbScale = pctScaleForChannel(chHb);
+
       for (let i = 0; i < ld.n; i++) {
         const ts = ld.iv.startS + i * dt;
         const s = ld.spd[i];
         if (s > maxSpd) maxSpd = s;
         const thrRaw = chThr ? sampleAt(chThr, ts) : 0;
         const brkRaw = chBrk ? sampleAt(chBrk, ts) : 0;
-        const thr = Math.max(0, Math.min(100, thrRaw <= 1.2 ? thrRaw * 100 : thrRaw));
-        const brk = Math.max(0, Math.min(100, brkRaw <= 1.2 ? brkRaw * 100 : brkRaw));
+        const thr = Math.max(0, Math.min(100, thrRaw * thrScale));
+        const brk = Math.max(0, Math.min(100, brkRaw * brkScale));
         const str = chStr ? Math.max(-1, Math.min(1, sampleAt(chStr, ts) / maxSteerAbs)) : 0;
         const g = chGear ? Math.round(sampleAt(chGear, ts)) : 0;
         const rpm = chRpm ? Math.round(sampleAt(chRpm, ts)) : 0;
@@ -657,9 +672,9 @@ export class MotecLdAdapter implements TelemetryFileAdapter {
         const gy = ld.gy[i];
         const gz = chGz ? sampleAt(chGz, ts) : 0;
         const cltRaw = chClt ? sampleAt(chClt, ts) : 0;
-        const clt = Math.max(0, Math.min(100, cltRaw <= 1.2 ? cltRaw * 100 : cltRaw));
+        const clt = Math.max(0, Math.min(100, cltRaw * cltScale));
         const hbRaw = chHb ? sampleAt(chHb, ts) : 0;
-        const hb = Math.max(0, Math.min(100, hbRaw <= 1.2 ? hbRaw * 100 : hbRaw));
+        const hb = Math.max(0, Math.min(100, hbRaw * hbScale));
         const absV = chAbs ? sampleAt(chAbs, ts) : 0;
         const tcV = chTc ? sampleAt(chTc, ts) : 0;
         const zV = chAlt ? sampleAt(chAlt, ts) : 0;

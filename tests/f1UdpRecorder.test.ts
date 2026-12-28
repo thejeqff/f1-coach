@@ -488,4 +488,226 @@ describe("EA Sports F1 UDP recorder (F1 24 / 25 / 26)", () => {
     expect(state.session).toBeNull();
     expect(state.lap).toBeNull();
   });
+
+  it("keeps F1 practice sessions in one file across pauses, idling garage frames, same-UID SSTA, and programme resets, while splitting on SEND/UID change/expiry/true restart", async () => {
+    const colIdx = (name: string) => F1_SRT_COLUMNS.indexOf(name);
+    const makeEventPacket = (code: string, frameId: number, sessionUID = 424242n) => {
+      const buf = new ArrayBuffer(F1_HEADER_BYTES + 4);
+      const dv = new DataView(buf);
+      writeHeader(dv, 2026, F1_PACKET_ID.EVENT, frameId, sessionUID);
+      for (let i = 0; i < 4; i++) dv.setUint8(F1_HEADER_BYTES + i, code.charCodeAt(i));
+      return new Uint8Array(buf);
+    };
+    const withSessionTime = (pkt: Uint8Array, sessionTimeS: number, sessionUID = 424242n) => {
+      const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+      dv.setBigUint64(7, sessionUID, true);
+      dv.setFloat32(15, sessionTimeS, true);
+      return pkt;
+    };
+    const emitLive = (
+      ctrl: ReturnType<typeof createF1RecorderController>,
+      frameId: number,
+      lapNum: number,
+      lapDist: number,
+      lapTimeMs: number,
+      sessionTimeS: number,
+      opts?: { driverStatus?: number; speedKph?: number; rpm?: number; sessionUID?: bigint }
+    ) => {
+      const uid = opts?.sessionUID ?? 424242n;
+      const lapPkt = withSessionTime(makeLapDataPacket(2026, frameId, lapNum, lapDist, lapTimeMs), sessionTimeS, uid);
+      new DataView(lapPkt.buffer).setUint8(F1_HEADER_BYTES + 44, opts?.driverStatus ?? 4);
+      new DataView(lapPkt.buffer).setUint8(F1_HEADER_BYTES + 45, 2);
+      ctrl.handleMessage(lapPkt);
+      ctrl.handleMessage(
+        withSessionTime(
+          makeCarTelemetryPacket(2026, frameId, {
+            speedKph: opts?.speedKph ?? 220,
+            throttle: 0.9,
+            brake: 0,
+            steer: 0,
+            gear: 6,
+            rpm: opts?.rpm ?? 11000,
+          }),
+          sessionTimeS,
+          uid
+        )
+      );
+    };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "f1-udp-practice-"));
+    const ctrl = createF1RecorderController({
+      out: tmpDir,
+      port: 0,
+      controlPort: 0,
+      noControl: true,
+      idleMs: 80,
+      pauseGraceMs: 400,
+    });
+
+    try {
+      ctrl.handleMessage(withSessionTime(makeSessionPacket(2026, 1, 7, 1000), 1));
+      ctrl.handleMessage(withSessionTime(makeCarStatusPacket(2026, 1), 1));
+
+      // Lap 1-3 (125 rows total so file passes 120-row threshold)
+      for (let i = 1; i <= 125; i++) {
+        const lapNum = i <= 40 ? 1 : i <= 80 ? 2 : 3;
+        const lapStart = lapNum === 1 ? 1 : lapNum === 2 ? 41 : 81;
+        const lapMs = (i - lapStart) * 1000 + 500;
+        emitLive(ctrl, i, lapNum, (i - lapStart) * 20, lapMs, 20 + i * 0.5);
+      }
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().paused).toBe(false);
+      const firstFile = ctrl.getStatus().file;
+
+      // Silence past idleMs (80ms) but inside pauseGraceMs (400ms) -> stays open & paused
+      await new Promise((r) => setTimeout(r, 150));
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().paused).toBe(true);
+      expect(ctrl.getStatus().file).toBe(firstFile);
+
+      // Idling pit garage frame (driverStatus=0, RPM=4000, speedKph=0) -> filtered & paused=true
+      emitLive(ctrl, 200, 3, 0, 0, 100, { driverStatus: 0, speedKph: 0, rpm: 4000 });
+      expect(ctrl.getStatus().rows).toBe(125);
+      expect(ctrl.getStatus().paused).toBe(true);
+
+      // Same-UID SSTA event -> stays in the SAME file
+      ctrl.handleMessage(makeEventPacket("SSTA", 201, 424242n));
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().file).toBe(firstFile);
+
+      // Same-lap garage return (still rawLap=3, lapMs reset to 100ms) -> resumes in same file on next sequential lap
+      emitLive(ctrl, 202, 3, 20, 100, 105, { driverStatus: 4, speedKph: 200, rpm: 10500 });
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().paused).toBe(false);
+      expect(ctrl.getStatus().file).toBe(firstFile);
+      expect(ctrl.getStatus().rows).toBe(126);
+
+      // Practice programme / lap counter reset back to lap 1 while sessionTime keeps advancing (120s) -> stays in same file
+      emitLive(ctrl, 203, 1, 15, 200, 120, { driverStatus: 4, speedKph: 210, rpm: 10800 });
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().file).toBe(firstFile);
+      expect(ctrl.getStatus().rows).toBe(127);
+
+      // Next lap after programme reset advances sequentially (rawLap=2 -> emitted lap 5)
+      emitLive(ctrl, 204, 2, 25, 20000, 140, { driverStatus: 4, speedKph: 215, rpm: 10900 });
+      expect(ctrl.getStatus().file).toBe(firstFile);
+      expect(ctrl.getStatus().rows).toBe(128);
+
+      // True restart reusing sessionUID (rawLap drops 2 -> 1 AND sessionTime rewinds 140s -> 2s) -> splits into a new file
+      emitLive(ctrl, 205, 1, 5, 100, 2, { driverStatus: 4, speedKph: 180, rpm: 9500 });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(ctrl.getStatus().savedCount).toBe(1);
+      expect(ctrl.getStatus().lastSavedFile).toBe(firstFile);
+      expect(ctrl.getStatus().recording).toBe(true);
+      const secondFile = ctrl.getStatus().file;
+      expect(secondFile).not.toBe(firstFile);
+
+      // Read finalized firstFile to verify emitted lap numbers never collided/rewound
+      const savedContent = fs.readFileSync(path.join(tmpDir, firstFile!), "utf8").trim().split("\n");
+      const lastThree = savedContent.slice(-3).map((l) => Number(l.split("\t")[colIdx("lap_number")]));
+      expect(lastThree).toEqual([3, 4, 5]);
+
+      // Write 125 rows to secondFile, then test sessionUID change splits
+      for (let i = 1; i <= 125; i++) {
+        emitLive(ctrl, 300 + i, 1, i * 5, i * 50, 10 + i * 0.2);
+      }
+      const newUid = 777777n;
+      ctrl.handleMessage(withSessionTime(makeSessionPacket(2026, 1, 7, 1000), 1, newUid));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(ctrl.getStatus().savedCount).toBe(2);
+      expect(ctrl.getStatus().recording).toBe(false);
+
+      // Start third session, write 125 rows, then verify SEND closes cleanly
+      for (let i = 1; i <= 125; i++) {
+        emitLive(ctrl, i, 1, i * 5, i * 50, 5 + i * 0.2, { sessionUID: newUid });
+      }
+      ctrl.handleMessage(makeEventPacket("SEND", 200, newUid));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(ctrl.getStatus().savedCount).toBe(3);
+      expect(ctrl.getStatus().recording).toBe(false);
+    } finally {
+      await ctrl.shutdown();
+      await new Promise((r) => setTimeout(r, 80));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes F1 recording once silence exceeds pauseGraceMs", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "f1-udp-grace-"));
+    const ctrl = createF1RecorderController({
+      out: tmpDir,
+      port: 0,
+      controlPort: 0,
+      noControl: true,
+      idleMs: 80,
+      pauseGraceMs: 250,
+    });
+
+    try {
+      ctrl.handleMessage(makeSessionPacket(2026, 1, 7, 1000));
+      for (let i = 1; i <= 125; i++) {
+        const lapPkt = makeLapDataPacket(2026, i, 1, i * 5, i * 50);
+        new DataView(lapPkt.buffer).setUint8(F1_HEADER_BYTES + 44, 4);
+        new DataView(lapPkt.buffer).setUint8(F1_HEADER_BYTES + 45, 2);
+        ctrl.handleMessage(lapPkt);
+        ctrl.handleMessage(
+          makeCarTelemetryPacket(2026, i, { speedKph: 200, throttle: 1, brake: 0, steer: 0, gear: 6, rpm: 11000 })
+        );
+      }
+      expect(ctrl.getStatus().recording).toBe(true);
+
+      // idleTimer checks every 2000ms, so wait up to ~2.4s after pauseGraceMs
+      await new Promise((r) => setTimeout(r, 2400));
+      expect(ctrl.getStatus().recording).toBe(false);
+      expect(ctrl.getStatus().savedCount).toBe(1);
+    } finally {
+      await ctrl.shutdown();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 5000);
+
+  it("emits rear_wing_damage=1.000 and unscaled binary drs_damage/ers_damage faults parsed accurately end-to-end", async () => {
+    const colIdx = (name: string) => F1_SRT_COLUMNS.indexOf(name);
+    const state = new F1SessionState();
+    const lines: string[] = [F1_SRT_COLUMNS.join("\t")];
+
+    state.ingestPacket(makeSessionPacket(2026, 1, 7, 1000));
+    state.ingestPacket(makeCarStatusPacket(2026, 1));
+    state.ingestPacket(makeCarDamagePacket(2026, 1));
+
+    for (let i = 1; i <= 60; i++) {
+      if (i === 30) {
+        const dmg = makeCarDamagePacket(2026, i);
+        const dv = new DataView(dmg.buffer);
+        const dOff = F1_HEADER_BYTES + 28;
+        dv.setUint8(dOff + 2, 100); // rearWingDamage = 100%
+        dv.setUint8(dOff + 6, 1); // drsFault = 1
+        dv.setUint8(dOff + 7, 1); // ersFault = 1
+        state.ingestPacket(dmg);
+      }
+      state.ingestPacket(makeMotionPacket(2026, i, [i * 10, 0, 0], [70, 0, 0], [0, 0, 1]));
+      state.ingestPacket(makeLapDataPacket(2026, i, 1, i * 10, i * 100));
+      const res = state.ingestPacket(
+        makeCarTelemetryPacket(2026, i, { speedKph: 252, throttle: 1, brake: 0, steer: 0, gear: 7, rpm: 11200 })
+      );
+      if (res.row) {
+        lines.push(res.row);
+        if (i === 30) {
+          const vals = res.row.split("\t");
+          expect(vals[colIdx("rear_wing_damage")]).toBe("1.000");
+          expect(vals[colIdx("drs_damage")]).toBe("1");
+          expect(vals[colIdx("ers_damage")]).toBe("1");
+        }
+      }
+    }
+
+    const { payload } = await parseTelemetryFile({
+      file: new File([lines.join("\n")], "F12026-1766795599000.csv", { type: "text/csv" }),
+    });
+    const msgs = payload.events.map((e) => e.message);
+    expect(msgs).toContain("Rear Wing damage: 0% -> 100% (destroyed)");
+    expect(msgs).toContain("DRS FAULT (system unavailable)");
+    expect(msgs).toContain("ERS FAULT (system unavailable)");
+    expect(msgs.some((m) => m.includes("0% -> 1%"))).toBe(false);
+  });
 });

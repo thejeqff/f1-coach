@@ -309,4 +309,86 @@ describe("F1SrtAdapter streaming parser", () => {
     expect(result.regulation_year).toBe("2024");
     expect(result.preamble_text).toContain("Mexico City");
   }, 30000);
+
+  it("handles legacy 0..100 F1 CSV damage, wear, setup bias, and 0.01 binary fault flags without exploding 1% to 100%", async () => {
+    const cols = [
+      "validBin",
+      "carId",
+      "trackId",
+      "trackLength",
+      "regulations_2026",
+      "gameMode",
+      "ruleSet",
+      "sessionLength",
+      "lap_number",
+      "lap_distance",
+      "lap_time",
+      "lap_time_invalid",
+      "velocity_X",
+      "velocity_Y",
+      "velocity_Z",
+      "throttle",
+      "brake",
+      "steering",
+      "gear",
+      "rpm",
+      "front_brake_bias",
+      "tyre_wear_0",
+      "tyre_wear_1",
+      "tyre_wear_2",
+      "tyre_wear_3",
+      "front_left_wing_damage",
+      "rear_wing_damage",
+      "drs_damage",
+    ];
+    const lines: string[] = [cols.join("\t")];
+    for (let i = 0; i < 40; i++) {
+      const flWing = i < 10 ? 0 : i < 20 ? 1 : 2;
+      const rearWing = i >= 25 ? 100 : 0;
+      const drsFault = i >= 25 ? 0.01 : 0;
+      lines.push(
+        [
+          1,
+          "McLaren '26",
+          "Silverstone",
+          1000,
+          1,
+          4,
+          0,
+          0,
+          0,
+          i * 25,
+          (i * 0.4).toFixed(2),
+          0,
+          60,
+          0,
+          0,
+          100,
+          0,
+          0,
+          7,
+          11000,
+          56,
+          14,
+          12,
+          10,
+          11,
+          flWing,
+          rearWing,
+          drsFault.toFixed(3),
+        ].join("\t")
+      );
+    }
+
+    const csv = lines.join("\n");
+    const result = await parseSrtStream(stringToWebStream(csv), "F12026-1797000000099.csv", csv.length);
+    expect(result.laps[0].wear_fl_pct).toBe(14);
+    const msgs = result.events.map((e) => e.message);
+    expect(msgs).toContain("Front Left Wing damage: 0% -> 1%");
+    expect(msgs).toContain("Front Left Wing damage: 1% -> 2%");
+    expect(msgs).toContain("Rear Wing damage: 0% -> 100% (destroyed)");
+    expect(msgs).toContain("DRS FAULT (system unavailable)");
+    expect(msgs.some((m) => m.includes("Front Left Wing damage: 0% -> 100%"))).toBe(false);
+    expect(msgs.some((m) => m.includes("DRS damage: 0% -> 1%"))).toBe(false);
+  });
 });

@@ -19,7 +19,7 @@ Pit Wall Coach includes a zero-dependency Node.js recorder (`tools/f1-udp-record
    node tools/f1-udp-recorder.mjs --out "C:\YourSyncFolder" --port 20777 --standby
    ```
    *(Control API runs locally on `http://127.0.0.1:20778`; customize with `--control-port` or disable with `--no-control`. No Steam or SRT required, so your Steam Deck stays free.)*
-3. Each completed session (`SEND`, new `SSTA`, `sessionUID` change, idle timeout, or clicking Stop) saves atomically as `F1YYYY-<epoch>.csv` and uploads automatically.
+3. Each completed session (`SEND`, new `SSTA` with a different `sessionUID`, `sessionUID` change, true restart, idle beyond `--pause-grace-ms`, or clicking Stop) saves atomically as `F1YYYY-<epoch>.csv` and uploads automatically. Mid-session pauses and pit garage visits stay inside the same session file (`--pause-grace-ms` defaults to 10 minutes).
 
 ### Option B — Sim Racing Telemetry (SRT) `.csv`
 1. Open **Sim Racing Telemetry (SRT)** and record your session as usual.
@@ -45,7 +45,7 @@ Pit Wall Coach includes a zero-dependency Python 3 bridge (`tools/acc-shm-bridge
    python tools/acc-shm-bridge.py --host 127.0.0.1 --port 20777 --hz 60
    ```
    *(Use `--setup-check` to verify struct sizes and ACC config, or `--print-once` to inspect one live packet.)*
-3. Each completed session (session/track/car change, idle timeout, or clicking Stop) saves atomically as `ACC-<epoch>.csv` and uploads automatically.
+3. Each completed session (session/track/car change, `ACC_OFF`, idle timeout, or clicking Stop) saves atomically as `ACC-<epoch>.csv` and uploads automatically. The bridge sends pause and pit-garage keepalives (with session metadata) so staying paused or in the garage keeps the same session file open until session exit or session change.
 
 ### Option B — Sim Racing Telemetry (SRT) `.csv`
 - Export ACC sessions from SRT (`ACC-<timestamp>.csv`) straight into your watched sync folder.

@@ -257,4 +257,25 @@ describe("MoTeC .ld + .ldx parser", () => {
     expect(raceRes.payload.session_confidence).toBe("high");
     expect(raceRes.payload.constant_groups["Session & Rules"]?.["Completion Status"]).toContain("Telemetry Laps");
   });
+
+  it("keeps 0..100% brake channel values like 1.0% unscaled instead of turning them into 100%", async () => {
+    const adapter = new MotecLdAdapter();
+    const brkData = Array.from({ length: 400 }, (_, i) => (i === 50 ? 1.0 : i >= 100 && i <= 150 ? 80.0 : 0.0));
+    const buf = buildSyntheticMotecLd({
+      venue: "Monza",
+      vehicle: "bmw_m4_gt3",
+      comment: "Assetto Corsa Competizione",
+      channels: [
+        { name: "Speed", shortName: "SPD", unit: "km/h", freq: 20, kind: "f32", data: Array(400).fill(180) },
+        { name: "Throttle", shortName: "THR", unit: "%", freq: 20, kind: "f32", data: Array(400).fill(100) },
+        // Deliberately omit "%" unit to verify max-value channel detection too
+        { name: "Brake", shortName: "BRK", unit: "", freq: 20, kind: "f32", data: brkData },
+      ],
+    });
+    const res = await adapter.parseFile({
+      file: new File([buf], "monza_brk_pct.ld"),
+    });
+    expect(res.fullLaps60Hz[0].brk[50]).toBe(1);
+    expect(res.fullLaps60Hz[0].brk[120]).toBe(80);
+  });
 });

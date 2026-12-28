@@ -232,8 +232,6 @@ const DAMAGE_WATCH: Array<[string, string]> = [
   ["floor_damage", "Floor"],
   ["diffuser_damage", "Diffuser"],
   ["sidepod_damage", "Sidepod"],
-  ["drs_damage", "DRS"],
-  ["ers_damage", "ERS"],
   ["gear_box_damage", "Gearbox"],
   ["engine_damage", "Engine"],
   ["ice_damage", "ICE"],
@@ -242,6 +240,15 @@ const DAMAGE_WATCH: Array<[string, string]> = [
   ["es_damage", "Energy Store"],
   ["ce_damage", "Control Electronics"],
   ["tc_damage", "Turbocharger"],
+];
+
+// Binary fault indicators (F1 UDP m_drsFault / m_ersFault: 0 = OK, 1 = fault).
+// These are NOT percentages: any non-zero value means the system is faulted,
+// regardless of whether the file stores it as 1, 0.01 (legacy /100 recorder
+// scaling) or 1.0.
+const FAULT_WATCH: Array<[string, string]> = [
+  ["drs_damage", "DRS"],
+  ["ers_damage", "ERS"],
 ];
 
 const SETUP_COLS: Array<[string, string, "int" | "pct" | "deg" | "psi" | "kg"]> = [
@@ -581,6 +588,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
     let prevAero = 0;
     let prevOvertake = 0;
     const lastDamagePct = new Map<string, number>();
+    const lastFault = new Map<string, boolean>();
+    let pctColsAre0To100 = false;
+    let tyreWearIs0To100 = false;
+    let pedalIs0To100 = false;
 
     const COL_FALLBACKS: Record<string, string[]> = {
       pit_status: ["pitStatus"],
@@ -589,7 +600,20 @@ export class F1SrtAdapter implements TelemetryAdapter {
       flags_status: ["fia_flag"],
       front_brake_bias: ["brake_bias"],
     };
-    const normalizePct = (v: number): number => (v <= 1.05 ? v * 100 : v);
+    const normalizeSetupPct = (v: number): number => {
+      if (v > 1.05) {
+        pctColsAre0To100 = true;
+        return Math.max(0, Math.min(100, v));
+      }
+      return Math.max(0, Math.min(100, v * 100));
+    };
+    const normalizeDamagePct = (v: number): number => {
+      if (v > 1.05) {
+        pctColsAre0To100 = true;
+        return Math.max(0, Math.min(100, v));
+      }
+      return pctColsAre0To100 ? Math.max(0, Math.min(100, v)) : Math.max(0, Math.min(100, v * 100));
+    };
     const getVal = (parts: string[], name: string): string => {
       let idx = colIdx[name];
       if (idx === undefined) {
@@ -706,13 +730,16 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const vz = getNum(parts, "velocity_Z", 0);
       const speedKph = Math.hypot(vx, vy, vz) * MS_TO_KPH;
 
-      const throttle = getNum(parts, "throttle", 0);
-      const brake = getNum(parts, "brake", 0);
+      const thrRaw = getNum(parts, "throttle", 0);
+      const brkRaw = getNum(parts, "brake", 0);
+      if (thrRaw > 1.05 || brkRaw > 1.05) pedalIs0To100 = true;
+      const throttle = Math.max(0, Math.min(1, pedalIs0To100 ? thrRaw / 100 : thrRaw));
+      const brake = Math.max(0, Math.min(1, pedalIs0To100 ? brkRaw / 100 : brkRaw));
       const steering = getNum(parts, "steering", 0);
       const gear = Math.round(getNum(parts, "gear", 0));
       if (gear > maxGearObserved && gear <= 10) maxGearObserved = gear;
       const rpm = Math.round(getNum(parts, "rpm", 0));
-      const ersStorePct = (getNum(parts, "ers_store", 0) / 4_000_000) * 100;
+      const ersStorePct = Math.max(0, Math.min(100, (getNum(parts, "ers_store", 0) / 4_000_000) * 100));
       const activeAero = Math.round(getNum(parts, "activeAero_mode", 0));
       const drs = Math.round(getNum(parts, "drs", 0));
       const overtake = Math.round(getNum(parts, "overtake", 0));
@@ -729,10 +756,15 @@ export class F1SrtAdapter implements TelemetryAdapter {
 
       const compound = Math.round(getNum(parts, "tyre_compound_0", -1));
       const tyreAge = Math.round(getNum(parts, "tyres_age", 0));
-      const w0 = getNum(parts, "tyre_wear_0", 0) * 100;
-      const w1 = getNum(parts, "tyre_wear_1", 0) * 100;
-      const w2 = getNum(parts, "tyre_wear_2", 0) * 100;
-      const w3 = getNum(parts, "tyre_wear_3", 0) * 100;
+      const rw0 = getNum(parts, "tyre_wear_0", 0);
+      const rw1 = getNum(parts, "tyre_wear_1", 0);
+      const rw2 = getNum(parts, "tyre_wear_2", 0);
+      const rw3 = getNum(parts, "tyre_wear_3", 0);
+      if (Math.max(rw0, rw1, rw2, rw3) > 1.05) tyreWearIs0To100 = true;
+      const w0 = Math.max(0, Math.min(100, tyreWearIs0To100 ? rw0 : rw0 * 100));
+      const w1 = Math.max(0, Math.min(100, tyreWearIs0To100 ? rw1 : rw1 * 100));
+      const w2 = Math.max(0, Math.min(100, tyreWearIs0To100 ? rw2 : rw2 * 100));
+      const w3 = Math.max(0, Math.min(100, tyreWearIs0To100 ? rw3 : rw3 * 100));
 
       const t0 = getNum(parts, "tyre_temp_0", 0);
       const t1 = getNum(parts, "tyre_temp_1", 0);
@@ -1004,15 +1036,27 @@ export class F1SrtAdapter implements TelemetryAdapter {
       }
       prevErsMode = ersMode;
 
+      // Latch 0..100 percentage format from setup/bias columns on every valid
+      // row (including during STARTUP_SYNC_WINDOW) before interpreting damage.
+      if (
+        !pctColsAre0To100 &&
+        (getNum(parts, "front_brake_bias", 0) > 1.05 ||
+          getNum(parts, "diff_onThrottle_setup", 0) > 1.05 ||
+          getNum(parts, "brake_press_setup", 0) > 1.05 ||
+          getNum(parts, "brake_bias_setup", 0) > 1.05)
+      ) {
+        pctColsAre0To100 = true;
+      }
+
       if (validRows > STARTUP_SYNC_WINDOW) {
-        const bb = normalizePct(getNum(parts, "front_brake_bias", 0));
+        const bb = normalizeSetupPct(getNum(parts, "front_brake_bias", 0));
         if (bb > 0) {
           if (prevBrakeBias !== null && Math.abs(bb - prevBrakeBias) >= 0.5) {
             pushEvent("SETUP", `Brake Bias adjusted: ${Math.round(prevBrakeBias)}% -> ${Math.round(bb)}%`);
           }
           prevBrakeBias = bb;
         }
-        const diffOn = normalizePct(getNum(parts, "diff_onThrottle_setup", 0));
+        const diffOn = normalizeSetupPct(getNum(parts, "diff_onThrottle_setup", 0));
         if (diffOn > 0) {
           if (prevDiffOn !== null && Math.abs(diffOn - prevDiffOn) >= 0.5) {
             pushEvent("SETUP", `On-Throttle Diff adjusted: ${Math.round(prevDiffOn)}% -> ${Math.round(diffOn)}%`);
@@ -1039,21 +1083,38 @@ export class F1SrtAdapter implements TelemetryAdapter {
       }
       prevPenalties = penalties;
 
-      // Damage spikes & pit-stop repairs
+      // Damage spikes & pit-stop repairs (values are % of component damage, 0-100)
       for (const [col, label] of DAMAGE_WATCH) {
-        const pct = round1(normalizePct(getNum(parts, col, 0)));
+        const pct = round1(normalizeDamagePct(getNum(parts, col, 0)));
         const prev = lastDamagePct.get(col);
         if (prev === undefined) {
           lastDamagePct.set(col, pct);
         } else {
           const delta = pct - prev;
           if (delta >= 1.0) {
-            pushEvent("DAMAGE", `${label} damage: ${Math.round(prev)}% -> ${Math.round(pct)}%`);
+            const destroyed = pct >= 99.5 ? " (destroyed)" : "";
+            pushEvent("DAMAGE", `${label} damage: ${Math.round(prev)}% -> ${Math.round(pct)}%${destroyed}`);
             lastDamagePct.set(col, pct);
           } else if (delta <= -5.0) {
             pushEvent("REPAIR", `${label} repaired: ${Math.round(prev)}% -> ${Math.round(pct)}%`);
             lastDamagePct.set(col, pct);
           }
+        }
+      }
+
+      // Binary system faults (DRS / ERS): on/off, never a percentage
+      for (const [col, label] of FAULT_WATCH) {
+        const faulted = getNum(parts, col, 0) > 0;
+        const prev = lastFault.get(col);
+        if (prev === undefined) {
+          lastFault.set(col, faulted);
+          if (faulted) pushEvent("DAMAGE", `${label} FAULT active (system unavailable)`);
+        } else if (faulted !== prev) {
+          pushEvent(
+            faulted ? "DAMAGE" : "REPAIR",
+            faulted ? `${label} FAULT (system unavailable)` : `${label} fault cleared`
+          );
+          lastFault.set(col, faulted);
         }
       }
 
@@ -1177,7 +1238,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
         const num = Number(raw);
         if (!Number.isFinite(num)) continue;
         if (kind === "int") setup[label] = `${Math.round(num)}`;
-        else if (kind === "pct") setup[label] = `${Math.round(normalizePct(num))}%`;
+        else if (kind === "pct") setup[label] = `${Math.round(normalizeSetupPct(num))}%`;
         else if (kind === "deg") setup[label] = `${(num * RAD_TO_DEG).toFixed(2)}°`;
         else if (kind === "psi") setup[label] = `${(num * PA_TO_PSI).toFixed(1)} PSI`;
         else if (kind === "kg") setup[label] = `${kgToLbs(num).toFixed(1)} lbs`;

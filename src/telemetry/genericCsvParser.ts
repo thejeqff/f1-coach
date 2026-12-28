@@ -230,6 +230,8 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
     const brkSamples: number[] = [];
     const cltDriveSamples: number[] = [];
     const strSamples: number[] = [];
+    let cltMax = 0;
+    let hbMax = 0;
     const dts: number[] = [];
     let prevT = -1;
     let maxGear = 5;
@@ -251,6 +253,7 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       const thr = numAt(cols, idxThr);
       const brk = numAt(cols, idxBrk);
       const clt = numAt(cols, idxClt);
+      const hb = numAt(cols, idxHb);
       const str = numAt(cols, idxStr);
       const g = Math.round(numAt(cols, idxGear));
       if (g > maxGear && g < 12) maxGear = g;
@@ -260,6 +263,8 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       if (brkSamples.length < 500) brkSamples.push(brk);
       if (strSamples.length < 500) strSamples.push(Math.abs(str));
       if (spd > 20 && thr > 0.2 && cltDriveSamples.length < 500) cltDriveSamples.push(clt);
+      if (clt > cltMax) cltMax = clt;
+      if (hb > hbMax) hbMax = hb;
 
       const extra: Record<string, number> = {};
       for (const ec of extraCols) {
@@ -279,7 +284,7 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
         thr,
         brk,
         clt,
-        hb: numAt(cols, idxHb),
+        hb,
         str,
         g,
         rpm: Math.round(numAt(cols, idxRpm)),
@@ -437,15 +442,18 @@ export class GenericCsvAdapter implements TelemetryFileAdapter {
       const tracePoints: TracePoint[] = [];
       let maxSpd = 0;
 
+      const cltIs0To100 = cltMax > 1.2;
+      const hbScale = hbMax > 1.2 ? 1 : 100;
+
       for (let i = 0; i < cl.rows.length; i++) {
         const r = cl.rows[i];
         const s = r.spd * spdScale;
         if (s > maxSpd) maxSpd = s;
         const thr = Math.max(0, Math.min(100, r.thr * pedalScale));
         const brk = Math.max(0, Math.min(100, r.brk * pedalScale));
-        const cltNorm = r.clt <= 1.2 ? r.clt : r.clt / 100;
+        const cltNorm = cltIs0To100 ? r.clt / 100 : r.clt;
         const clt = invertClutch ? Math.max(0, Math.min(100, (1 - cltNorm) * 100)) : Math.max(0, Math.min(100, cltNorm * 100));
-        const hb = Math.max(0, Math.min(100, r.hb <= 1.2 ? r.hb * 100 : r.hb));
+        const hb = Math.max(0, Math.min(100, r.hb * hbScale));
         const str = Math.max(-1, Math.min(1, r.str / strScale));
         const tRel = Math.max(0, r.t - t0);
 

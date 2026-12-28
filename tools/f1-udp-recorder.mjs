@@ -707,6 +707,9 @@ export class F1SessionState {
     this.prevLapMs = -1;
     this.pendingSfCatchup = false;
     this.lapShift = 0;
+    this.wasPausedOrGarage = false;
+    this.lastSessionTime = -1;
+    this.lastEmittedLap = -1;
   }
 
   /**
@@ -765,17 +768,17 @@ export class F1SessionState {
 
       // Filter paused, spectating, retired/finished, and parked garage frames
       if (this.session?.gamePaused === 1 || this.session?.isSpectating === 1) {
+        this.wasPausedOrGarage = true;
         return { header, row: null };
       }
       if ((this.lap.resultStatus ?? 0) >= 4) {
         return { header, row: null };
       }
-      if (
-        (this.lap.driverStatus ?? 0) === 0 &&
-        (this.lap.currentLapTimeInMS ?? 0) === 0 &&
-        (this.telemetry.speedKph ?? 0) < 1 &&
-        (this.telemetry.engineRPM ?? 0) === 0
-      ) {
+      // Parked in the pit garage (driverStatus 0 = in garage). The engine idles
+      // in the F1 25 garage, so RPM can't be used to detect it; a stationary
+      // car flagged as in-garage is never useful driving data.
+      if ((this.lap.driverStatus ?? 0) === 0 && (this.telemetry.speedKph ?? 0) < 5) {
+        this.wasPausedOrGarage = true;
         return { header, row: null };
       }
 
@@ -801,7 +804,15 @@ export class F1SessionState {
           emittedLap = rawLapNum + this.lapShift;
         }
       } else if (rawLapNum === this.prevLapNum) {
-        if (!this.pendingSfCatchup && this.prevLapMs > 15000 && lapMs < 3000) {
+        if (this.wasPausedOrGarage && this.prevLapMs > 2000 && lapMs < 3000 && lapMs < this.prevLapMs - 1000) {
+          this.lapShift = Math.max(
+            this.lapShift + 1,
+            this.lastEmittedLap >= 0 ? this.lastEmittedLap + 1 - rawLapNum : 0
+          );
+          this.pendingSfCatchup = false;
+          emittedLap = rawLapNum + this.lapShift;
+          this.prevLapMs = lapMs;
+        } else if (!this.pendingSfCatchup && this.prevLapMs > 15000 && lapMs < 3000) {
           // Lap time reset 1-2 frames before lap counter flipped
           this.pendingSfCatchup = true;
           emittedLap = rawLapNum + this.lapShift + 1;
@@ -819,13 +830,40 @@ export class F1SessionState {
           this.prevLapMs = lapMs;
         }
       } else {
+        // Lap counter went backwards within the same sessionUID:
+        // - True session restart reusing sessionUID: sessionTime also rewound near 0
+        // - Practice programme / TT lap reset: sessionTime kept advancing -> stay in same file on next sequential lap
+        // - Flashback across S/F line: lapMs is still large -> keep current shift
+        const sessionTimeRewound =
+          this.lastSessionTime > 30 &&
+          Number.isFinite(header.sessionTime) &&
+          header.sessionTime >= 0 &&
+          header.sessionTime < 15;
+        const restarted = rawLapNum === 0 && this.prevLapNum >= 1 && lapMs < 10000 && sessionTimeRewound;
         this.pendingSfCatchup = false;
-        this.lapShift = 0;
+        if (restarted) {
+          this.lapShift = 0;
+          this.prevLapNum = rawLapNum;
+          this.prevLapMs = lapMs;
+          this.wasPausedOrGarage = false;
+          this.lastEmittedLap = rawLapNum;
+          this.lastSessionTime = header.sessionTime;
+          return { header, row: this.formatSrtRow(rawLapNum), lapReset: true };
+        }
+        if (lapMs < 10000 && this.lastEmittedLap >= 0) {
+          // Stay in same file; allocate next sequential lap number to avoid colliding with earlier laps
+          this.lapShift = Math.max(0, this.lastEmittedLap + 1 - rawLapNum);
+        }
         this.prevLapNum = rawLapNum;
         this.prevLapMs = lapMs;
-        emittedLap = rawLapNum;
+        emittedLap = rawLapNum + this.lapShift;
       }
 
+      this.wasPausedOrGarage = false;
+      this.lastEmittedLap = emittedLap;
+      if (Number.isFinite(header.sessionTime) && header.sessionTime > this.lastSessionTime) {
+        this.lastSessionTime = header.sessionTime;
+      }
       return { header, row: this.formatSrtRow(emittedLap) };
     }
     return { header, row: null };
@@ -943,8 +981,8 @@ export class F1SessionState {
       fmt((d?.floorDamage ?? 0) / 100, 3),
       fmt((d?.diffuserDamage ?? 0) / 100, 3),
       fmt((d?.sidepodDamage ?? 0) / 100, 3),
-      fmt((d?.drsFault ?? 0) / 100, 3),
-      fmt((d?.ersFault ?? 0) / 100, 3),
+      d?.drsFault ? 1 : 0, // binary fault flag, not a percentage
+      d?.ersFault ? 1 : 0, // binary fault flag, not a percentage
       fmt((d?.gearBoxDamage ?? 0) / 100, 3),
       fmt((d?.engineDamage ?? 0) / 100, 3),
       fmt((d?.iceWear ?? 0) / 100, 3),
@@ -988,6 +1026,7 @@ function parseArgs(argv) {
     noControl: false,
     standby: false,
     idleMs: 15000,
+    pauseGraceMs: 600000,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -997,6 +1036,7 @@ function parseArgs(argv) {
     else if (a === "--no-control") opts.noControl = true;
     else if (a === "--standby") opts.standby = true;
     else if (a === "--idle-ms") opts.idleMs = Number(argv[++i]) || 15000;
+    else if (a === "--pause-grace-ms") opts.pauseGraceMs = Number(argv[++i]) || 600000;
   }
   return opts;
 }
@@ -1125,7 +1165,11 @@ export function createF1RecorderController(opts) {
           closeSession("session ended (SEND)");
           return;
         }
-        if (evt?.code === "SSTA" && stream) {
+        // Only treat SSTA as a new session when it belongs to a different
+        // sessionUID. Same-UID SSTAs (garage / practice-programme transitions)
+        // keep appending to the current file; true restarts are caught below
+        // via the lap counter reset or the sessionUID change check.
+        if (evt?.code === "SSTA" && stream && header.sessionUID !== activeSessionUID) {
           closeSession("new session (SSTA)");
         }
       }
@@ -1138,6 +1182,9 @@ export function createF1RecorderController(opts) {
     }
 
     if (result.row) {
+      if (result.lapReset && stream && activeGame === "f1") {
+        closeSession("session restarted (lap counter reset)", { resetState: false });
+      }
       if (!stream) openSession(result.header);
       stream.write(result.row + "\n");
       rows++;
@@ -1210,6 +1257,10 @@ export function createF1RecorderController(opts) {
       ok: true,
       listening,
       recording: Boolean(stream),
+      paused:
+        Boolean(stream) &&
+        ((isF1 && ((lastPacketAt > 0 && Date.now() - lastPacketAt > opts.idleMs) || state.wasPausedOrGarage)) ||
+          (isAcc && accState.wasPausedOrMenu)),
       udpPort: opts.port,
       controlPort: opts.noControl ? null : opts.controlPort,
       outDir: opts.out,
@@ -1226,8 +1277,15 @@ export function createF1RecorderController(opts) {
   };
 
   const idleTimer = setInterval(() => {
-    if (stream && lastPacketAt > 0 && Date.now() - lastPacketAt > opts.idleMs) {
-      closeSession("telemetry idle timeout");
+    if (!stream || lastPacketAt <= 0) return;
+    const silentMs = Date.now() - lastPacketAt;
+    // ACC streams send explicit pause keepalives, so a silent ACC stream really
+    // has stopped. F1 goes quiet in the pause menu / pit garage screens, so keep
+    // the same file open and resume it when the same sessionUID comes back.
+    const limitMs =
+      activeGame === "f1" ? Math.max(opts.idleMs, opts.pauseGraceMs ?? 600000) : opts.idleMs;
+    if (silentMs > limitMs) {
+      closeSession(activeGame === "f1" ? "telemetry idle beyond pause grace" : "telemetry idle timeout");
     }
   }, 2000);
 

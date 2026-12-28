@@ -4,6 +4,8 @@ export interface UdpListenerStatus {
   ok: boolean;
   listening: boolean;
   recording: boolean;
+  /** F1 session held open while the game is paused / in garage menus (no UDP). */
+  paused?: boolean;
   udpPort: number;
   controlPort: number | null;
   outDir: string;

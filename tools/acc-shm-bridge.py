@@ -335,14 +335,32 @@ def build_session_end_packet() -> Dict[str, Any]:
 PAUSE_KEEPALIVE_INTERVAL_S = 2.0
 
 
-def build_pause_keepalive_packet(status: int = 3) -> Dict[str, Any]:
-    """Emit a lightweight status keepalive so mid-race pauses don't trip the recorder idle timer."""
-    return {
+def build_pause_keepalive_packet(
+    status: int = 3,
+    setup_menu: int = 0,
+    track: str = "",
+    car: str = "",
+    session: Optional[int] = None,
+    session_idx: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Emit a lightweight pause/garage keepalive so mid-session pauses or pit garage visits don't trip the recorder idle timer."""
+    pkt: Dict[str, Any] = {
         "proto": PROTO_TAG,
         "v": PROTO_VERSION,
         "ts": int(time.time() * 1000),
         "status": int(status),
     }
+    if setup_menu:
+        pkt["setupMenu"] = int(setup_menu)
+    if track:
+        pkt["track"] = track
+    if car:
+        pkt["car"] = car
+    if session is not None:
+        pkt["session"] = int(session)
+    if session_idx is not None:
+        pkt["sessionIdx"] = int(session_idx)
+    return pkt
 
 
 def build_packet(
@@ -595,10 +613,17 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
                     if was_live:
                         print("[paused] ACC paused (status=3); sending keepalives...")
                         was_live = False
-                    if session_active and not in_garage_menu:
+                    if session_active:
                         now = time.monotonic()
                         if now - last_keepalive >= PAUSE_KEEPALIVE_INTERVAL_S:
-                            ka_pkt = build_pause_keepalive_packet(3)
+                            ka_pkt = build_pause_keepalive_packet(
+                                status=3,
+                                setup_menu=1 if in_garage_menu else 0,
+                                track=_clean_str(s.track),
+                                car=_clean_str(s.carModel),
+                                session=int(g.session),
+                                session_idx=int(g.sessionIndex),
+                            )
                             ka_encoded = json.dumps(ka_pkt, separators=(",", ":")).encode("utf-8")
                             if not print_once:
                                 sock.sendto(ka_encoded, (host, port))
@@ -617,11 +642,27 @@ def run_bridge(host: str, port: int, hz: float, print_once: bool) -> None:
             if not is_live_driving_frame(p, g):
                 if not in_garage_menu:
                     reason = "setup/garage menu open" if int(g.isSetupMenuVisible) != 0 else "car idle/uninitialized"
-                    print(f"[garage] Skipping non-driving frame ({reason}); waiting...")
+                    action = "sending keepalives..." if session_active else "waiting..."
+                    print(f"[garage] Skipping non-driving frame ({reason}); {action}")
                     in_garage_menu = True
+                    was_live = False
+                if session_active:
+                    now = time.monotonic()
+                    if now - last_keepalive >= PAUSE_KEEPALIVE_INTERVAL_S:
+                        ka_pkt = build_pause_keepalive_packet(
+                            status=2,
+                            setup_menu=1,
+                            track=_clean_str(s.track),
+                            car=_clean_str(s.carModel),
+                            session=int(g.session),
+                            session_idx=int(g.sessionIndex),
+                        )
+                        ka_encoded = json.dumps(ka_pkt, separators=(",", ":")).encode("utf-8")
+                        if not print_once:
+                            sock.sendto(ka_encoded, (host, port))
+                        last_keepalive = now
                 last_pkt = -1
                 last_status = status
-                last_keepalive = 0.0
                 elapsed = time.monotonic() - t0
                 sleep_for = interval - elapsed
                 if sleep_for > 0:

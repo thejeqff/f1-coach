@@ -640,4 +640,117 @@ describe("ACC UDP protocol & recorder", () => {
     expect(payload.best_lap_s).toBeCloseTo(108, 0);
     expect(payload.preamble_text).toContain("[INCOMPLETE]");
   });
+
+  it("keeps ACC practice open on pit-garage keepalives, bumps lapShift after short aborted out-lap, and closes immediately on session change in garage", async () => {
+    const state = new AccSessionState();
+    const colIdx = (name: string) => ACC_SRT_COLUMNS.indexOf(name);
+
+    // Drive 4s on rawLap=0, visit garage, return on rawLap=0 with lapMs reset -> bumps lapShift
+    const r0 = state.ingestPacket(
+      makeAccPacket({ pkt: 1, session: 0, sessionIdx: 0, lap: 0, lapMs: 4000, lapDistN: 0.05 })
+    );
+    expect(Number(r0.row!.split("\t")[colIdx("lapNum")])).toBe(0);
+    const garageKa = state.ingestPacket({
+      proto: ACC_UDP_PROTO,
+      v: ACC_UDP_VERSION,
+      ts: Date.now(),
+      status: 2,
+      setupMenu: 1,
+      track: "spa",
+      car: "bmw_m4_gt3",
+      session: 0,
+      sessionIdx: 0,
+    });
+    expect(garageKa.row).toBeNull();
+    expect(garageKa.sessionChanged).toBe(false);
+    expect(garageKa.sessionEnded).toBe(false);
+    expect(state.wasPausedOrMenu).toBe(true);
+
+    const rRetry = state.ingestPacket(
+      makeAccPacket({ pkt: 2, session: 0, sessionIdx: 0, lap: 0, lapMs: 500, lapDistN: 0.01 })
+    );
+    expect(Number(rRetry.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+
+    // Controller test: garage keepalives hold Practice open past idleMs; changed session closes immediately
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-acc-garage-"));
+    try {
+      const ctrl = createF1RecorderController({
+        out: tmpDir,
+        port: 0,
+        controlPort: 0,
+        noControl: true,
+        idleMs: 200,
+      });
+
+      for (let i = 0; i < 125; i++) {
+        ctrl.handleMessage(
+          toBuf(
+            makeAccPacket({
+              pkt: i + 1,
+              session: 0,
+              sessionIdx: 0,
+              lap: 3,
+              lapDistN: i / 125,
+              lapMs: 12000 + i * 16,
+            })
+          )
+        );
+      }
+      const practiceFile = ctrl.getStatus().file;
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().paused).toBe(false);
+
+      // Garage keepalive keeps same file open past idleMs and marks paused=true
+      const sameKa = toBuf({
+        proto: ACC_UDP_PROTO,
+        v: ACC_UDP_VERSION,
+        ts: Date.now(),
+        status: 2,
+        setupMenu: 1,
+        track: "spa",
+        car: "bmw_m4_gt3",
+        session: 0,
+        sessionIdx: 0,
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      ctrl.handleMessage(sameKa);
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().paused).toBe(true);
+      await new Promise((r) => setTimeout(r, 120));
+      ctrl.handleMessage(sameKa);
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().file).toBe(practiceFile);
+
+      // Resume driving on laps 4, 5, 6 in the SAME file
+      ctrl.handleMessage(
+        toBuf(
+          makeAccPacket({ pkt: 200, session: 0, sessionIdx: 0, lap: 4, lapDistN: 0.1, lapMs: 5000 })
+        )
+      );
+      expect(ctrl.getStatus().file).toBe(practiceFile);
+      expect(ctrl.getStatus().paused).toBe(false);
+
+      // Transition Practice (0) -> Qualifying (1) while still in garage closes Practice immediately
+      ctrl.handleMessage(
+        toBuf({
+          proto: ACC_UDP_PROTO,
+          v: ACC_UDP_VERSION,
+          ts: Date.now(),
+          status: 2,
+          setupMenu: 1,
+          track: "spa",
+          car: "bmw_m4_gt3",
+          session: 1,
+          sessionIdx: 1,
+        })
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      expect(ctrl.getStatus().recording).toBe(false);
+      expect(ctrl.getStatus().savedCount).toBe(1);
+      expect(ctrl.getStatus().lastSavedFile).toBe(practiceFile);
+      await ctrl.shutdown();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -599,6 +599,11 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     let hasFuelPositive = false;
     let lastLapTimeGlobal = -1;
     let lastLapKey = -1;
+    let maxThrRaw = 0;
+    let maxBrkRaw = 0;
+    let maxHbRaw = 0;
+    let maxCltRaw = 0;
+    let maxTyreWRaw = 0;
 
     const lapSegments: LapBucket[] = [];
     const raceStartSeg: LapBucket = { rawLap: 0, rows: raceStartRows, maxT: 0 };
@@ -799,8 +804,8 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       }
       const thrRaw = numAt(parts, idxThr, 0);
       const brkRaw = numAt(parts, idxBrk, 0);
-      const thr = thrRaw <= 1.05 ? Math.max(0, Math.min(100, thrRaw * 100)) : Math.max(0, Math.min(100, thrRaw));
-      const brk = brkRaw <= 1.05 ? Math.max(0, Math.min(100, brkRaw * 100)) : Math.max(0, Math.min(100, brkRaw));
+      const thrTmp = thrRaw <= 1.05 ? Math.max(0, Math.min(100, thrRaw * 100)) : Math.max(0, Math.min(100, thrRaw));
+      const brkTmp = brkRaw <= 1.05 ? Math.max(0, Math.min(100, brkRaw * 100)) : Math.max(0, Math.min(100, brkRaw));
       const gear = Math.round(numAt(parts, idxGear, 0));
       const rpm = Math.round(numAt(parts, idxRpm, 0));
       const tyreT: [number, number, number, number] = [0, 0, 0, 0];
@@ -811,14 +816,19 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         rpm <= 0 &&
         gear <= -1 &&
         spd < 1 &&
-        thr < 1 &&
-        brk < 1 &&
+        thrTmp < 1 &&
+        brkTmp < 1 &&
         (!hasTyreTempCol || tyreT.every((v) => v <= 0.5))
       ) {
         sawPauseDiscontinuity = true;
         lastLapTimeGlobal = -1;
         return;
       }
+
+      if (thrRaw > maxThrRaw) maxThrRaw = thrRaw;
+      if (brkRaw > maxBrkRaw) maxBrkRaw = brkRaw;
+      const thr = thrTmp;
+      const brk = brkTmp;
 
       validRows++;
       rowsProcessed++;
@@ -1036,8 +1046,9 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       const cltRaw = idxClt >= 0 ? numAt(parts, idxClt, 0) : 0;
       const str = Math.max(-1, Math.min(1, numAt(parts, idxStr, 0)));
       const hbRaw = idxHb >= 0 ? numAt(parts, idxHb, 0) : 0;
-      const hb = hbRaw <= 1.05 ? Math.max(0, Math.min(100, hbRaw * 100)) : Math.max(0, Math.min(100, hbRaw));
-      if (hb > 5) hasHandbrakeActive = true;
+      if (cltRaw > maxCltRaw) maxCltRaw = cltRaw;
+      if (hbRaw > maxHbRaw) maxHbRaw = hbRaw;
+      if (hbRaw > 5) hasHandbrakeActive = true;
 
       if (gear > maxGearObserved && gear < 12) maxGearObserved = gear;
 
@@ -1047,7 +1058,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
 
       const wx = numAt(parts, idxWx, 0);
       const wy = numAt(parts, idxWy, 0);
-      const wz = idxWz >= 0 ? numAt(parts, idxWz, 0) : 0;
+      const wz = numAt(parts, idxWz, 0);
       if (wx !== 0 || wy !== 0) {
         if (wx < rawGpsXSums.min) rawGpsXSums.min = wx;
         if (wx > rawGpsXSums.max) rawGpsXSums.max = wx;
@@ -1086,6 +1097,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
       for (let w = 0; w < 4; w++) {
         tyreP[w] = numAt(parts, idxTyreP[w], 0);
         tyreW[w] = numAt(parts, idxTyreW[w], 0);
+        if (tyreW[w] > maxTyreWRaw) maxTyreWRaw = tyreW[w];
         brakeT[w] = numAt(parts, idxBrakeT[w], 0);
         susp[w] = numAt(parts, idxSusp[w], 0);
         slip[w] = numAt(parts, idxSlip[w], 0);
@@ -1163,7 +1175,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
             distance_m: Math.round(dist),
             lap_time_s: round2(time),
             category: "DAMAGE",
-            message: `${label} damage increased (${round1(prevDmg[zone])} -> ${round1(val)})`,
+            message: `${label} damage increased (${round1(prevDmg[zone])} -> ${round1(val)} damage pts)`,
           });
         }
         prevDmg[zone] = val;
@@ -1193,11 +1205,11 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         t: time,
         lastLapTime,
         spd,
-        thr,
-        brk,
+        thr: thrRaw,
+        brk: brkRaw,
         cltRaw,
         str,
-        hb,
+        hb: hbRaw,
         g: gear,
         rpm,
         gxRaw,
@@ -1480,6 +1492,13 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
     sampleLatG.sort((a, b) => a - b);
     const p95LatG = sampleLatG.length > 0 ? sampleLatG[Math.floor(sampleLatG.length * 0.95)] : 0;
 
+    const thrScale = maxThrRaw > 1.05 ? 1 : 100;
+    const brkScale = maxBrkRaw > 1.05 ? 1 : 100;
+    const hbScale = maxHbRaw > 1.05 ? 1 : 100;
+    const cltIs0To100 = maxCltRaw > 1.05;
+    const tyreWearScale = maxTyreWRaw > 1.05 ? 1 : 100;
+    hasHandbrakeActive = hasHandbrakeCol && maxHbRaw * hbScale > 5;
+
     const caps: SessionCapabilities = {
       has_ers: false,
       has_aero_drs: false,
@@ -1581,9 +1600,12 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
+        const thr = Math.max(0, Math.min(100, r.thr * thrScale));
+        const brk = Math.max(0, Math.min(100, r.brk * brkScale));
+        const hb = Math.max(0, Math.min(100, r.hb * hbScale));
         const clt = invertClutch
-          ? Math.max(0, Math.min(100, (1 - (r.cltRaw <= 1.05 ? r.cltRaw : r.cltRaw / 100)) * 100))
-          : Math.max(0, Math.min(100, r.cltRaw <= 1.05 ? r.cltRaw * 100 : r.cltRaw));
+          ? Math.max(0, Math.min(100, (1 - (cltIs0To100 ? r.cltRaw / 100 : r.cltRaw)) * 100))
+          : Math.max(0, Math.min(100, cltIs0To100 ? r.cltRaw : r.cltRaw * 100));
         const gx = invertGx ? -r.gxRaw : r.gxRaw;
         const xVal = reconX ? reconX[i] : r.x;
         const yVal = reconY ? reconY[i] : r.y;
@@ -1592,8 +1614,8 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         full.d.push(round1(r.d));
         full.t.push(round3(r.t));
         full.spd.push(round1(r.spd));
-        full.thr.push(round1(r.thr));
-        full.brk.push(round1(r.brk));
+        full.thr.push(round1(thr));
+        full.brk.push(round1(brk));
         full.str.push(round3(r.str));
         full.g.push(r.g);
         full.rpm.push(r.rpm);
@@ -1620,7 +1642,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         }
 
         if (full.clt) full.clt.push(round1(clt));
-        if (full.hb) full.hb.push(round1(r.hb));
+        if (full.hb) full.hb.push(round1(hb));
         if (full.abs) full.abs.push(round2(r.abs));
         if (full.tc) full.tc.push(round2(r.tc));
         if (full.z) full.z.push(round1(r.z));
@@ -1644,7 +1666,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         if (r.spd > maxSpd) maxSpd = r.spd;
 
         const isHi =
-          r.brk >= 5 ||
+          brk >= 5 ||
           Math.abs(r.str) >= 0.08 ||
           r.abs > 0.01 ||
           r.tc > 0.01 ||
@@ -1670,8 +1692,8 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
           d: round1(r.d),
           t: round3(r.t),
           spd: round1(r.spd),
-          thr: round1(r.thr),
-          brk: round1(r.brk),
+          thr: round1(thr),
+          brk: round1(brk),
           str: round3(r.str),
           g: r.g,
           rpm: r.rpm,
@@ -1684,7 +1706,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
           y: round1(yVal),
           hi: isHi,
           ...(caps.has_clutch ? { clt: round1(clt) } : {}),
-          ...(caps.has_handbrake ? { hb: round1(r.hb) } : {}),
+          ...(caps.has_handbrake ? { hb: round1(hb) } : {}),
           ...(caps.has_abs_tc_channels ? { abs: round2(r.abs), tc: round2(r.tc) } : {}),
           ...(caps.has_elevation ? { z: round1(r.z) } : {}),
           ...(caps.has_yaw ? { yaw: round1(yawDeg) } : {}),
@@ -1723,10 +1745,10 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
         tyre_age: last.tyreAge,
         fuel_start_kg: round2(first.fuel),
         fuel_end_kg: round2(last.fuel),
-        wear_fl_pct: round1(last.tyreW[0]),
-        wear_fr_pct: round1(last.tyreW[1]),
-        wear_rl_pct: round1(last.tyreW[2]),
-        wear_rr_pct: round1(last.tyreW[3]),
+        wear_fl_pct: round1(Math.max(0, Math.min(100, last.tyreW[0] * tyreWearScale))),
+        wear_fr_pct: round1(Math.max(0, Math.min(100, last.tyreW[1] * tyreWearScale))),
+        wear_rl_pct: round1(Math.max(0, Math.min(100, last.tyreW[2] * tyreWearScale))),
+        wear_rr_pct: round1(Math.max(0, Math.min(100, last.tyreW[3] * tyreWearScale))),
         max_speed_kph: round1(maxSpd),
         avg_tyre_temp_c: tyreTempCount > 0 ? round1(tyreTempSum / tyreTempCount) : 0,
         max_tyre_temp_c: round1(maxTyreTemp),

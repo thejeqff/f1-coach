@@ -1021,4 +1021,82 @@ describe("Multi-discipline telemetry & future-proofing", () => {
     expect(guide).toContain("driver stint timers");
     expect(guide).toContain("discards out-laps and incomplete laps");
   });
+
+  it("scales multiSrtParser pedals and tyre wear at session level and labels ACC damage in damage pts", async () => {
+    const cols = [
+      "validBin",
+      "carId",
+      "trackId",
+      "trackLength",
+      "gameMode",
+      "lapNum",
+      "lap_distance",
+      "lap_time",
+      "velocity_X",
+      "velocity_Y",
+      "velocity_Z",
+      "throttle",
+      "brake",
+      "steering",
+      "gear",
+      "rpm",
+      "tyre_wear_0",
+      "tyre_wear_1",
+      "tyre_wear_2",
+      "tyre_wear_3",
+      "tyre_tempCore_0",
+      "tyre_tempCore_1",
+      "tyre_tempCore_2",
+      "tyre_tempCore_3",
+      "front_damage",
+      "tc_lvl",
+      "abs_lvl",
+    ];
+    const lines = [cols.join("\t")];
+    for (let i = 0; i < 30; i++) {
+      lines.push(
+        [
+          1,
+          "bmw_m4_gt3",
+          "monza",
+          5793,
+          0,
+          0,
+          i * 180,
+          (i * 2.5).toFixed(2),
+          55,
+          0,
+          0,
+          100,
+          i === 10 ? 0.5 : i === 20 ? 85 : 0,
+          0,
+          5,
+          6500,
+          0.15,
+          0.12,
+          0.18,
+          0.14,
+          85,
+          85,
+          84,
+          84,
+          i >= 15 ? 4.2 : 0,
+          3,
+          3,
+        ].join("\t")
+      );
+    }
+
+    const file = new File([lines.join("\n") + "\n"], "ACC-1746605599999.csv", { type: "text/csv" });
+    const { payload, fullLaps60Hz } = await parseTelemetryFile({ file });
+    // 0.5% brake drag stays 0.5% (not 50%)
+    expect(fullLaps60Hz[0].brk[10]).toBe(0.5);
+    // 0..1 tyre wear scales to 15%
+    expect(payload.laps[0].wear_fl_pct).toBe(15);
+    // ACC damage event uses "damage pts", never "%"
+    const dmgEv = payload.events.find((e) => e.category === "DAMAGE");
+    expect(dmgEv).toBeDefined();
+    expect(dmgEv!.message).toContain("damage pts");
+    expect(dmgEv!.message).not.toContain("%");
+  });
 });

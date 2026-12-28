@@ -128,11 +128,13 @@ export function UdpListenerButton({ onStatusChange }: UdpListenerButtonProps = {
   }
 
   const label = status.recording
-    ? `${status.track || "Recording"} · ${status.rows.toLocaleString()}`
+    ? `${status.paused ? "Paused · " : ""}${status.track || "Recording"} · ${status.rows.toLocaleString()}`
     : `UDP :${status.udpPort}`;
 
   const tooltip = status.recording
-    ? `Recording ${status.game || "session"} · ${status.file || "session"} (${status.rows.toLocaleString()} rows) to ${status.outDir}. Click to stop & save.`
+    ? status.paused
+      ? `Game paused / in garage — holding ${status.file || "session"} open (${status.rows.toLocaleString()} rows). Recording resumes in the same file when you rejoin the session. Click to stop & save now.`
+      : `Recording ${status.game || "session"} · ${status.file || "session"} (${status.rows.toLocaleString()} rows) to ${status.outDir}. Click to stop & save.`
     : `Listening on UDP port ${status.udpPort} for F1 24/25/26 & ACC bridge packets. Click to stop.`;
 
   return (
@@ -143,7 +145,9 @@ export function UdpListenerButton({ onStatusChange }: UdpListenerButtonProps = {
       title={tooltip}
       className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60 sm:px-3 ${
         status.recording
-          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+          ? status.paused
+            ? "border-sky-500/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25"
+            : "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
           : "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
       }`}
     >
@@ -152,7 +156,11 @@ export function UdpListenerButton({ onStatusChange }: UdpListenerButtonProps = {
       ) : (
         <span
           className={`h-2 w-2 rounded-full ${
-            status.recording ? "animate-pulse bg-emerald-400" : "bg-amber-400"
+            status.recording
+              ? status.paused
+                ? "bg-sky-400"
+                : "animate-pulse bg-emerald-400"
+              : "bg-amber-400"
           }`}
         />
       )}

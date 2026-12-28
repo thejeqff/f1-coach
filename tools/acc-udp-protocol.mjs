@@ -274,6 +274,22 @@ export class AccSessionState {
 
     // Only record when ACC status is LIVE (2) and setup/garage menu is closed.
     if ((status !== undefined && status !== 2) || Number(p.setupMenu) > 0) {
+      if (this.sessionKey && p.track !== undefined && p.car !== undefined && p.session !== undefined) {
+        const track = String(p.track ?? "").trim();
+        const car = String(p.car ?? "").trim();
+        const session = intOrDefault(p.session, -1);
+        const sessionIdx = intOrDefault(p.sessionIdx, 0);
+        const nextKey = `${track}|${car}|${session}|${sessionIdx}`;
+        if (track && car && nextKey !== this.sessionKey) {
+          this.reset();
+          return {
+            row: null,
+            sessionChanged: true,
+            sessionEnded: false,
+            reason: "ACC session/track/car changed",
+          };
+        }
+      }
       this.wasPausedOrMenu = true;
       this.lastPktId = -1;
       return { row: null, sessionChanged: false, sessionEnded: false, reason: "" };
@@ -412,9 +428,10 @@ export class AccSessionState {
         emittedLap = rawLap + this.lapShift + 1;
         startNewLapDist = true;
       } else if (
-        this.prevLapMs > 10000 &&
-        lapMs < 3000 &&
-        (this.wasPausedOrMenu || !(this.prevLapDistN > 0.8 && lapDistN < 0.2))
+        (this.prevLapMs > 10000 &&
+          lapMs < 3000 &&
+          (this.wasPausedOrMenu || !(this.prevLapDistN > 0.8 && lapDistN < 0.2))) ||
+        (this.wasPausedOrMenu && this.prevLapMs > 2000 && lapMs < 3000 && lapMs < this.prevLapMs - 1000)
       ) {
         // Case 2: garage return / teleport / pause restart on SAME rawLap
         this.lapShift += 1;

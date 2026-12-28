@@ -122,6 +122,10 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
     const dts: number[] = [];
     let maxGear = 5;
     let stageLengthHint = Number(meta["stage_length"] || 0) || 0;
+    let maxThrRaw = 0;
+    let maxBrkRaw = 0;
+    let maxCltRaw = 0;
+    let maxHbRaw = 0;
 
     for (let i = headerIdx + 1; i < lines.length; i++) {
       const raw = lines[i].trim();
@@ -216,15 +220,20 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
         num(parts, "vehicle_hub_position_br", 0) * 1000,
       ];
 
+      if (thrRaw > maxThrRaw) maxThrRaw = thrRaw;
+      if (brkRaw > maxBrkRaw) maxBrkRaw = brkRaw;
+      if (cltRaw > maxCltRaw) maxCltRaw = cltRaw;
+      if (hbRaw > maxHbRaw) maxHbRaw = hbRaw;
+
       current.push({
         d: stageD,
         t: stageT,
         spd: spdKph,
-        thr: Math.max(0, Math.min(100, thrRaw <= 1.05 ? thrRaw * 100 : thrRaw)),
-        brk: Math.max(0, Math.min(100, brkRaw <= 1.05 ? brkRaw * 100 : brkRaw)),
-        clt: Math.max(0, Math.min(100, cltRaw <= 1.05 ? cltRaw * 100 : cltRaw)),
+        thr: thrRaw,
+        brk: brkRaw,
+        clt: cltRaw,
         str,
-        hb: Math.max(0, Math.min(100, hbRaw <= 1.05 ? hbRaw * 100 : hbRaw)),
+        hb: hbRaw,
         g: gear,
         rpm,
         gx,
@@ -244,6 +253,19 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
 
     if (attempts.length === 0 || attempts.every((a) => a.length < 5)) {
       throw new Error(`No valid EA Sports WRC stage samples found in ${file.name}.`);
+    }
+
+    const thrScale = maxThrRaw > 1.05 ? 1 : 100;
+    const brkScale = maxBrkRaw > 1.05 ? 1 : 100;
+    const cltScale = maxCltRaw > 1.05 ? 1 : 100;
+    const hbScale = maxHbRaw > 1.05 ? 1 : 100;
+    for (const attempt of attempts) {
+      for (const row of attempt) {
+        row.thr = Math.max(0, Math.min(100, row.thr * thrScale));
+        row.brk = Math.max(0, Math.min(100, row.brk * brkScale));
+        row.clt = Math.max(0, Math.min(100, row.clt * cltScale));
+        row.hb = Math.max(0, Math.min(100, row.hb * hbScale));
+      }
     }
 
     onProgress?.({
