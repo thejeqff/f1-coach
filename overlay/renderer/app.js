@@ -130,7 +130,7 @@ function syncWindowHeight() {
   requestAnimationFrame(() => {
     const shell = el("overlay-shell");
     if (!shell) return;
-    const h = Math.ceil(shell.getBoundingClientRect().height + 6);
+    const h = Math.ceil(Math.max(shell.scrollHeight, shell.getBoundingClientRect().height) + 6);
     api.resizeHeight(h);
   });
 }

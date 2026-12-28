@@ -790,14 +790,14 @@ body {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   gap: 7px;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .elec-pill {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 5px 6px;
+  padding: 4px 5px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.05);
   border: 1.5px solid rgba(255, 255, 255, 0.1);
@@ -808,6 +808,16 @@ body {
   font-weight: 800;
   color: var(--text-primary);
   line-height: 1.2;
+}
+
+.overlay-shell[data-sim="acc"] .damage-layout {
+  grid-template-columns: 160px 1fr;
+}
+
+#gt-damage-svg {
+  width: 148px;
+  height: 218px;
+  justify-self: center;
 }
 
 /* Phase 2: EA Sports WRC Rally Mode */

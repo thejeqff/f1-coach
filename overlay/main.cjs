@@ -359,6 +359,9 @@ function registerIpc() {
     mainWindow.setSize(w, h);
     const clamped = layoutMod.clampWindowPosition({ x, y }, workArea, { width: w, height: h });
     mainWindow.setPosition(clamped.x, clamped.y);
+    if (isVisible) {
+      mainWindow.setAlwaysOnTop(true, "screen-saver", 1);
+    }
   });
 
   ipcMain.handle("overlay:control-action", async (_ev, action) => {
