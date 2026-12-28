@@ -193,3 +193,25 @@ Isolated sub-package under `overlay/` so the main Pit Wall Coach Vite/Cloudflare
 3. Launch the overlay: `npm run overlay`.
 4. Confirm the HUD appears aligned **full left center** at **60% opacity** and **2x size**.
 5. Launch **F1 25** in **Windowed (Fullscreen) / Borderless** mode, enable UDP Telemetry (`127.0.0.1:20777`, 60Hz), and verify live telemetry, body-only damage markers, smooth tire wear gradient progression, and `Ctrl+Shift+L` click-through lock while driving.
+
+---
+
+# Phase 2 Implementation — Multi-Sim Live Overlay (ACC + EA Sports WRC)
+
+> **Status:** Implemented. Extends the unified UDP hub (`tools/f1-udp-recorder.mjs`) and Electron HUD (`overlay/`) so **Assetto Corsa Competizione (ACC)** and **EA Sports WRC** automatically stream into the same always-on-top overlay with sim-specific layouts and honest channel reporting.
+
+## What Was Added in Phase 2
+
+1. **ACC Live Telemetry (`tools/acc-shm-bridge.py`, `tools/acc-udp-protocol.mjs`)**:
+   - Enriched `build_packet()` with `maxFuel`, `fuelEstLaps`, `fuelXLap`, `numLaps`, `timeLeft`, `tSurf` (I/M/O average fallback), `suspDmg`, `rain10`, and `rain30`.
+   - Added `buildLiveAccTelemetrySnapshot(accState)` emitting `sim: "acc"` with pretty track/car names, rain + Track Grip + 10-min forecast + flag badges, 4-corner hot PSI / core temp / brake temp / optional wear (`100 - tW`), fuel volume (`L` / `gal`) + estimated laps, GT3 electronics (`TC`, `TC2`, `ABS`, `BB%`, `MAP`), and 5-zone GT3 body + 4-corner suspension damage.
+2. **EA Sports WRC Live Telemetry & Unified Recording (`tools/wrc-udp-recorder.mjs`, `tools/f1-udp-recorder.mjs`)**:
+   - Exported `isWrcUdpPacket()`, `WrcSessionState`, `matchWrcStageName()`, and `buildLiveWrcTelemetrySnapshot(wrcState)` (remapping WRC `[BL, BR, FL, FR]` → `[FL, FR, RL, RR]`, computing local-frame G-forces, and explicitly marking absent channels `track`, `tires`, `fuel`, and `damage` as `available: false`).
+   - Integrated both ACC live streaming and EA Sports WRC recording + live streaming into `createF1RecorderController` on UDP `:20777` + SSE/HTTP `:20778` (including live HUD updates while CSV recording is manually paused).
+3. **Adaptive Multi-Sim HUD (`overlay/`)**:
+   - Auto-switches layout via `data-sim="f1" | "acc" | "ea_wrc"` and dynamically resizes window height.
+   - **ACC GT3 view:** Track Grip + forecast badges, color-coded GT3 hot PSI windows (`26.0–27.0` dry / `29.5–30.5` wet), core + brake temps, volume fuel (`gal`/`L`) + burn rate, GT3 electronics strip, and top-down 5-zone GT3 SVG damage diagram.
+   - **EA Sports WRC view:** Stage clock & remaining distance progress bar, rally cockpit (gear, speed in `MPH`/`KM/H`, RPM shift-light bar, live Throttle / Brake / Handbrake / Clutch / Steering inputs, G-forces), and 4-corner brake temps, wheel slip (`LOCK` / `SPIN` / `GRIP`), and suspension travel.
+4. **Multi-Sim Simulator & Tests (`tools/f1-udp-simulator.mjs`, `package.json`, `tests/f1Overlay.test.ts`)**:
+   - Added `--sim f1|acc|wrc` modes (`npm run udp:sim:acc` and `npm run udp:sim:wrc`).
+   - Added Phase 2 regression tests covering ACC/WRC snapshot builders, packet discrimination, unified hub streaming/recording, and formatting/classification helpers.

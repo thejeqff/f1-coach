@@ -12,18 +12,24 @@
 
 import dgram from "node:dgram";
 import { F1_HEADER_BYTES, F1_PACKET_ID } from "./f1-udp-recorder.mjs";
+import { ACC_UDP_PROTO, ACC_UDP_VERSION } from "./acc-udp-protocol.mjs";
+import { WRC_PACKET_MIN_BYTES } from "./wrc-udp-recorder.mjs";
 
 function parseArgs(argv) {
   const opts = {
+    sim: "f1", // "f1" | "acc" | "wrc"
     host: "127.0.0.1",
     port: 20777,
     hz: 20,
-    trackId: 7, // Silverstone
+    trackId: 7, // Silverstone (F1)
     forceDamage: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--host") opts.host = argv[++i];
+    if (a === "--sim") {
+      const val = String(argv[++i] || "f1").toLowerCase();
+      opts.sim = val === "acc" || val === "wrc" ? val : "f1";
+    } else if (a === "--host") opts.host = argv[++i];
     else if (a === "--port") opts.port = Number(argv[++i]) || 20777;
     else if (a === "--hz") opts.hz = Math.max(1, Math.min(60, Number(argv[++i]) || 20));
     else if (a === "--track-id") opts.trackId = Number(argv[++i]) || 7;
@@ -173,6 +179,198 @@ function buildDamagePacket(frameId, sessionUID, sessionTime, state) {
   return Buffer.from(buf);
 }
 
+function buildAccSimPacket(frameId, t, forceDamage) {
+  const lapDuration = 138;
+  const lapProgress = (t % lapDuration) / lapDuration;
+  const lap = Math.floor(t / lapDuration);
+  const phase = t * 0.6;
+  const speedKph = Math.round(165 + Math.sin(phase) * 95);
+  const throttle = clamp(0.65 + Math.sin(phase + 0.25) * 0.5, 0, 1);
+  const brake = throttle < 0.22 ? clamp((0.22 - throttle) * 4.0, 0, 1) : 0;
+  const dmgActive = forceDamage || (t % 30) >= 8;
+  const rain = t % 60 < 35 ? 0 : t % 60 < 50 ? 2 : 3;
+  const rain10 = rain === 0 && t % 60 >= 20 ? 2 : 0;
+  const fuel = Math.max(4.5, 62.4 - t * 0.032);
+  const fuelXLap = 2.85;
+
+  const payload = {
+    proto: ACC_UDP_PROTO,
+    v: ACC_UDP_VERSION,
+    ts: Date.now(),
+    pkt: frameId,
+    status: 2,
+    setupMenu: 0,
+    session: 2, // Race
+    sessionIdx: 0,
+    car: "bmw_m4_gt3",
+    track: "spa",
+    trackLen: 7004,
+    online: 0,
+    penEn: 1,
+    pitWinS: 10,
+    pitWinE: 20,
+    lap,
+    numLaps: 0,
+    timeLeft: Math.max(0, (1800 - t) * 1000),
+    lapDistN: Number(lapProgress.toFixed(5)),
+    distTraveled: Number((t * 48).toFixed(2)),
+    lapMs: Math.round(lapProgress * lapDuration * 1000),
+    lastLapMs: 138420,
+    valid: 1,
+    pos: 3,
+    flag: t % 50 >= 42 ? 2 : 7, // occasional Yellow flag
+    pen: 0,
+    penType: 0,
+    pit: 0,
+    pitLim: 0,
+    mandPit: 0,
+    missPit: 1,
+    ai: 0,
+    engOn: 1,
+    tTemp: rain > 0 ? 24.5 : Number((32.4 + Math.sin(t * 0.1) * 1.5).toFixed(1)),
+    aTemp: rain > 0 ? 18.2 : 21.5,
+    rain,
+    rain10,
+    rain30: rain > 0 ? 3 : 1,
+    rainTyres: rain >= 3 ? 1 : 0,
+    grip: rain >= 3 ? 5 : rain > 0 ? 4 : 2, // Optimum / Damp / Wet
+    thr: Number(throttle.toFixed(3)),
+    brk: Number(brake.toFixed(3)),
+    clt: 1,
+    str: Number((Math.sin(phase * 1.2) * 0.25).toFixed(3)),
+    gear: clamp(Math.round(speedKph / 42), 1, 6),
+    rpm: Math.round(5200 + throttle * 2600),
+    spd: speedKph,
+    vel: [speedKph / 3.6, 0, 0],
+    g: [Number((Math.sin(phase) * 1.4).toFixed(2)), 0.02, Number((brake * 1.3 - throttle * 0.4).toFixed(2))],
+    wpos: [Math.cos(lapProgress * Math.PI * 2) * 600, 12, Math.sin(lapProgress * Math.PI * 2) * 450],
+    abs: brake > 0.7 ? 0.4 : 0,
+    tc: throttle > 0.85 ? 0.2 : 0,
+    tcLvl: 4,
+    tcCut: 3,
+    absLvl: 3,
+    engMap: 1,
+    bb: 0.562,
+    fPad: 0,
+    rPad: 0,
+    tSet: 2,
+    fuel: Number(fuel.toFixed(2)),
+    maxFuel: 120.0,
+    fuelEstLaps: Number((fuel / fuelXLap).toFixed(1)),
+    fuelXLap,
+    tP: [
+      Number((26.6 + Math.sin(t * 0.35) * 0.8).toFixed(1)), // FL
+      Number((26.4 + Math.cos(t * 0.3) * 0.5).toFixed(1)),  // FR
+      Number((26.2 + Math.sin(t * 0.25) * 0.4).toFixed(1)), // RL
+      Number((26.3 + Math.cos(t * 0.28) * 0.4).toFixed(1)), // RR
+    ],
+    tT: [
+      Number((88 + Math.sin(t * 0.4) * 8).toFixed(1)),
+      Number((85 + Math.cos(t * 0.35) * 6).toFixed(1)),
+      Number((82 + Math.sin(t * 0.3) * 5).toFixed(1)),
+      Number((83 + Math.cos(t * 0.32) * 5).toFixed(1)),
+    ],
+    tSurf: [
+      Number((93 + Math.sin(t * 0.8) * 9).toFixed(1)),
+      Number((88 + Math.cos(t * 0.7) * 7).toFixed(1)),
+      Number((84 + Math.sin(t * 0.6) * 6).toFixed(1)),
+      Number((85 + Math.cos(t * 0.65) * 6).toFixed(1)),
+    ],
+    tW: [
+      clamp(100 - t * 0.45, 25, 100),
+      clamp(100 - t * 0.38, 25, 100),
+      clamp(100 - t * 0.32, 25, 100),
+      clamp(100 - t * 0.30, 25, 100),
+    ].map((v) => Number(v.toFixed(1))),
+    bT: [
+      Math.round(380 + brake * 260),
+      Math.round(385 + brake * 250),
+      Math.round(310 + brake * 170),
+      Math.round(315 + brake * 165),
+    ],
+    susp: [0.042, 0.041, 0.051, 0.05],
+    suspDmg: dmgActive ? [12, 0, 0, 0] : [0, 0, 0, 0],
+    slip: [0.02, 0.02, 0.018, 0.018],
+    slipA: [0.03, 0.028, 0.022, 0.021],
+    dmg: dmgActive ? [22.5, 6.0, 38.0, 0, 14.0] : [0, 0, 0, 0, 0],
+  };
+
+  return Buffer.from(JSON.stringify(payload), "utf8");
+}
+
+function buildWrcSimPacket(frameId, t) {
+  const buf = new ArrayBuffer(WRC_PACKET_MIN_BYTES);
+  const dv = new DataView(buf);
+  let off = 0;
+  const u64 = (v) => { dv.setBigUint64(off, v, true); off += 8; };
+  const f32 = (v) => { dv.setFloat32(off, v, true); off += 4; };
+  const f64 = (v) => { dv.setFloat64(off, v, true); off += 8; };
+  const u8 = (v) => { dv.setUint8(off, v); off += 1; };
+
+  const stageLen = 16895; // Col de Turini
+  const phase = t * 0.85;
+  const speedMs = clamp(26 + Math.sin(phase) * 18, 4, 52);
+  const throttle = clamp(0.65 + Math.sin(phase + 0.4) * 0.55, 0, 1);
+  const brake = throttle < 0.25 ? clamp((0.25 - throttle) * 3.8, 0, 1) : 0;
+  const handbrake = (t % 14) > 12.2 ? 0.85 : 0;
+  const clutch = handbrake > 0.5 ? 0.9 : 0;
+  const steering = Math.sin(phase * 1.6) * 0.75;
+  const gear = clamp(Math.round(speedMs / 8.5), 1, 5);
+  const rpmMax = 8500;
+  const rpmCur = clamp(2400 + ((speedMs % 9) / 9) * 5800 + throttle * 600, 1200, rpmMax);
+  const shiftFrac = clamp((rpmCur - 5800) / (rpmMax - 5800), 0, 1);
+  const dist = (t * 28) % (stageLen - 50);
+
+  u64(BigInt(frameId)); // packet_uid
+  f32(t); // game_total_time
+  f32(0.05); // game_delta_time
+  u64(BigInt(frameId)); // game_frame_count
+  f32(shiftFrac);
+  f32(5800);
+  f32(rpmMax);
+  u8(1); // shiftlights valid
+  u8(gear);
+  u8(0); // neutral
+  u8(10); // reverse
+  u8(5); // gear max
+  f32(speedMs);
+  f32(speedMs);
+  f32(dist * 0.6); f32(800 + Math.sin(t * 0.05) * 40); f32(dist * 0.8); // pos
+  f32(speedMs * 0.9); f32(0); f32(speedMs * 0.4); // vel
+  f32(Math.sin(phase) * 11.5); f32(9.81); f32((throttle * 0.7 - brake * 1.2) * 9.81); // accel
+  f32(1); f32(0); f32(0); // left
+  f32(0); f32(0); f32(1); // forward
+  f32(0); f32(1); f32(0); // up
+  // hub position [BL, BR, FL, FR] (m)
+  f32(0.015 + Math.sin(t * 7) * 0.02);
+  f32(0.015 + Math.cos(t * 7.3) * 0.02);
+  f32(0.022 + Math.sin(t * 6.5) * 0.028);
+  f32(0.022 + Math.cos(t * 6.8) * 0.028);
+  f32(0); f32(0); f32(0); f32(0); // hub vel
+  // cp forward speed [BL, BR, FL, FR] (m/s)
+  const rearSpeed = handbrake > 0.5 ? speedMs * 0.25 : speedMs + throttle * 3.5;
+  const frontSpeed = brake > 0.75 ? speedMs * 0.65 : speedMs + throttle * 1.5;
+  f32(rearSpeed); f32(rearSpeed); f32(frontSpeed); f32(frontSpeed);
+  // brake temp [BL, BR, FL, FR] (°C)
+  f32(230 + brake * 180 + handbrake * 90);
+  f32(235 + brake * 175 + handbrake * 90);
+  f32(340 + brake * 250);
+  f32(330 + brake * 245);
+  f32(rpmMax);
+  f32(1100);
+  f32(rpmCur);
+  f32(throttle);
+  f32(brake);
+  f32(clutch);
+  f32(steering);
+  f32(handbrake);
+  f32(t); // stage_current_time
+  f64(dist); // stage_current_distance
+  f64(stageLen); // stage_length
+
+  return Buffer.from(buf);
+}
+
 const opts = parseArgs(process.argv.slice(2));
 const socket = dgram.createSocket("udp4");
 const sessionUID = BigInt(Date.now());
@@ -180,12 +378,27 @@ let frameId = 1;
 const startTime = Date.now();
 const intervalMs = Math.round(1000 / opts.hz);
 
+const simLabel =
+  opts.sim === "acc" ? "ACC GT3" : opts.sim === "wrc" ? "EA Sports WRC" : "F1 25";
 console.log(
-  `[f1-sim] Sending F1 25 UDP telemetry to ${opts.host}:${opts.port} at ${opts.hz} Hz (damage preset: ${opts.forceDamage})`
+  `[sim:${opts.sim}] Sending ${simLabel} UDP telemetry to ${opts.host}:${opts.port} at ${opts.hz} Hz (damage preset: ${opts.forceDamage})`
 );
 
 const timer = setInterval(() => {
   const t = (Date.now() - startTime) / 1000;
+
+  if (opts.sim === "acc") {
+    socket.send(buildAccSimPacket(frameId, t, opts.forceDamage), opts.port, opts.host);
+    frameId++;
+    return;
+  }
+
+  if (opts.sim === "wrc") {
+    socket.send(buildWrcSimPacket(frameId, t), opts.port, opts.host);
+    frameId++;
+    return;
+  }
+
   const lapDuration = 90;
   const lapProgress = (t % lapDuration) / lapDuration;
   const currentLap = Math.min(18, 4 + Math.floor(t / lapDuration));

@@ -250,6 +250,9 @@ export class AccSessionState {
     this.pendingSfCatchup = false;
     this.wasPausedOrMenu = false;
     this.lastEmittedLap = -1;
+    this.lastPacket = null;
+    this.gamePaused = false;
+    this.inGarage = false;
   }
 
   ingestPacket(p) {
@@ -291,6 +294,8 @@ export class AccSessionState {
         }
       }
       this.wasPausedOrMenu = true;
+      this.gamePaused = status === 3;
+      this.inGarage = Number(p.setupMenu) > 0;
       this.lastPktId = -1;
       return { row: null, sessionChanged: false, sessionEnded: false, reason: "" };
     }
@@ -487,6 +492,9 @@ export class AccSessionState {
     this.prevTs = ts;
     this.lastEmittedLap = emittedLap;
     this.wasPausedOrMenu = false;
+    this.gamePaused = false;
+    this.inGarage = false;
+    this.lastPacket = p;
 
     const lapTimeS = lapMs / 1000;
     const validLap = p.valid === undefined ? 1 : Number(p.valid);
@@ -614,4 +622,249 @@ export class AccSessionState {
       sessionKey: this.sessionKey,
     };
   }
+}
+
+const ACC_SESSION_LABELS = {
+  0: "Practice",
+  1: "Qualifying",
+  2: "Race",
+  3: "Hotlap",
+  4: "Time Attack",
+  5: "Drift",
+  6: "Drag",
+  7: "Hotstint",
+  8: "Superpole",
+};
+
+const ACC_RAIN_LABELS = {
+  0: "Dry",
+  1: "Drizzle",
+  2: "Light Rain",
+  3: "Medium Rain",
+  4: "Heavy Rain",
+  5: "Monsoon",
+};
+
+const ACC_GRIP_LABELS = {
+  0: "Green",
+  1: "Fast",
+  2: "Optimum",
+  3: "Greasy",
+  4: "Damp",
+  5: "Wet",
+  6: "Flooded",
+};
+
+const ACC_FLAG_BADGES = {
+  1: "BLUE",
+  2: "YELLOW",
+  3: "BLACK",
+  4: "WHITE",
+  5: "CHECKERED",
+  6: "PENALTY",
+  8: "MECH",
+};
+
+const ACC_TRACK_DISPLAY_NAMES = {
+  spa: "Spa",
+  monza: "Monza",
+  imola: "Imola",
+  misano: "Misano",
+  silverstone: "Silverstone",
+  brands_hatch: "Brands Hatch",
+  mount_panorama: "Bathurst",
+  nurburgring: "Nürburgring",
+  nurburgring_24h: "Nürburgring 24h",
+  zolder: "Zolder",
+  laguna_seca: "Laguna Seca",
+  watkins_glen: "Watkins Glen",
+  kyalami: "Kyalami",
+  donington: "Donington",
+  paul_ricard: "Paul Ricard",
+  valencia: "Valencia",
+  barcelona: "Barcelona",
+  hungaroring: "Hungaroring",
+  suzuka: "Suzuka",
+  zandvoort: "Zandvoort",
+  snetterton: "Snetterton",
+  oulton_park: "Oulton Park",
+  cota: "COTA",
+  indianapolis: "Indianapolis",
+  red_bull_ring: "Red Bull Ring",
+};
+
+function roundNum(value, digits = 1) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  const mult = 10 ** digits;
+  return Math.round(n * mult) / mult;
+}
+
+function formatAccTrackName(trackId) {
+  if (!trackId) return null;
+  const norm = String(trackId).toLowerCase().trim().replace(/[\s-]+/g, "_");
+  const stripped = norm.replace(/_20\d{2}$/, "");
+  if (ACC_TRACK_DISPLAY_NAMES[norm]) return ACC_TRACK_DISPLAY_NAMES[norm];
+  if (ACC_TRACK_DISPLAY_NAMES[stripped]) return ACC_TRACK_DISPLAY_NAMES[stripped];
+  return stripped
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function formatAccCarName(carId) {
+  if (!carId) return null;
+  return String(carId)
+    .trim()
+    .split("_")
+    .filter(Boolean)
+    .map((w) =>
+      /^(bmw|amg|gt3|gt4|gt2|amr|nsx|r8|m4|m6|v8|v12|v10|evo|ii|cup)$/i.test(w)
+        ? w.toUpperCase()
+        : w.charAt(0).toUpperCase() + w.slice(1)
+    )
+    .join(" ");
+}
+
+function accRainToWeatherCode(rain) {
+  const r = Math.round(Number(rain) || 0);
+  if (r <= 0) return 0;
+  if (r <= 2) return 3;
+  if (r <= 4) return 4;
+  return 5;
+}
+
+/**
+ * Build a normalized live telemetry snapshot for Assetto Corsa Competizione (ACC).
+ * ACC native wheel arrays are already in display order: [FL, FR, RL, RR].
+ */
+export function buildLiveAccTelemetrySnapshot(accState, { connected = false, now = Date.now() } = {}) {
+  const p = accState?.lastPacket;
+  if (!p) return null;
+
+  const rain = Math.round(Number(p.rain) || 0);
+  const rain10 = p.rain10 === undefined ? 0 : Math.round(Number(p.rain10) || 0);
+  const grip = intOrDefault(p.grip, -1);
+  const sessionType = intOrDefault(p.session, -1);
+  const flag = Math.round(Number(p.flag) || 0);
+  const isWet = Number(p.rainTyres) > 0;
+
+  const tP = arr4(p.tP).map((v) => roundNum(v, 1));
+  const tCore = arr4(p.tT).map((v) => roundNum(v, 0));
+  const rawSurf = Array.isArray(p.tSurf) && p.tSurf.length >= 4 ? arr4(p.tSurf) : [0, 0, 0, 0];
+  const hasSurf = rawSurf.some((v) => v > 1);
+  const surfaceTempC = hasSurf ? rawSurf.map((v) => roundNum(v, 0)) : null;
+  const brakeTempC = arr4(p.bT).map((v) => roundNum(v, 0));
+
+  // ACC physics tyreWear counts down from 100 (fresh) toward 0 (worn), or reports 0 when unavailable.
+  const rawWear = arr4(p.tW);
+  const hasWear = rawWear.some((v) => v > 0 && v <= 100);
+  const wearPct = hasWear
+    ? rawWear.map((v) => roundNum(Math.max(0, Math.min(100, 100 - v)), 1))
+    : null;
+
+  const fuelLiters = roundNum(Number(p.fuel) || 0, 2);
+  const maxFuelRaw = Number(p.maxFuel);
+  const capacityLiters =
+    Number.isFinite(maxFuelRaw) && maxFuelRaw > 1 ? roundNum(maxFuelRaw, 1) : 120;
+  const fuelEstRaw = Number(p.fuelEstLaps);
+  const fuelXLapRaw = Number(p.fuelXLap);
+  const remainingLaps =
+    Number.isFinite(fuelEstRaw) && fuelEstRaw > 0
+      ? roundNum(fuelEstRaw, 1)
+      : Number.isFinite(fuelXLapRaw) && fuelXLapRaw > 0.05
+        ? roundNum(fuelLiters / fuelXLapRaw, 1)
+        : null;
+
+  const dmg = arr5(p.dmg).map((v) => roundNum(Math.max(0, v), 1));
+  const suspDmg =
+    Array.isArray(p.suspDmg) && p.suspDmg.length >= 4
+      ? arr4(p.suspDmg).map((v) => roundNum(Math.max(0, v), 1))
+      : [0, 0, 0, 0];
+
+  const currentLap = accState.lastEmittedLap >= 0 ? accState.lastEmittedLap + 1 : Math.max(1, Math.round(Number(p.lap) || 0) + 1);
+  const totalLaps = Math.max(0, Math.round(Number(p.numLaps) || 0));
+  const timeLeftMs = Number(p.timeLeft);
+  const lapProgress = Number.isFinite(Number(p.lapDistN))
+    ? roundNum(Math.max(0, Math.min(1, Number(p.lapDistN))), 3)
+    : 0;
+
+  return {
+    schemaVersion: 1,
+    sim: "acc",
+    simLabel: "ACC",
+    packetFormat: null,
+    timestamp: now,
+    connected: Boolean(connected),
+    gamePaused: Boolean(accState.gamePaused),
+    inGarage: Boolean(accState.inGarage),
+    session: {
+      trackName: formatAccTrackName(accState.track || p.track),
+      carName: formatAccCarName(accState.car || p.car),
+      sessionType,
+      sessionLabel: ACC_SESSION_LABELS[sessionType] ?? "Session",
+      currentLap,
+      totalLaps,
+      sessionTimeLeftMs: Number.isFinite(timeLeftMs) && timeLeftMs > 0 ? Math.round(timeLeftMs) : null,
+      lapProgress,
+      safetyCarStatus: 0,
+      safetyCarLabel: "None",
+      flagCode: flag,
+      flagLabel: ACC_FLAG_BADGES[flag] ?? null,
+    },
+    track: {
+      available: true,
+      weatherCode: accRainToWeatherCode(rain),
+      weatherLabel: ACC_RAIN_LABELS[rain] ?? "Dry",
+      gripLabel: grip >= 0 ? ACC_GRIP_LABELS[grip] ?? null : null,
+      rainIn10Label: rain10 > 0 ? ACC_RAIN_LABELS[rain10] ?? null : null,
+      trackTempC: roundNum(Number(p.tTemp) || 0, 1),
+      airTempC: roundNum(Number(p.aTemp) || 0, 1),
+    },
+    tires: {
+      available: true,
+      compoundLabel: isWet ? "Wet" : "Slick",
+      compoundCode: isWet ? "W" : "D",
+      isWet,
+      ageLaps: null,
+      tyreSet: intOrDefault(p.tSet, -1) >= 0 ? intOrDefault(p.tSet, -1) : null,
+      wearAvailable: hasWear,
+      wearPct,
+      surfaceTempC,
+      carcassTempC: tCore,
+      pressurePsi: tP,
+      brakeTempC,
+      damagePct: suspDmg,
+      blisterPct: [0, 0, 0, 0],
+    },
+    fuel: {
+      available: true,
+      unit: "volume",
+      inTankLiters: fuelLiters,
+      capacityLiters,
+      inTankKg: roundNum(fuelLiters * 0.75, 2),
+      capacityKg: roundNum(capacityLiters * 0.75, 1),
+      remainingLaps,
+      fuelPerLapLiters: Number.isFinite(fuelXLapRaw) && fuelXLapRaw > 0 ? roundNum(fuelXLapRaw, 2) : null,
+      raceDeltaLaps: null,
+    },
+    electronics: {
+      tc: intOrDefault(p.tcLvl, -1) >= 0 ? intOrDefault(p.tcLvl, -1) : null,
+      tcCut: intOrDefault(p.tcCut, -1) >= 0 ? intOrDefault(p.tcCut, -1) : null,
+      abs: intOrDefault(p.absLvl, -1) >= 0 ? intOrDefault(p.absLvl, -1) : null,
+      brakeBiasPct: Number(p.bb) > 0 ? roundNum(Number(p.bb) * 100, 1) : null,
+      engineMap: intOrDefault(p.engMap, -1) >= 0 ? intOrDefault(p.engMap, -1) : null,
+    },
+    damage: {
+      available: true,
+      layout: "gt5",
+      front: dmg[0],
+      rear: dmg[1],
+      left: dmg[2],
+      right: dmg[3],
+      center: dmg[4],
+      suspension: suspDmg,
+    },
+  };
 }

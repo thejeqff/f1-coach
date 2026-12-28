@@ -3,11 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Pit Wall Coach Overlay — F1 25</title>
+    <title>Pit Wall Coach Overlay — F1 · ACC · WRC</title>
     <link rel="stylesheet" href="./overlay.css" />
   </head>
   <body>
-    <div id="overlay-shell" class="overlay-shell">
+    <div id="overlay-shell" class="overlay-shell" data-sim="f1">
       <!-- Top Status & Controls Header -->
       <header id="drag-header" class="hud-header">
         <div class="header-top">
@@ -15,7 +15,7 @@
             <span id="status-dot" class="status-dot offline"></span>
             <span id="status-label" class="status-label">OFFLINE</span>
           </div>
-          <span id="session-meta" class="session-meta">Waiting for F1 25</span>
+          <span id="session-meta" class="session-meta">Waiting for F1 · ACC · WRC</span>
         </div>
 
         <div class="controls-bar">
@@ -102,8 +102,8 @@
           <div class="setting-row">
             <span>Units</span>
             <div class="unit-toggle">
-              <button id="unit-imperial" type="button" class="unit-btn active">°F / lbs</button>
-              <button id="unit-metric" type="button" class="unit-btn">°C / kg</button>
+              <button id="unit-imperial" type="button" class="unit-btn active">°F / Imperial</button>
+              <button id="unit-metric" type="button" class="unit-btn">°C / Metric</button>
             </div>
           </div>
 
@@ -121,13 +121,21 @@
         </div>
       </header>
 
+      <!-- ===================== F1 & ACC CIRCUIT MODE ===================== -->
+
       <!-- Track Status Strip -->
-      <section class="hud-card track-strip" aria-label="Track Status">
+      <section id="card-track" class="hud-card track-strip circuit-only" aria-label="Track Status">
         <div class="weather-block">
           <span id="weather-icon" class="weather-icon"></span>
           <div>
-            <div id="weather-label" class="weather-label">Clear</div>
-            <div id="sc-badge" class="sc-badge hidden">VSC</div>
+            <div class="weather-headline">
+              <span id="weather-label" class="weather-label">Clear</span>
+              <span id="grip-badge" class="grip-badge hidden">OPTIMUM</span>
+            </div>
+            <div class="weather-badges">
+              <span id="sc-badge" class="sc-badge hidden">VSC</span>
+              <span id="rain-forecast" class="forecast-badge hidden">10m: Rain</span>
+            </div>
           </div>
         </div>
         <div class="track-temps">
@@ -142,10 +150,10 @@
         </div>
       </section>
 
-      <!-- Tire Status Card -->
-      <section class="hud-card" aria-label="Tire Status">
+      <!-- Tire Status Card (F1 Wear/Surf/Carc + ACC PSI/Core/Brake) -->
+      <section id="card-tires" class="hud-card circuit-only" aria-label="Tire Status">
         <div class="card-title-row">
-          <span class="card-title">TIRES</span>
+          <span id="tires-card-title" class="card-title">TIRES</span>
           <div class="compound-wrap">
             <span id="compound-badge" class="compound-badge">?</span>
             <span id="compound-label" class="compound-label">—</span>
@@ -159,14 +167,14 @@
               <span class="wheel-pos">FL</span>
               <span id="wear-val-0" class="wear-val mono">--%</span>
             </div>
-            <div class="wear-bar-track"><div id="wear-bar-0" class="wear-bar-fill"></div></div>
+            <div id="wear-track-0" class="wear-bar-track"><div id="wear-bar-0" class="wear-bar-fill"></div></div>
             <div class="tyre-temps">
               <div class="tyre-temp-row">
-                <span class="k-label">SURF</span>
+                <span id="row1-label-0" class="k-label">SURF</span>
                 <span id="surf-0" class="t-val mono">--°</span>
               </div>
               <div class="tyre-temp-row">
-                <span class="k-label">CARC</span>
+                <span id="row2-label-0" class="k-label">CARC</span>
                 <span id="carc-0" class="t-val mono">--°</span>
               </div>
             </div>
@@ -178,14 +186,14 @@
               <span class="wheel-pos">FR</span>
               <span id="wear-val-1" class="wear-val mono">--%</span>
             </div>
-            <div class="wear-bar-track"><div id="wear-bar-1" class="wear-bar-fill"></div></div>
+            <div id="wear-track-1" class="wear-bar-track"><div id="wear-bar-1" class="wear-bar-fill"></div></div>
             <div class="tyre-temps">
               <div class="tyre-temp-row">
-                <span class="k-label">SURF</span>
+                <span id="row1-label-1" class="k-label">SURF</span>
                 <span id="surf-1" class="t-val mono">--°</span>
               </div>
               <div class="tyre-temp-row">
-                <span class="k-label">CARC</span>
+                <span id="row2-label-1" class="k-label">CARC</span>
                 <span id="carc-1" class="t-val mono">--°</span>
               </div>
             </div>
@@ -197,14 +205,14 @@
               <span class="wheel-pos">RL</span>
               <span id="wear-val-2" class="wear-val mono">--%</span>
             </div>
-            <div class="wear-bar-track"><div id="wear-bar-2" class="wear-bar-fill"></div></div>
+            <div id="wear-track-2" class="wear-bar-track"><div id="wear-bar-2" class="wear-bar-fill"></div></div>
             <div class="tyre-temps">
               <div class="tyre-temp-row">
-                <span class="k-label">SURF</span>
+                <span id="row1-label-2" class="k-label">SURF</span>
                 <span id="surf-2" class="t-val mono">--°</span>
               </div>
               <div class="tyre-temp-row">
-                <span class="k-label">CARC</span>
+                <span id="row2-label-2" class="k-label">CARC</span>
                 <span id="carc-2" class="t-val mono">--°</span>
               </div>
             </div>
@@ -216,14 +224,14 @@
               <span class="wheel-pos">RR</span>
               <span id="wear-val-3" class="wear-val mono">--%</span>
             </div>
-            <div class="wear-bar-track"><div id="wear-bar-3" class="wear-bar-fill"></div></div>
+            <div id="wear-track-3" class="wear-bar-track"><div id="wear-bar-3" class="wear-bar-fill"></div></div>
             <div class="tyre-temps">
               <div class="tyre-temp-row">
-                <span class="k-label">SURF</span>
+                <span id="row1-label-3" class="k-label">SURF</span>
                 <span id="surf-3" class="t-val mono">--°</span>
               </div>
               <div class="tyre-temp-row">
-                <span class="k-label">CARC</span>
+                <span id="row2-label-3" class="k-label">CARC</span>
                 <span id="carc-3" class="t-val mono">--°</span>
               </div>
             </div>
@@ -232,8 +240,8 @@
         </div>
       </section>
 
-      <!-- Car Status Card (Fuel + Visual Damage Map) -->
-      <section class="hud-card" aria-label="Car Status">
+      <!-- Car Status Card (Fuel + ACC Electronics + Visual Damage Map) -->
+      <section id="card-car" class="hud-card circuit-only" aria-label="Car Status">
         <div class="card-title-row">
           <span class="card-title">CAR STATUS</span>
           <span id="dmg-summary" class="dmg-summary nominal">ALL NOMINAL</span>
@@ -258,7 +266,17 @@
           </div>
         </div>
 
+        <!-- ACC GT3 Electronics Quick Strip (shown only in ACC mode) -->
+        <div id="acc-electronics" class="elec-strip hidden" aria-label="GT3 Electronics">
+          <div class="elec-pill"><span class="k-label">TC</span><span id="elec-tc" class="elec-val mono">-</span></div>
+          <div class="elec-pill"><span class="k-label">TC2</span><span id="elec-tc2" class="elec-val mono">-</span></div>
+          <div class="elec-pill"><span class="k-label">ABS</span><span id="elec-abs" class="elec-val mono">-</span></div>
+          <div class="elec-pill"><span class="k-label">BB</span><span id="elec-bb" class="elec-val mono">--%</span></div>
+          <div class="elec-pill"><span class="k-label">MAP</span><span id="elec-map" class="elec-val mono">-</span></div>
+        </div>
+
         <div class="damage-layout">
+          <!-- F1 Top-Down Body Damage Diagram -->
           <svg
             id="f1-damage-svg"
             class="f1-damage-svg"
@@ -266,54 +284,220 @@
             xmlns="http://www.w3.org/2000/svg"
             aria-label="F1 Car Damage Diagram"
           >
-            <!-- Subtle center guide -->
             <line x1="58" y1="8" x2="58" y2="164" stroke="rgba(255,255,255,0.08)" stroke-width="1" stroke-dasharray="3 3" />
-
-            <!-- Front Wing Left & Right -->
             <path id="dmg-fl-wing" d="M16 20 L57 14 L57 26 L18 31 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
             <path id="dmg-fr-wing" d="M100 20 L59 14 L59 26 L98 31 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
-
-            <!-- Nose cone -->
             <path d="M51 24 L65 24 L63 58 L53 58 Z" fill="#18181b" stroke="#52525b" stroke-width="1.2" />
-
-            <!-- Front Suspension Arms -->
             <line x1="30" y1="45" x2="53" y2="48" stroke="#71717a" stroke-width="2" />
             <line x1="86" y1="45" x2="63" y2="48" stroke="#71717a" stroke-width="2" />
-
-            <!-- Front Wheels (damage markers) -->
             <rect id="dmg-wheel-fl" x="15" y="34" width="16" height="28" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
             <rect id="dmg-wheel-fr" x="85" y="34" width="16" height="28" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
-
-            <!-- Floor Plate -->
             <path id="dmg-floor" d="M35 66 L81 66 L85 128 L31 128 Z" fill="#22c55e" fill-opacity="0.72" stroke="#09090b" stroke-width="1.5" />
-
-            <!-- Left & Right Sidepods -->
             <path id="dmg-sidepod-l" d="M33 68 L48 64 L48 118 L34 114 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
             <path id="dmg-sidepod-r" d="M83 68 L68 64 L68 118 L82 114 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
-
-            <!-- Cockpit & Halo (neutral silhouette) -->
             <rect x="49" y="58" width="18" height="26" rx="8" fill="#09090b" stroke="#71717a" stroke-width="1.2" />
-
-            <!-- Engine cover / Rear spine (neutral carbon silhouette, not a damage marker) -->
             <path d="M50 84 L66 84 L63 132 L53 132 Z" fill="#18181b" stroke="#52525b" stroke-width="1.2" />
-
-            <!-- Rear Suspension Arms -->
             <line x1="30" y1="126" x2="51" y2="124" stroke="#71717a" stroke-width="2" />
             <line x1="86" y1="126" x2="65" y2="124" stroke="#71717a" stroke-width="2" />
-
-            <!-- Rear Wheels (damage markers) -->
             <rect id="dmg-wheel-rl" x="14" y="110" width="18" height="32" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
             <rect id="dmg-wheel-rr" x="84" y="110" width="18" height="32" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
-
-            <!-- Diffuser -->
             <path id="dmg-diffuser" d="M42 134 L74 134 L78 144 L38 144 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
-
-            <!-- Rear Wing -->
             <rect id="dmg-rear-wing" x="28" y="147" width="60" height="12" rx="2.5" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+          </svg>
+
+          <!-- ACC GT3 Top-Down 5-Zone Body + Suspension Damage Diagram -->
+          <svg
+            id="gt-damage-svg"
+            class="f1-damage-svg hidden"
+            viewBox="0 0 116 172"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-label="GT3 Car 5-Zone Damage Diagram"
+          >
+            <line x1="58" y1="8" x2="58" y2="164" stroke="rgba(255,255,255,0.08)" stroke-width="1" stroke-dasharray="3 3" />
+            <!-- Front Splitter & Bumper -->
+            <path id="gt-dmg-front" d="M26 20 Q58 8 90 20 L86 38 L30 38 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.6" />
+            <!-- Left Body / Doors -->
+            <path id="gt-dmg-left" d="M23 42 L38 42 L38 130 L23 130 Q18 86 23 42 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.6" />
+            <!-- Right Body / Doors -->
+            <path id="gt-dmg-right" d="M93 42 L78 42 L78 130 L93 130 Q98 86 93 42 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.6" />
+            <!-- Center / Aero / Roof -->
+            <rect id="gt-dmg-center" x="38" y="40" width="40" height="92" rx="8" fill="#22c55e" fill-opacity="0.78" stroke="#09090b" stroke-width="1.6" />
+            <!-- Windshield & Cabin Glass (neutral dark silhouette) -->
+            <path d="M43 56 L73 56 L70 76 L46 76 Z" fill="#09090b" stroke="#52525b" stroke-width="1.1" />
+            <rect x="46" y="79" width="24" height="28" rx="4" fill="#18181b" stroke="#52525b" stroke-width="1.1" />
+            <path d="M46 110 L70 110 L72 122 L44 122 Z" fill="#09090b" stroke="#52525b" stroke-width="1.1" />
+            <!-- Rear Bumper & Diffuser -->
+            <path id="gt-dmg-rear" d="M28 134 L88 134 L86 150 Q58 158 30 150 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.6" />
+            <!-- GT3 Rear Wing -->
+            <rect x="24" y="152" width="68" height="9" rx="2" fill="#18181b" stroke="#71717a" stroke-width="1.2" />
+            <!-- 4 Wheels / Suspension Corners -->
+            <rect id="gt-dmg-wheel-fl" x="13" y="34" width="12" height="26" rx="3" fill="#22c55e" stroke="#09090b" stroke-width="1.4" />
+            <rect id="gt-dmg-wheel-fr" x="91" y="34" width="12" height="26" rx="3" fill="#22c55e" stroke="#09090b" stroke-width="1.4" />
+            <rect id="gt-dmg-wheel-rl" x="13" y="112" width="12" height="26" rx="3" fill="#22c55e" stroke="#09090b" stroke-width="1.4" />
+            <rect id="gt-dmg-wheel-rr" x="91" y="112" width="12" height="26" rx="3" fill="#22c55e" stroke="#09090b" stroke-width="1.4" />
           </svg>
 
           <div id="damage-list" class="damage-list">
             <div class="damage-empty">No damage reported</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== EA SPORTS WRC RALLY MODE ===================== -->
+
+      <!-- WRC Stage Progress Card -->
+      <section id="card-wrc-stage" class="hud-card wrc-only hidden" aria-label="WRC Stage Progress">
+        <div class="wrc-stage-top">
+          <div>
+            <span class="k-label">STAGE TIME</span>
+            <div id="wrc-stage-clock" class="wrc-clock mono">00:00.0</div>
+          </div>
+          <div class="wrc-dist-wrap">
+            <span class="k-label">REMAINING</span>
+            <div id="wrc-stage-rem" class="wrc-dist mono">-- mi</div>
+          </div>
+        </div>
+        <div class="wrc-progress-track">
+          <div id="wrc-progress-fill" class="wrc-progress-fill"></div>
+        </div>
+        <div class="wrc-stage-foot">
+          <span id="wrc-stage-covered" class="mono">0.00 mi</span>
+          <span id="wrc-stage-pct" class="mono">0%</span>
+        </div>
+      </section>
+
+      <!-- WRC Rally Cockpit & Inputs Card -->
+      <section id="card-wrc-cockpit" class="hud-card wrc-only hidden" aria-label="WRC Rally Cockpit">
+        <div class="card-title-row">
+          <span class="card-title">RALLY TELEMETRY</span>
+          <span id="wrc-gforce" class="wrc-gforce mono">0.0G LAT · 0.0G LON</span>
+        </div>
+
+        <div class="wrc-speed-row">
+          <div class="wrc-gear-box">
+            <span class="k-label">GEAR</span>
+            <span id="wrc-gear" class="wrc-gear mono">N</span>
+          </div>
+          <div class="wrc-speed-box">
+            <span id="wrc-speed-val" class="wrc-speed-val mono">0</span>
+            <span id="wrc-speed-unit" class="k-label">MPH</span>
+          </div>
+          <div class="wrc-rpm-box">
+            <span class="k-label">RPM</span>
+            <span id="wrc-rpm-val" class="wrc-rpm-val mono">0</span>
+          </div>
+        </div>
+
+        <div class="shift-bar-track" aria-label="Shift Lights">
+          <div id="wrc-shift-fill" class="shift-bar-fill"></div>
+        </div>
+
+        <div class="wrc-inputs">
+          <div class="input-row">
+            <span class="k-label">THR</span>
+            <div class="input-bar-track"><div id="wrc-bar-thr" class="input-bar-fill thr"></div></div>
+            <span id="wrc-val-thr" class="input-pct mono">0%</span>
+          </div>
+          <div class="input-row">
+            <span class="k-label">BRK</span>
+            <div class="input-bar-track"><div id="wrc-bar-brk" class="input-bar-fill brk"></div></div>
+            <span id="wrc-val-brk" class="input-pct mono">0%</span>
+          </div>
+          <div class="input-row">
+            <span class="k-label">HBRK</span>
+            <div class="input-bar-track"><div id="wrc-bar-hb" class="input-bar-fill hb"></div></div>
+            <span id="wrc-val-hb" class="input-pct mono">0%</span>
+          </div>
+          <div class="input-row">
+            <span class="k-label">CLT</span>
+            <div class="input-bar-track"><div id="wrc-bar-clt" class="input-bar-fill clt"></div></div>
+            <span id="wrc-val-clt" class="input-pct mono">0%</span>
+          </div>
+          <div class="input-row">
+            <span class="k-label">STR</span>
+            <div class="steer-bar-track">
+              <div class="steer-center-mark"></div>
+              <div id="wrc-steer-knob" class="steer-knob"></div>
+            </div>
+            <span id="wrc-val-str" class="input-pct mono">0%</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- WRC 4-Corner Brakes, Slip & Suspension Card -->
+      <section id="card-wrc-corners" class="hud-card wrc-only hidden" aria-label="WRC Brakes and Suspension">
+        <div class="card-title-row">
+          <span class="card-title">BRAKES · SLIP · SUSP</span>
+          <span class="wrc-honest-note">No tyre temp/wear in WRC UDP</span>
+        </div>
+
+        <div class="tyre-grid">
+          <div class="tyre-cell wrc-corner" data-wrc-wheel="0">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">FL</span>
+              <span id="wrc-slip-0" class="slip-badge ok">GRIP</span>
+            </div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">BRK</span>
+                <span id="wrc-brk-0" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">SUSP</span>
+                <span id="wrc-susp-0" class="susp-val mono">0 mm</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tyre-cell wrc-corner" data-wrc-wheel="1">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">FR</span>
+              <span id="wrc-slip-1" class="slip-badge ok">GRIP</span>
+            </div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">BRK</span>
+                <span id="wrc-brk-1" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">SUSP</span>
+                <span id="wrc-susp-1" class="susp-val mono">0 mm</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tyre-cell wrc-corner" data-wrc-wheel="2">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">RL</span>
+              <span id="wrc-slip-2" class="slip-badge ok">GRIP</span>
+            </div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">BRK</span>
+                <span id="wrc-brk-2" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">SUSP</span>
+                <span id="wrc-susp-2" class="susp-val mono">0 mm</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tyre-cell wrc-corner" data-wrc-wheel="3">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">RR</span>
+              <span id="wrc-slip-3" class="slip-badge ok">GRIP</span>
+            </div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">BRK</span>
+                <span id="wrc-brk-3" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">SUSP</span>
+                <span id="wrc-susp-3" class="susp-val mono">0 mm</span>
+              </div>
+            </div>
           </div>
         </div>
       </section>

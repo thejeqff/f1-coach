@@ -23,9 +23,9 @@ Pit Wall Coach includes a zero-dependency Node.js receiver (`tools/f1-udp-record
    *(Local HTTP + live SSE API runs on `http://127.0.0.1:20778` — customize with `--control-port` or disable with `--no-control`. No Steam or SRT app required, so your Steam Deck stays free.)*
 3. Each completed session (`SEND`, new `SSTA` with a different `sessionUID`, `sessionUID` change, true restart, idle beyond `--pause-grace-ms`, or clicking Stop) saves atomically as `F1YYYY-<epoch>.csv` and uploads automatically. Mid-session pauses and pit garage visits stay inside the same session file (`--pause-grace-ms` defaults to 10 minutes).
 
-### In-Game HUD Overlay (F1 25 — Phase 1)
-The desktop overlay lives in the isolated `overlay/` folder and reads live telemetry straight from the Pit Wall Coach receiver on `http://127.0.0.1:20778` (no second UDP port needed):
-- **Data flow:** `F1 25 (UDP :20777)` → `tools/f1-udp-recorder.mjs` → `Overlay HUD (SSE/HTTP :20778)`
+### In-Game HUD Overlay (F1 25 · ACC · EA Sports WRC — Phase 1 & 2)
+The desktop overlay lives in the isolated `overlay/` folder and reads live telemetry straight from the unified Pit Wall Coach receiver on `http://127.0.0.1:20778` (no second UDP port needed — automatically switches HUD layout across **F1 24/25/26**, **ACC**, and **EA Sports WRC**):
+- **Data flow:** `F1 25 / ACC Bridge / EA WRC (UDP :20777)` → `tools/f1-udp-recorder.mjs` → `Overlay HUD (SSE/HTTP :20778)`
 - **One-time install:**
   ```bash
   cd overlay && npm install
@@ -34,10 +34,13 @@ The desktop overlay lives in the isolated `overlay/` folder and reads live telem
   ```bash
   npm run overlay
   ```
-  *(Tip: You can test without F1 25 open by running `node tools/f1-udp-simulator.mjs --port 20777 --damage` in another terminal.)*
-- **Display mode:** Set **F1 25 → Settings → Video Mode → Display Mode** to **Windowed (Fullscreen) / Borderless** so the transparent always-on-top HUD renders cleanly without any DLL/DirectX injection.
-- **Defaults & panels:** Full left-center alignment at **60% opacity**, Imperial units (`°F` / `lbs`) with a `°C` / `kg` toggle, **Track Status** (weather, track/air temp, SC/VSC), **Tire Status** (wear %, surface temp, carcass temp, compound/age, blistering), **Car Status** (fuel load + estimated laps remaining + top-down SVG damage diagram with color-coded markers), and **Pit Wall Coach toggles** (Start/Stop UDP, Pause/Resume CSV recording while keeping the HUD live, Move, Lock click-through, Reset Left-Center, and Opacity slider).
-- **Global hotkeys** (work while F1 25 is focused):
+  *(Tip: Test any sim without launching a game using `npm run udp:sim -- --damage` for F1 25, `npm run udp:sim:acc -- --damage` for ACC GT3, or `npm run udp:sim:wrc` for EA Sports WRC.)*
+- **Display mode:** Set your sim's **Display Mode** to **Windowed (Fullscreen) / Borderless** so the transparent always-on-top HUD renders cleanly without any DLL/DirectX injection.
+- **Defaults & adaptive sim panels:** Full left-center alignment at **60% opacity** and 2x size (`560×940`), Imperial units (`°F` / `lbs` / `gal` / `mph` / `mi`) with a Metric toggle (`°C` / `kg` / `L` / `km/h` / `km`), plus **Pit Wall Coach toggles** (Start/Stop UDP, Pause/Resume CSV recording while keeping the HUD live, Move, Lock click-through, Reset Left-Center, and Opacity slider):
+  - **EA Sports F1 24/25/26:** Track Status (weather, track/air temp, SC/VSC), Tire Status (wear % with smooth green → red gradient, surface/carcass temp, compound/age, blistering), and Car Status (fuel load + estimated laps remaining + top-down F1 SVG body-only damage diagram).
+  - **Assetto Corsa Competizione (ACC):** Track Status (rain, Track Grip pill, 10-min rain forecast, flags, track/air temp), GT3 Tires & Brakes (hot **PSI** color-coded to 26.0–27.0 dry / 29.5–30.5 wet target windows, core temp, brake temp, wear bar), Fuel (`gal`/`L` + laps est. + burn rate), GT3 Electronics strip (`TC`, `TC2`, `ABS`, `BB%`, `MAP`), and top-down **GT3 5-Zone Body + Suspension SVG** damage diagram.
+  - **EA Sports WRC:** Stage Progress (stage name/clock, remaining distance, progress bar), Rally Cockpit (Speed, Gear, RPM shift-lights, live Throttle / Brake / Handbrake / Clutch / Steering bars, G-forces), and 4-Corner Brakes / Wheel Slip (`LOCK` / `SPIN` / `GRIP`) / Suspension travel — honestly noting that EA Sports WRC UDP does not emit tyre temps, wear, fuel, or damage.
+- **Global hotkeys** (work while your sim is focused):
   - `Ctrl+Shift+O` — Show / Hide overlay
   - `Ctrl+Shift+L` — Lock / Unlock mouse click-through
   - `Ctrl+Shift+M` — Toggle Move Mode

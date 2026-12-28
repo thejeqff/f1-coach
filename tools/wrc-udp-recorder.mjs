@@ -230,6 +230,361 @@ function fmt(n, digits = 4) {
   return Number.isFinite(n) ? n.toFixed(digits) : "0";
 }
 
+function roundNum(value, digits = 1) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  const mult = 10 ** digits;
+  return Math.round(n * mult) / mult;
+}
+
+function clamp(v, lo, hi) {
+  if (!Number.isFinite(v)) return lo;
+  return Math.max(lo, Math.min(hi, v));
+}
+
+const WRC_STAGE_HINTS = [
+  { length_m: 16895, stage: "Col de Turini" },
+  { length_m: 18442, stage: "La Bollene-Vesubie" },
+  { length_m: 9850, stage: "Les Boreons" },
+  { length_m: 10912, stage: "Umea" },
+  { length_m: 14198, stage: "Vargasen" },
+  { length_m: 11260, stage: "Ouninpohja (Short)" },
+  { length_m: 16244, stage: "Laukaa" },
+  { length_m: 19402, stage: "Fafe" },
+  { length_m: 11420, stage: "El Condor" },
+  { length_m: 14820, stage: "Soysambu" },
+  { length_m: 12180, stage: "Lousada / Baltar" },
+];
+
+export function matchWrcStageName(stageLengthM) {
+  if (!Number.isFinite(stageLengthM) || stageLengthM <= 500) return null;
+  let best = null;
+  let bestDiff = 25;
+  for (const h of WRC_STAGE_HINTS) {
+    const diff = Math.abs(h.length_m - stageLengthM);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = h.stage;
+    }
+  }
+  return best;
+}
+
+/**
+ * Fast heuristic check whether a UDP datagram is an EA Sports WRC binary `wrc` packet
+ * (while rejecting ACC JSON and EA Sports F1 23/24/25/26 headers).
+ */
+export function isWrcUdpPacket(buf) {
+  if (!buf || buf.length < WRC_PACKET_MIN_BYTES) return false;
+  // Reject JSON (ACC bridge packets start with '{')
+  if (buf[0] === 0x7b) return false;
+
+  const view =
+    buf instanceof DataView
+      ? buf
+      : new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+
+  // Reject valid EA Sports F1 headers (packetFormat 2020..2039 + matching gameYear + packetId <= 15)
+  const maybeF1Format = view.getUint16(0, true);
+  const maybeF1Year = view.getUint8(2);
+  const maybeF1PacketId = view.getUint8(6);
+  if (
+    maybeF1Format >= 2020 &&
+    maybeF1Format <= 2039 &&
+    maybeF1Year === maybeF1Format % 100 &&
+    maybeF1PacketId <= 15
+  ) {
+    return false;
+  }
+
+  try {
+    const p = decodeWrcPacket(view);
+    if (!Number.isFinite(p.game_total_time) || p.game_total_time < 0) return false;
+    if (!Number.isFinite(p.game_delta_time) || p.game_delta_time < 0 || p.game_delta_time > 2) return false;
+    if (!Number.isFinite(p.stage_length) || p.stage_length < 0 || p.stage_length > 500000) return false;
+    if (!Number.isFinite(p.vehicle_throttle) || p.vehicle_throttle < -0.05 || p.vehicle_throttle > 1.05) return false;
+    if (!Number.isFinite(p.vehicle_brake) || p.vehicle_brake < -0.05 || p.vehicle_brake > 1.05) return false;
+    if (!Number.isFinite(p.vehicle_handbrake) || p.vehicle_handbrake < -0.05 || p.vehicle_handbrake > 1.05) return false;
+    if (!Number.isFinite(p.vehicle_engine_rpm_max) || p.vehicle_engine_rpm_max < 0 || p.vehicle_engine_rpm_max > 30000) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatWrcCsvRow(p) {
+  return [
+    p.packet_uid,
+    fmt(p.game_total_time, 3),
+    fmt(p.stage_current_time, 3),
+    fmt(p.stage_current_distance, 2),
+    fmt(p.stage_length, 2),
+    fmt(p.vehicle_speed, 3),
+    fmt(p.vehicle_transmission_speed, 3),
+    p.vehicle_gear_index,
+    p.vehicle_gear_maximum,
+    fmt(p.vehicle_engine_rpm_current, 1),
+    fmt(p.vehicle_engine_rpm_max, 1),
+    fmt(p.vehicle_throttle, 4),
+    fmt(p.vehicle_brake, 4),
+    fmt(p.vehicle_clutch, 4),
+    fmt(p.vehicle_steering, 4),
+    fmt(p.vehicle_handbrake, 4),
+    fmt(p.vehicle_position_x, 3),
+    fmt(p.vehicle_position_y, 3),
+    fmt(p.vehicle_position_z, 3),
+    fmt(p.vehicle_velocity_x, 3),
+    fmt(p.vehicle_velocity_y, 3),
+    fmt(p.vehicle_velocity_z, 3),
+    fmt(p.vehicle_acceleration_x, 3),
+    fmt(p.vehicle_acceleration_y, 3),
+    fmt(p.vehicle_acceleration_z, 3),
+    fmt(p.vehicle_left_direction_x, 4),
+    fmt(p.vehicle_left_direction_y, 4),
+    fmt(p.vehicle_left_direction_z, 4),
+    fmt(p.vehicle_forward_direction_x, 4),
+    fmt(p.vehicle_forward_direction_y, 4),
+    fmt(p.vehicle_forward_direction_z, 4),
+    fmt(p.vehicle_up_direction_x, 4),
+    fmt(p.vehicle_up_direction_y, 4),
+    fmt(p.vehicle_up_direction_z, 4),
+    fmt(p.vehicle_hub_position_bl, 4),
+    fmt(p.vehicle_hub_position_br, 4),
+    fmt(p.vehicle_hub_position_fl, 4),
+    fmt(p.vehicle_hub_position_fr, 4),
+    fmt(p.vehicle_cp_forward_speed_bl, 3),
+    fmt(p.vehicle_cp_forward_speed_br, 3),
+    fmt(p.vehicle_cp_forward_speed_fl, 3),
+    fmt(p.vehicle_cp_forward_speed_fr, 3),
+    fmt(p.vehicle_brake_temperature_bl, 1),
+    fmt(p.vehicle_brake_temperature_br, 1),
+    fmt(p.vehicle_brake_temperature_fl, 1),
+    fmt(p.vehicle_brake_temperature_fr, 1),
+  ].join(",");
+}
+
+/**
+ * Stateful EA Sports WRC stage tracker for CSV recording and live overlay HUD snapshots.
+ */
+export class WrcSessionState {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.lastPacket = null;
+    this.lastDist = 0;
+    this.stageLength = 0;
+    this.stageLabel = null;
+    this.lastFrameCount = "";
+    this.gamePaused = false;
+  }
+
+  ingestPacket(p) {
+    if (!p || typeof p !== "object") {
+      return {
+        row: null,
+        stageRestarted: false,
+        stageFinished: false,
+        shouldStart: false,
+        stageLength: this.stageLength,
+        stageLabel: this.stageLabel,
+      };
+    }
+
+    this.lastPacket = p;
+    if (Number.isFinite(p.stage_length) && p.stage_length > 100) {
+      this.stageLength = p.stage_length;
+      this.stageLabel =
+        matchWrcStageName(p.stage_length) ||
+        `Stage ${(p.stage_length / 1000).toFixed(1)} km`;
+    }
+
+    if (p.game_delta_time <= 0) {
+      this.gamePaused = true;
+      return {
+        row: null,
+        stageRestarted: false,
+        stageFinished: false,
+        shouldStart: false,
+        stageLength: this.stageLength,
+        stageLabel: this.stageLabel,
+      };
+    }
+    this.gamePaused = false;
+
+    if (p.game_frame_count && p.game_frame_count !== "0") {
+      if (p.game_frame_count === this.lastFrameCount) {
+        return {
+          row: null,
+          stageRestarted: false,
+          stageFinished: false,
+          shouldStart: false,
+          stageLength: this.stageLength,
+          stageLabel: this.stageLabel,
+        };
+      }
+      this.lastFrameCount = p.game_frame_count;
+    }
+
+    const stageRestarted = this.lastDist > 200 && p.stage_current_distance < 50;
+    const shouldStart =
+      p.stage_length > 100 &&
+      p.stage_current_time >= 0 &&
+      p.stage_current_distance >= 0 &&
+      (p.vehicle_speed > 0.5 || p.stage_current_time > 0.05);
+
+    this.lastDist = p.stage_current_distance;
+    const stageFinished =
+      this.stageLength > 100 &&
+      p.stage_current_distance >= this.stageLength - 5 &&
+      p.vehicle_speed < 1.0;
+
+    return {
+      row: formatWrcCsvRow(p),
+      stageRestarted,
+      stageFinished,
+      shouldStart,
+      stageLength: this.stageLength,
+      stageLabel: this.stageLabel,
+    };
+  }
+}
+
+function formatWrcGear(gearIdx, neutralIdx, reverseIdx) {
+  if (reverseIdx !== neutralIdx && gearIdx === reverseIdx) return "R";
+  if (gearIdx === neutralIdx) return "N";
+  if (gearIdx === 10 || gearIdx === 255) return "R";
+  if (gearIdx === 0) return "N";
+  return String(gearIdx);
+}
+
+/**
+ * Build an honest, normalized live telemetry snapshot for EA Sports WRC.
+ * Wheel arrays are remapped from WRC [BL, BR, FL, FR] to display [FL, FR, RL, RR].
+ * Channels absent from EA Sports WRC UDP (tyre temps/wear, weather, fuel, damage)
+ * are explicitly flagged `available: false` and never fabricated.
+ */
+export function buildLiveWrcTelemetrySnapshot(wrcState, { connected = false, now = Date.now() } = {}) {
+  const p = wrcState?.lastPacket;
+  if (!p) return null;
+
+  const stageLen = Number.isFinite(p.stage_length) && p.stage_length > 0 ? p.stage_length : 0;
+  const stageDist = Math.max(0, Number.isFinite(p.stage_current_distance) ? p.stage_current_distance : 0);
+  const stageProgress = stageLen > 0 ? roundNum(clamp(stageDist / stageLen, 0, 1), 3) : 0;
+  const stageName =
+    wrcState.stageLabel ||
+    matchWrcStageName(stageLen) ||
+    (stageLen > 100 ? `Stage ${(stageLen / 1000).toFixed(1)} km` : "Rally Stage");
+
+  const speedMs = Math.abs(Number(p.vehicle_speed) || 0);
+  const speedKph = roundNum(speedMs * 3.6, 1);
+
+  // Project world acceleration onto vehicle local axes (forward & left) for G-forces
+  const ax = Number(p.vehicle_acceleration_x) || 0;
+  const ay = Number(p.vehicle_acceleration_y) || 0;
+  const az = Number(p.vehicle_acceleration_z) || 0;
+  const lx = Number(p.vehicle_left_direction_x) || 0;
+  const ly = Number(p.vehicle_left_direction_y) || 0;
+  const lz = Number(p.vehicle_left_direction_z) || 0;
+  const fx = Number(p.vehicle_forward_direction_x) || 0;
+  const fy = Number(p.vehicle_forward_direction_y) || 0;
+  const fz = Number(p.vehicle_forward_direction_z) || 0;
+  const gLat = roundNum((ax * lx + ay * ly + az * lz) / 9.80665, 2);
+  const gLon = roundNum((ax * fx + ay * fy + az * fz) / 9.80665, 2);
+
+  // Remap WRC [BL, BR, FL, FR] -> display [FL, FR, RL, RR]
+  const brakeTempC = [
+    roundNum(p.vehicle_brake_temperature_fl, 0),
+    roundNum(p.vehicle_brake_temperature_fr, 0),
+    roundNum(p.vehicle_brake_temperature_bl, 0),
+    roundNum(p.vehicle_brake_temperature_br, 0),
+  ];
+
+  const wheelSlipKph = [
+    roundNum(((Number(p.vehicle_cp_forward_speed_fl) || 0) - speedMs) * 3.6, 1),
+    roundNum(((Number(p.vehicle_cp_forward_speed_fr) || 0) - speedMs) * 3.6, 1),
+    roundNum(((Number(p.vehicle_cp_forward_speed_bl) || 0) - speedMs) * 3.6, 1),
+    roundNum(((Number(p.vehicle_cp_forward_speed_br) || 0) - speedMs) * 3.6, 1),
+  ];
+
+  const hubPosMm = [
+    roundNum((Number(p.vehicle_hub_position_fl) || 0) * 1000, 1),
+    roundNum((Number(p.vehicle_hub_position_fr) || 0) * 1000, 1),
+    roundNum((Number(p.vehicle_hub_position_bl) || 0) * 1000, 1),
+    roundNum((Number(p.vehicle_hub_position_br) || 0) * 1000, 1),
+  ];
+
+  const rpm = Math.max(0, Math.round(Number(p.vehicle_engine_rpm_current) || 0));
+  const rpmMax = Math.max(0, Math.round(Number(p.vehicle_engine_rpm_max) || 0));
+  const shiftLightFraction = p.shiftlights_rpm_valid
+    ? roundNum(clamp(Number(p.shiftlights_fraction) || 0, 0, 1), 3)
+    : rpmMax > 0
+      ? roundNum(clamp(rpm / rpmMax, 0, 1), 3)
+      : 0;
+
+  return {
+    schemaVersion: 1,
+    sim: "ea_wrc",
+    simLabel: "EA WRC",
+    packetFormat: null,
+    timestamp: now,
+    connected: Boolean(connected),
+    gamePaused: Boolean(wrcState.gamePaused),
+    inGarage: false,
+    session: {
+      trackName: stageName,
+      sessionLabel: "Rally Stage",
+      currentLap: 1,
+      totalLaps: 1,
+      lapProgress: stageProgress,
+      stageCurrentTimeS: roundNum(Math.max(0, Number(p.stage_current_time) || 0), 1),
+      stageCurrentDistM: roundNum(stageDist, 1),
+      stageLengthM: roundNum(stageLen, 1),
+      stageProgress,
+      safetyCarStatus: 0,
+      safetyCarLabel: "None",
+    },
+    track: {
+      available: false,
+    },
+    tires: {
+      available: false,
+      note: "EA Sports WRC UDP does not emit tyre temps, pressures, or wear",
+    },
+    fuel: {
+      available: false,
+    },
+    damage: {
+      available: false,
+    },
+    wrc: {
+      speedKph,
+      gear: formatWrcGear(
+        p.vehicle_gear_index,
+        p.vehicle_gear_index_neutral,
+        p.vehicle_gear_index_reverse
+      ),
+      gearMax: p.vehicle_gear_maximum || 5,
+      rpm,
+      rpmMax,
+      shiftLightFraction,
+      throttlePct: roundNum(clamp(Number(p.vehicle_throttle) || 0, 0, 1) * 100, 1),
+      brakePct: roundNum(clamp(Number(p.vehicle_brake) || 0, 0, 1) * 100, 1),
+      clutchPct: roundNum(clamp(Number(p.vehicle_clutch) || 0, 0, 1) * 100, 1),
+      handbrakePct: roundNum(clamp(Number(p.vehicle_handbrake) || 0, 0, 1) * 100, 1),
+      steering: roundNum(clamp(Number(p.vehicle_steering) || 0, -1, 1), 3),
+      brakeTempC,
+      wheelSlipKph,
+      hubPosMm,
+      gLat,
+      gLon,
+    },
+  };
+}
+
 function parseArgs(argv) {
   const opts = {
     out: process.cwd(),

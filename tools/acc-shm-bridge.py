@@ -363,6 +363,20 @@ def build_pause_keepalive_packet(
     return pkt
 
 
+def _tyre_surface_temps(p: SPageFilePhysics) -> list[float]:
+    """Compute per-wheel surface temps from I/M/O averages when populated, falling back to tyreTemp."""
+    out: list[float] = []
+    for i in range(4):
+        ti = float(p.tyreTempI[i])
+        tm = float(p.tyreTempM[i])
+        to = float(p.tyreTempO[i])
+        if ti > 0.5 or tm > 0.5 or to > 0.5:
+            out.append(round((ti + tm + to) / 3.0, 1))
+        else:
+            out.append(round(float(p.tyreTemp[i]), 1))
+    return out
+
+
 def build_packet(
     p: SPageFilePhysics, g: SPageFileGraphic, s: SPageFileStatic
 ) -> Dict[str, Any]:
@@ -388,6 +402,8 @@ def build_packet(
         "aidClt": int(s.aidAutoClutch),
         "aidBlip": int(s.aidAutoBlip),
         "lap": int(g.completedLaps),
+        "numLaps": int(g.numberOfLaps),
+        "timeLeft": round(float(g.sessionTimeLeft), 1),
         "lapDistN": round(float(g.normalizedCarPosition), 5),
         "distTraveled": round(float(g.distanceTraveled), 2),
         "lapMs": int(g.iCurrentTime),
@@ -406,6 +422,8 @@ def build_packet(
         "tTemp": round(float(p.roadTemp), 1),
         "aTemp": round(float(p.airTemp), 1),
         "rain": int(g.rainIntensity),
+        "rain10": int(g.rainIntensityIn10min),
+        "rain30": int(g.rainIntensityIn30min),
         "rainTyres": int(g.rainTyres),
         "grip": int(g.trackGripStatus),
         "thr": round(float(p.gas), 4),
@@ -429,15 +447,20 @@ def build_packet(
         "rPad": int(p.rearBrakeCompound),
         "tSet": int(g.currentTyreSet),
         "fuel": round(float(p.fuel), 3),
+        "maxFuel": round(float(s.maxFuel), 1),
+        "fuelEstLaps": round(float(g.fuelEstimatedLaps), 2),
+        "fuelXLap": round(float(g.fuelXLap), 2),
         "kerb": round(float(p.kerbVibration), 3),
         "turbo": round(float(p.turboBoost), 3),
         "wTemp": round(float(p.waterTemp), 1),
         "autoSh": int(p.autoShifterOn),
         "tP": _round_list(p.wheelsPressure, 2),
         "tT": _round_list(p.tyreCoreTemperature, 1),
+        "tSurf": _tyre_surface_temps(p),
         "tW": _round_list(p.tyreWear, 2),
         "bT": _round_list(p.brakeTemp, 1),
         "susp": _round_list(p.suspensionTravel, 4),
+        "suspDmg": _round_list(p.suspensionDamage, 1),
         "slip": _round_list(p.slipRatio, 4),
         "slipA": _round_list(p.slipAngle, 4),
         "dmg": _round_list(p.carDamage, 1),

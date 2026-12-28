@@ -1,11 +1,21 @@
 import {
   DAMAGE_COLORS,
+  classifyAccDamage,
+  classifyAccPressure,
+  classifyAccTyreTemp,
+  classifyBrakeTemp,
   classifyDamage,
   classifyTyreTemp,
   classifyWear,
+  formatCountdownMs,
+  formatDistance,
   formatFuelLaps,
   formatFuelMass,
+  formatFuelVolume,
+  formatSpeed,
+  formatStageClock,
   formatTemp,
+  getActiveAccDamageItems,
   getActiveDamageItems,
   getCompoundColor,
   getWearColor,
@@ -37,6 +47,7 @@ let overlayState = {
 let settingsOpen = false;
 let controlStatus = null;
 let liveTelemetry = null;
+let currentRenderedSim = "f1";
 let eventSource = null;
 let reconnectTimer = null;
 let actionBusy = false;
@@ -124,6 +135,31 @@ function syncWindowHeight() {
   });
 }
 
+function applySimLayout(sim) {
+  const normalized = sim === "acc" || sim === "ea_wrc" ? sim : "f1";
+  const isWrc = normalized === "ea_wrc";
+  const isAcc = normalized === "acc";
+
+  const shell = el("overlay-shell");
+  if (shell) shell.dataset.sim = normalized;
+
+  for (const node of document.querySelectorAll(".circuit-only")) {
+    node.classList.toggle("hidden", isWrc);
+  }
+  for (const node of document.querySelectorAll(".wrc-only")) {
+    node.classList.toggle("hidden", !isWrc);
+  }
+
+  el("f1-damage-svg")?.classList.toggle("hidden", isAcc);
+  el("gt-damage-svg")?.classList.toggle("hidden", !isAcc);
+  el("acc-electronics")?.classList.toggle("hidden", !isAcc);
+
+  if (normalized !== currentRenderedSim) {
+    currentRenderedSim = normalized;
+    syncWindowHeight();
+  }
+}
+
 function applyUiConfig() {
   const { opacity, units, locked } = overlayState.config;
   const pct = Math.round(opacity * 100);
@@ -169,6 +205,7 @@ function renderStatusAndControls() {
   const isListening = Boolean(controlStatus?.listening);
   const isManualPaused = Boolean(controlStatus?.manualPaused);
   const isRecording = Boolean(controlStatus?.recording);
+  const sim = liveTelemetry?.sim || "f1";
 
   dot.className = "status-dot";
   if (!controlStatus) {
@@ -184,7 +221,13 @@ function renderStatusAndControls() {
     label.textContent = "REC PAUSED";
   } else if (liveTelemetry?.connected) {
     dot.classList.add("live");
-    label.textContent = `LIVE F1 ${(liveTelemetry.packetFormat || 2025) % 100}`;
+    if (sim === "acc") {
+      label.textContent = "LIVE ACC";
+    } else if (sim === "ea_wrc") {
+      label.textContent = "LIVE WRC";
+    } else {
+      label.textContent = `LIVE F1 ${(liveTelemetry.packetFormat || 2025) % 100}`;
+    }
   } else if (isRecording) {
     dot.classList.add("paused");
     label.textContent = "WAITING";
@@ -196,15 +239,27 @@ function renderStatusAndControls() {
   if (controlStatus && isListening && liveTelemetry?.session) {
     const s = liveTelemetry.session;
     const track = s.trackName || controlStatus.track || "Waiting";
-    const lapText =
-      s.currentLap > 0
-        ? s.totalLaps > 1
-          ? `L${s.currentLap}/${s.totalLaps}`
-          : `L${s.currentLap}`
-        : "";
-    meta.textContent = lapText ? `${track} · ${lapText}` : track;
+    if (sim === "ea_wrc") {
+      meta.textContent = track;
+    } else if (sim === "acc") {
+      const parts = [track];
+      if (s.currentLap > 0) {
+        parts.push(s.totalLaps > 1 ? `L${s.currentLap}/${s.totalLaps}` : `L${s.currentLap}`);
+      }
+      const clock = formatCountdownMs(s.sessionTimeLeftMs);
+      if (clock) parts.push(clock);
+      meta.textContent = parts.join(" · ");
+    } else {
+      const lapText =
+        s.currentLap > 0
+          ? s.totalLaps > 1
+            ? `L${s.currentLap}/${s.totalLaps}`
+            : `L${s.currentLap}`
+          : "";
+      meta.textContent = lapText ? `${track} · ${lapText}` : track;
+    }
   } else if (controlStatus && isListening && !liveTelemetry?.session) {
-    meta.textContent = "Waiting for F1 25 UDP";
+    meta.textContent = "Waiting for F1 · ACC · WRC";
   }
 
   btnUdp.disabled = actionBusy || !controlStatus;
@@ -218,11 +273,29 @@ function renderStatusAndControls() {
   labelPause.textContent = isManualPaused ? "Resume" : "Pause";
 }
 
-function renderTelemetry() {
-  const units = overlayState.config.units;
-  const d = liveTelemetry;
+function renderDamageChips(items) {
+  const summaryEl = el("dmg-summary");
+  const listEl = el("damage-list");
 
-  // Track status
+  if (items.length === 0) {
+    summaryEl.textContent = "ALL NOMINAL";
+    summaryEl.className = "dmg-summary nominal";
+    listEl.innerHTML = `<div class="damage-empty">No damage reported</div>`;
+  } else {
+    const worst = items[0].level;
+    summaryEl.textContent = `${items.length} ISSUE${items.length > 1 ? "S" : ""}`;
+    summaryEl.className = `dmg-summary ${worst}`;
+    listEl.innerHTML = items
+      .slice(0, 6)
+      .map(
+        (item) =>
+          `<div class="damage-chip ${item.level}"><span>${item.label}</span><span class="mono">${item.valueText}</span></div>`
+      )
+      .join("");
+  }
+}
+
+function renderWeatherStrip(d, units, { showGrip = false } = {}) {
   const weatherCode = d?.track?.weatherCode ?? 0;
   const weatherEl = el("weather-icon");
   weatherEl.classList.remove("rain", "cloud");
@@ -239,16 +312,43 @@ function renderTelemetry() {
   el("track-temp").textContent = d ? formatTemp(d.track.trackTempC, units) : units === "metric" ? "--°C" : "--°F";
   el("air-temp").textContent = d ? formatTemp(d.track.airTempC, units) : units === "metric" ? "--°C" : "--°F";
 
+  const gripEl = el("grip-badge");
+  const gripLabel = showGrip ? d?.track?.gripLabel : null;
+  if (gripLabel) {
+    gripEl.textContent = gripLabel.toUpperCase();
+    gripEl.classList.toggle("wet", /damp|wet|flood/i.test(gripLabel));
+    gripEl.classList.remove("hidden");
+  } else {
+    gripEl.classList.add("hidden");
+  }
+
+  const forecastEl = el("rain-forecast");
+  const rain10 = showGrip ? d?.track?.rainIn10Label : null;
+  if (rain10) {
+    forecastEl.textContent = `10m: ${rain10}`;
+    forecastEl.classList.remove("hidden");
+  } else {
+    forecastEl.classList.add("hidden");
+  }
+
   const scBadge = el("sc-badge");
   const scStatus = d?.session?.safetyCarStatus ?? 0;
+  const flagLabel = showGrip ? d?.session?.flagLabel : null;
   if (scStatus > 0) {
     scBadge.textContent = d.session.safetyCarLabel.toUpperCase();
+    scBadge.classList.remove("hidden");
+  } else if (flagLabel) {
+    scBadge.textContent = flagLabel;
     scBadge.classList.remove("hidden");
   } else {
     scBadge.classList.add("hidden");
   }
+}
 
-  // Tires
+function renderF1Telemetry(d, units) {
+  renderWeatherStrip(d, units, { showGrip: false });
+
+  el("tires-card-title").textContent = "TIRES";
   const compCode = d?.tires?.compoundCode ?? "?";
   const compColor = getCompoundColor(compCode);
   const compBadge = el("compound-badge");
@@ -259,7 +359,12 @@ function renderTelemetry() {
   el("tyre-age").textContent = `L${d?.tires?.ageLaps ?? 0}`;
 
   const isWet = Boolean(d?.tires?.isWet);
+  const tempPlaceholder = units === "metric" ? "--°C" : "--°F";
   for (let i = 0; i < 4; i++) {
+    el(`row1-label-${i}`).textContent = "SURF";
+    el(`row2-label-${i}`).textContent = "CARC";
+    el(`wear-track-${i}`).classList.remove("hidden");
+
     const wear = d?.tires?.wearPct?.[i];
     const wearValEl = el(`wear-val-${i}`);
     const wearBarEl = el(`wear-bar-${i}`);
@@ -283,7 +388,6 @@ function renderTelemetry() {
     const surfEl = el(`surf-${i}`);
     const carcEl = el(`carc-${i}`);
 
-    const tempPlaceholder = units === "metric" ? "--°C" : "--°F";
     surfEl.textContent = surfC !== undefined ? formatTemp(surfC, units) : tempPlaceholder;
     surfEl.className = `t-val mono ${classifyTyreTemp(surfC, { isWet, kind: "surface" })}`;
 
@@ -300,7 +404,7 @@ function renderTelemetry() {
     }
   }
 
-  // Fuel
+  // Fuel (mass)
   const inTank = d?.fuel?.inTankKg;
   const capacity = d?.fuel?.capacityKg || 110;
   el("fuel-mass").textContent = d ? formatFuelMass(inTank, units) : units === "metric" ? "-- kg" : "-- lbs";
@@ -318,7 +422,7 @@ function renderTelemetry() {
     deltaEl.classList.add("hidden");
   }
 
-  // Car Body Damage SVG markers (excludes engine/PU/gearbox)
+  // F1 Car Body Damage SVG markers (excludes engine/PU/gearbox)
   const dmg = d?.damage;
   const setPart = (id, pctVal, fault = false) => {
     const node = el(id);
@@ -339,25 +443,204 @@ function renderTelemetry() {
   setPart("dmg-wheel-rl", Math.max(dmg?.tyres?.[2] ?? 0, dmg?.brakes?.[2] ?? 0));
   setPart("dmg-wheel-rr", Math.max(dmg?.tyres?.[3] ?? 0, dmg?.brakes?.[3] ?? 0));
 
-  const items = getActiveDamageItems(dmg);
-  const summaryEl = el("dmg-summary");
-  const listEl = el("damage-list");
+  renderDamageChips(getActiveDamageItems(dmg));
+}
 
-  if (items.length === 0) {
-    summaryEl.textContent = "ALL NOMINAL";
-    summaryEl.className = "dmg-summary nominal";
-    listEl.innerHTML = `<div class="damage-empty">No damage reported</div>`;
+function renderAccTelemetry(d, units) {
+  renderWeatherStrip(d, units, { showGrip: true });
+
+  el("tires-card-title").textContent = "GT3 TIRES · PSI";
+  const compCode = d?.tires?.compoundCode ?? "D";
+  const compColor = getCompoundColor(compCode);
+  const compBadge = el("compound-badge");
+  compBadge.textContent = compCode;
+  compBadge.style.borderColor = compColor;
+  compBadge.style.color = compColor;
+  el("compound-label").textContent = d?.tires?.compoundLabel ?? "Slick";
+  el("tyre-age").textContent =
+    d?.tires?.tyreSet !== null && d?.tires?.tyreSet !== undefined ? `SET ${d.tires.tyreSet}` : "GT3";
+
+  const isWet = Boolean(d?.tires?.isWet);
+  const tempPlaceholder = units === "metric" ? "--°C" : "--°F";
+  const psiBorderColors = {
+    cold: "#38bdf866",
+    optimal: "#22c55e66",
+    warm: "#eab30866",
+    hot: "#ef444466",
+    muted: "rgba(255, 255, 255, 0.12)",
+  };
+
+  for (let i = 0; i < 4; i++) {
+    el(`row1-label-${i}`).textContent = "CORE";
+    el(`row2-label-${i}`).textContent = "BRK";
+    el(`blister-${i}`).classList.add("hidden");
+
+    const psi = d?.tires?.pressurePsi?.[i];
+    const psiClass = classifyAccPressure(psi, { isWet });
+    const wearValEl = el(`wear-val-${i}`);
+    wearValEl.textContent = psi && psi > 5 ? `${Number(psi).toFixed(1)} PSI` : "-- PSI";
+    wearValEl.className = `wear-val mono psi-${psiClass}`;
+    wearValEl.style.color = "";
+
+    const wearTrack = el(`wear-track-${i}`);
+    const wearBarEl = el(`wear-bar-${i}`);
+    const hasWear = Boolean(d?.tires?.wearAvailable && d?.tires?.wearPct);
+    wearTrack.classList.toggle("hidden", !hasWear);
+    if (hasWear) {
+      const wear = d.tires.wearPct[i];
+      const wearColor = getWearColor(wear);
+      wearBarEl.style.width = `${Math.max(0, Math.min(100, 100 - wear))}%`;
+      wearBarEl.style.backgroundColor = wearColor;
+    }
+
+    const tyreCellEl = document.querySelector(`.tyre-cell[data-wheel="${i}"]`);
+    if (tyreCellEl) {
+      tyreCellEl.style.borderColor = psiBorderColors[psiClass] || psiBorderColors.muted;
+    }
+
+    const coreC = d?.tires?.carcassTempC?.[i];
+    const brkC = d?.tires?.brakeTempC?.[i];
+    const surfEl = el(`surf-${i}`);
+    const carcEl = el(`carc-${i}`);
+
+    surfEl.textContent = coreC !== undefined ? formatTemp(coreC, units) : tempPlaceholder;
+    surfEl.className = `t-val mono ${classifyAccTyreTemp(coreC, { isWet })}`;
+
+    carcEl.textContent = brkC !== undefined ? formatTemp(brkC, units) : tempPlaceholder;
+    carcEl.className = `t-val mono ${classifyBrakeTemp(brkC, { sim: "acc" })}`;
+  }
+
+  // Fuel (volume in L / gal)
+  const inTankL = d?.fuel?.inTankLiters;
+  const capL = d?.fuel?.capacityLiters || 120;
+  el("fuel-mass").textContent = formatFuelVolume(inTankL, units);
+  const pct = Number.isFinite(inTankL) ? Math.max(0, Math.min(100, (inTankL / capL) * 100)) : 0;
+  el("fuel-bar-fill").style.width = `${pct}%`;
+
+  const lapsInfo = formatFuelLaps(d?.fuel?.remainingLaps, null);
+  el("fuel-laps").textContent = lapsInfo.primary;
+  const deltaEl = el("fuel-delta");
+  if (d?.fuel?.fuelPerLapLiters) {
+    deltaEl.textContent =
+      units === "metric"
+        ? `${d.fuel.fuelPerLapLiters.toFixed(1)} L/L`
+        : `${(d.fuel.fuelPerLapLiters * 0.264172).toFixed(2)} g/L`;
+    deltaEl.className = "fuel-delta mono good";
+    deltaEl.classList.remove("hidden");
   } else {
-    const worst = items[0].level;
-    summaryEl.textContent = `${items.length} ISSUE${items.length > 1 ? "S" : ""}`;
-    summaryEl.className = `dmg-summary ${worst}`;
-    listEl.innerHTML = items
-      .slice(0, 6)
-      .map(
-        (item) =>
-          `<div class="damage-chip ${item.level}"><span>${item.label}</span><span class="mono">${item.valueText}</span></div>`
-      )
-      .join("");
+    deltaEl.classList.add("hidden");
+  }
+
+  // Electronics strip
+  const e = d?.electronics || {};
+  el("elec-tc").textContent = e.tc !== null && e.tc !== undefined ? String(e.tc) : "-";
+  el("elec-tc2").textContent = e.tcCut !== null && e.tcCut !== undefined ? String(e.tcCut) : "-";
+  el("elec-abs").textContent = e.abs !== null && e.abs !== undefined ? String(e.abs) : "-";
+  el("elec-bb").textContent =
+    e.brakeBiasPct !== null && e.brakeBiasPct !== undefined ? `${e.brakeBiasPct.toFixed(1)}%` : "--%";
+  el("elec-map").textContent = e.engineMap !== null && e.engineMap !== undefined ? String(e.engineMap) : "-";
+
+  // GT3 5-Zone + Suspension Damage SVG
+  const dmg = d?.damage;
+  const setGtPart = (id, pts) => {
+    const node = el(id);
+    if (!node) return;
+    const level = classifyAccDamage(pts);
+    node.setAttribute("fill", DAMAGE_COLORS[level] || DAMAGE_COLORS.ok);
+  };
+  setGtPart("gt-dmg-front", dmg?.front ?? 0);
+  setGtPart("gt-dmg-rear", dmg?.rear ?? 0);
+  setGtPart("gt-dmg-left", dmg?.left ?? 0);
+  setGtPart("gt-dmg-right", dmg?.right ?? 0);
+  setGtPart("gt-dmg-center", dmg?.center ?? 0);
+  setGtPart("gt-dmg-wheel-fl", dmg?.suspension?.[0] ?? 0);
+  setGtPart("gt-dmg-wheel-fr", dmg?.suspension?.[1] ?? 0);
+  setGtPart("gt-dmg-wheel-rl", dmg?.suspension?.[2] ?? 0);
+  setGtPart("gt-dmg-wheel-rr", dmg?.suspension?.[3] ?? 0);
+
+  renderDamageChips(getActiveAccDamageItems(dmg));
+}
+
+function renderWrcTelemetry(d, units) {
+  const s = d?.session || {};
+  const w = d?.wrc || {};
+
+  // Stage progress
+  const distM = Number(s.stageCurrentDistM ?? 0);
+  const lenM = Number(s.stageLengthM ?? 0);
+  const remM = Math.max(0, lenM - distM);
+  const pct = Math.round(Math.max(0, Math.min(1, Number(s.stageProgress ?? 0))) * 100);
+  el("wrc-stage-clock").textContent = formatStageClock(s.stageCurrentTimeS);
+  el("wrc-stage-rem").textContent = lenM > 0 ? formatDistance(remM, units) : units === "metric" ? "-- km" : "-- mi";
+  el("wrc-stage-covered").textContent = formatDistance(distM, units);
+  el("wrc-stage-pct").textContent = `${pct}%`;
+  el("wrc-progress-fill").style.width = `${pct}%`;
+
+  // Rally cockpit & inputs
+  const spd = formatSpeed(w.speedKph, units);
+  el("wrc-gear").textContent = w.gear ?? "N";
+  el("wrc-speed-val").textContent = spd.value;
+  el("wrc-speed-unit").textContent = spd.unit;
+  el("wrc-rpm-val").textContent = Number.isFinite(w.rpm) ? w.rpm.toLocaleString() : "0";
+  el("wrc-shift-fill").style.width = `${Math.round(Math.max(0, Math.min(1, Number(w.shiftLightFraction ?? 0))) * 100)}%`;
+
+  const gLat = Number(w.gLat ?? 0).toFixed(1);
+  const gLon = Number(w.gLon ?? 0).toFixed(1);
+  el("wrc-gforce").textContent = `${gLat}G LAT · ${gLon}G LON`;
+
+  const setBar = (barId, valId, pctVal) => {
+    const p = Math.round(Math.max(0, Math.min(100, Number(pctVal ?? 0))));
+    el(barId).style.width = `${p}%`;
+    el(valId).textContent = `${p}%`;
+  };
+  setBar("wrc-bar-thr", "wrc-val-thr", w.throttlePct);
+  setBar("wrc-bar-brk", "wrc-val-brk", w.brakePct);
+  setBar("wrc-bar-hb", "wrc-val-hb", w.handbrakePct);
+  setBar("wrc-bar-clt", "wrc-val-clt", w.clutchPct);
+
+  const steer = Math.max(-1, Math.min(1, Number(w.steering ?? 0)));
+  el("wrc-steer-knob").style.left = `${(steer * 0.5 + 0.5) * 100}%`;
+  el("wrc-val-str").textContent = `${Math.round(steer * 100)}%`;
+
+  // 4-Corner Brakes, Slip & Suspension
+  const tempPlaceholder = units === "metric" ? "--°C" : "--°F";
+  for (let i = 0; i < 4; i++) {
+    const brkC = w.brakeTempC?.[i];
+    const brkEl = el(`wrc-brk-${i}`);
+    brkEl.textContent = brkC !== undefined ? formatTemp(brkC, units) : tempPlaceholder;
+    brkEl.className = `t-val mono ${classifyBrakeTemp(brkC, { sim: "ea_wrc" })}`;
+
+    const slipKph = Number(w.wheelSlipKph?.[i] ?? 0);
+    const slipEl = el(`wrc-slip-${i}`);
+    if (slipKph < -8) {
+      slipEl.textContent = "LOCK";
+      slipEl.className = "slip-badge lock";
+    } else if (slipKph > 8) {
+      slipEl.textContent = "SPIN";
+      slipEl.className = "slip-badge spin";
+    } else {
+      slipEl.textContent = "GRIP";
+      slipEl.className = "slip-badge ok";
+    }
+
+    const suspMm = Number(w.hubPosMm?.[i] ?? 0);
+    el(`wrc-susp-${i}`).textContent = `${suspMm >= 0 ? "+" : ""}${Math.round(suspMm)} mm`;
+  }
+}
+
+function renderTelemetry() {
+  const units = overlayState.config.units;
+  const d = liveTelemetry;
+  const sim = d?.sim || "f1";
+
+  applySimLayout(sim);
+
+  if (sim === "ea_wrc") {
+    renderWrcTelemetry(d, units);
+  } else if (sim === "acc") {
+    renderAccTelemetry(d, units);
+  } else {
+    renderF1Telemetry(d, units);
   }
 }
 

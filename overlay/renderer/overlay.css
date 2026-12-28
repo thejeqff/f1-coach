@@ -725,3 +725,330 @@ body {
   border-color: rgba(239, 68, 68, 0.65);
   color: #fecaca;
 }
+
+/* Phase 2: ACC Track Grip, Forecast & GT3 Electronics */
+.weather-headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.weather-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.grip-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 5px;
+  background: rgba(34, 197, 94, 0.16);
+  border: 1.5px solid rgba(34, 197, 94, 0.5);
+  color: #86efac;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+}
+
+.grip-badge.wet {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+}
+
+.forecast-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: rgba(96, 165, 250, 0.18);
+  border: 1.5px solid rgba(96, 165, 250, 0.5);
+  color: #bfdbfe;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.wear-val.psi-cold {
+  color: #7dd3fc;
+}
+
+.wear-val.psi-optimal {
+  color: #86efac;
+}
+
+.wear-val.psi-warm {
+  color: #fde047;
+}
+
+.wear-val.psi-hot {
+  color: #fca5a5;
+}
+
+.elec-strip {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 7px;
+  margin-bottom: 12px;
+}
+
+.elec-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5px 6px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1.5px solid rgba(255, 255, 255, 0.1);
+}
+
+.elec-val {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+/* Phase 2: EA Sports WRC Rally Mode */
+.wrc-stage-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.wrc-clock {
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: var(--text-primary);
+}
+
+.wrc-dist-wrap {
+  text-align: right;
+}
+
+.wrc-dist {
+  font-size: 24px;
+  font-weight: 800;
+  line-height: 1.15;
+  color: #bae6fd;
+}
+
+.wrc-progress-track {
+  height: 9px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+
+.wrc-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #22c55e);
+  transition: width 0.2s linear;
+}
+
+.wrc-stage-foot {
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+
+.wrc-gforce {
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+
+.wrc-speed-row {
+  display: grid;
+  grid-template-columns: 96px 1fr 124px;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.wrc-gear-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+}
+
+.wrc-gear {
+  font-size: 36px;
+  font-weight: 900;
+  line-height: 1;
+  color: #fde047;
+}
+
+.wrc-speed-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.wrc-speed-val {
+  font-size: 44px;
+  font-weight: 900;
+  line-height: 1;
+  color: var(--text-primary);
+}
+
+.wrc-rpm-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1.5px solid rgba(255, 255, 255, 0.1);
+}
+
+.wrc-rpm-val {
+  font-size: 22px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.shift-bar-track {
+  height: 9px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.shift-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #22c55e 0%, #eab308 65%, #ef4444 100%);
+  transition: width 0.06s linear;
+}
+
+.wrc-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.input-row {
+  display: grid;
+  grid-template-columns: 52px 1fr 56px;
+  align-items: center;
+  gap: 10px;
+}
+
+.input-bar-track {
+  height: 13px;
+  width: 100%;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.input-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 7px;
+  transition: width 0.06s linear;
+}
+
+.input-bar-fill.thr {
+  background: #22c55e;
+}
+
+.input-bar-fill.brk {
+  background: #ef4444;
+}
+
+.input-bar-fill.hb {
+  background: #f59e0b;
+}
+
+.input-bar-fill.clt {
+  background: #38bdf8;
+}
+
+.input-pct {
+  text-align: right;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.steer-bar-track {
+  position: relative;
+  height: 13px;
+  width: 100%;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.steer-center-mark {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(255, 255, 255, 0.35);
+  transform: translateX(-50%);
+}
+
+.steer-knob {
+  position: absolute;
+  top: -2px;
+  left: 50%;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: #f4f4f5;
+  border: 2px solid #09090b;
+  transform: translateX(-50%);
+  transition: left 0.06s linear;
+}
+
+.wrc-honest-note {
+  font-size: 13px;
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.slip-badge {
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 2px 8px;
+  border-radius: 5px;
+}
+
+.slip-badge.ok {
+  background: rgba(34, 197, 94, 0.15);
+  color: #86efac;
+}
+
+.slip-badge.spin {
+  background: rgba(234, 179, 8, 0.22);
+  color: #fde047;
+}
+
+.slip-badge.lock {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fca5a5;
+}
+
+.susp-val {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+}

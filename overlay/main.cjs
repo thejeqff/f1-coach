@@ -155,7 +155,7 @@ async function triggerHotkeyUdpToggle() {
 function rebuildTrayMenu() {
   if (!tray) return;
   const template = [
-    { label: "Pit Wall Coach Overlay (F1 25)", enabled: false },
+    { label: "Pit Wall Coach Overlay (F1 / ACC / WRC)", enabled: false },
     { type: "separator" },
     {
       label: isVisible ? "Hide Overlay (Ctrl+Shift+O)" : "Show Overlay (Ctrl+Shift+O)",
@@ -189,7 +189,7 @@ function rebuildTrayMenu() {
       label: "Units",
       submenu: [
         {
-          label: "Imperial (°F / lbs)",
+          label: "Imperial (°F / lbs / gal / mph)",
           type: "radio",
           checked: config.units === "imperial",
           click: () => {
@@ -199,7 +199,7 @@ function rebuildTrayMenu() {
           },
         },
         {
-          label: "Metric (°C / kg)",
+          label: "Metric (°C / kg / L / km/h)",
           type: "radio",
           checked: config.units === "metric",
           click: () => {
@@ -285,7 +285,7 @@ function createTray() {
     `data:image/svg+xml;base64,${Buffer.from(TRAY_ICON_SVG).toString("base64")}`
   );
   tray = new Tray(icon);
-  tray.setToolTip("Pit Wall Coach Overlay (F1 25)");
+  tray.setToolTip("Pit Wall Coach Overlay (F1 / ACC / WRC)");
   tray.on("click", toggleVisibility);
   rebuildTrayMenu();
 }

@@ -142,7 +142,7 @@ export function UdpListenerButton({ onStatusChange }: UdpListenerButtonProps = {
         : `Recording ${status.game || "session"} · ${status.file || "session"} (${status.rows.toLocaleString()} rows) to ${status.outDir}. Click to stop & save.`
     : isManuallyPaused
       ? `Listening on UDP port ${status.udpPort} for live overlay telemetry (CSV recording is paused). Click to stop.`
-      : `Listening on UDP port ${status.udpPort} for F1 24/25/26 & ACC bridge packets. Click to stop.`;
+      : `Listening on UDP port ${status.udpPort} for F1 24/25/26, ACC bridge, & EA Sports WRC packets. Click to stop.`;
 
   return (
     <button

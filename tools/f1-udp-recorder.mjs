@@ -20,9 +20,17 @@ import { fileURLToPath } from "node:url";
 import {
   ACC_SRT_COLUMNS,
   AccSessionState,
+  buildLiveAccTelemetrySnapshot,
   decodeAccUdpPacket,
   isAccUdpPacket,
 } from "./acc-udp-protocol.mjs";
+import {
+  WRC_CSV_COLUMNS,
+  WrcSessionState,
+  buildLiveWrcTelemetrySnapshot,
+  decodeWrcPacket,
+  isWrcUdpPacket,
+} from "./wrc-udp-recorder.mjs";
 
 export const F1_HEADER_BYTES = 29;
 export const PSI_TO_PA = 6894.757293168361;
@@ -1287,6 +1295,7 @@ export function createF1RecorderController(opts) {
   fs.mkdirSync(opts.out, { recursive: true });
   const state = new F1SessionState();
   const accState = new AccSessionState();
+  const wrcState = new WrcSessionState();
   const liveSubscribers = new Set();
 
   let socket = null;
@@ -1297,7 +1306,8 @@ export function createF1RecorderController(opts) {
   let finalPath = "";
   let activeFile = "";
   let activeSessionUID = "";
-  let activeGame = ""; // "" | "f1" | "acc"
+  let activeGame = ""; // "" | "f1" | "acc" | "wrc"
+  let lastLiveGame = ""; // "" | "f1" | "acc" | "wrc"
   let rows = 0;
   let lastPacketAt = 0;
   let lastLiveEmitAt = 0;
@@ -1308,7 +1318,9 @@ export function createF1RecorderController(opts) {
   const getLiveTelemetry = () => {
     const now = Date.now();
     const connected = lastPacketAt > 0 && now - lastPacketAt < 3000;
-    if (activeGame === "acc") return null;
+    const sim = activeGame || lastLiveGame;
+    if (sim === "acc") return buildLiveAccTelemetrySnapshot(accState, { connected, now });
+    if (sim === "wrc") return buildLiveWrcTelemetrySnapshot(wrcState, { connected, now });
     return buildLiveF1TelemetrySnapshot(state, { connected, now });
   };
 
@@ -1349,6 +1361,7 @@ export function createF1RecorderController(opts) {
     if (!stream) {
       if (resetState) {
         if (prevGame === "acc") accState.reset();
+        else if (prevGame === "wrc") wrcState.reset();
         else if (prevGame === "f1") state.reset();
       }
       return;
@@ -1358,6 +1371,7 @@ export function createF1RecorderController(opts) {
     const fPath = finalPath;
     const fName = activeFile;
     const count = rows;
+    const minRows = prevGame === "wrc" ? 30 : 120;
     stream = null;
     tmpPath = "";
     finalPath = "";
@@ -1367,10 +1381,11 @@ export function createF1RecorderController(opts) {
     rows = 0;
     if (resetState) {
       if (prevGame === "acc") accState.reset();
+      else if (prevGame === "wrc") wrcState.reset();
       else if (prevGame === "f1") state.reset();
     }
     s.end(() => {
-      if (count >= 120) {
+      if (count >= minRows) {
         fs.renameSync(tPath, fPath);
         savedCount++;
         lastSavedFile = fName;
@@ -1415,12 +1430,35 @@ export function createF1RecorderController(opts) {
     emitStatus();
   };
 
+  const openWrcSession = (info) => {
+    const ts = Date.now();
+    const stageLen = Math.round(info.stageLength || 0);
+    const safeStage = (info.stageLabel || `stage_${stageLen}m`).replace(/[^a-zA-Z0-9_-]+/g, "_");
+    const baseName = `WRC-${safeStage}-${ts}.csv`;
+    tmpPath = path.join(opts.out, `.${baseName}.tmp`);
+    finalPath = path.join(opts.out, baseName);
+    activeFile = baseName;
+    activeSessionUID = `wrc-${stageLen}`;
+    activeGame = "wrc";
+    stream = fs.createWriteStream(tmpPath, { encoding: "utf8" });
+    stream.write("# sim=ea_wrc\n");
+    if (info.stageLabel) stream.write(`# stage=${info.stageLabel}\n`);
+    if (stageLen > 0) stream.write(`# stage_length=${stageLen}\n`);
+    stream.write(`# recorded_at=${new Date(ts).toISOString()}\n`);
+    stream.write(WRC_CSV_COLUMNS.join(",") + "\n");
+    console.log(
+      `[recording] started ${baseName} (game=EA WRC, stage=${info.stageLabel || "detecting..."}, len=${stageLen}m)`
+    );
+    emitStatus();
+  };
+
   const handleMessage = (msg) => {
     if (isAccUdpPacket(msg)) {
       const pkt = decodeAccUdpPacket(msg);
       if (!pkt) return;
       lastPacketAt = Date.now();
-      if (stream && activeGame === "f1") {
+      lastLiveGame = "acc";
+      if (stream && activeGame && activeGame !== "acc") {
         closeSession("switched to ACC stream");
       }
       const result = accState.ingestPacket(pkt);
@@ -1434,16 +1472,50 @@ export function createF1RecorderController(opts) {
         stream.write(result.row + "\n");
         rows++;
       }
+      maybeEmitTelemetry(false);
+      return;
+    }
+
+    if (isWrcUdpPacket(msg)) {
+      let pkt;
+      try {
+        pkt = decodeWrcPacket(msg);
+      } catch {
+        return;
+      }
+      lastPacketAt = Date.now();
+      lastLiveGame = "wrc";
+      if (stream && activeGame && activeGame !== "wrc") {
+        closeSession("switched to WRC stream");
+      }
+      const result = wrcState.ingestPacket(pkt);
+      if (result.stageRestarted && stream) {
+        closeSession("WRC stage restarted", { resetState: false });
+      }
+      if (result.row && !manualPaused) {
+        if (!stream && result.shouldStart) {
+          openWrcSession(result);
+        }
+        if (stream) {
+          stream.write(result.row + "\n");
+          rows++;
+          if (result.stageFinished) {
+            closeSession("WRC stage finished", { resetState: false });
+          }
+        }
+      }
+      maybeEmitTelemetry(false);
       return;
     }
 
     if (msg.length < F1_HEADER_BYTES) return;
     lastPacketAt = Date.now();
+    lastLiveGame = "f1";
 
     let result;
     try {
       const header = decodePacketHeader(msg);
-      if (stream && activeGame === "acc") {
+      if (stream && activeGame && activeGame !== "f1") {
         closeSession("switched to F1 stream");
       }
       if (header.packetId === F1_PACKET_ID.EVENT) {
@@ -1556,17 +1628,22 @@ export function createF1RecorderController(opts) {
 
   const getStatus = () => {
     const isAcc = activeGame === "acc";
+    const isWrc = activeGame === "wrc";
     const isF1 = activeGame === "f1";
     const gameLabel = isAcc
       ? "Assetto Corsa Competizione"
-      : isF1
-        ? "EA Sports F1 (24 / 25 / 26)"
-        : "F1 24/25/26 + ACC";
+      : isWrc
+        ? "EA Sports WRC"
+        : isF1
+          ? "EA Sports F1 (24 / 25 / 26)"
+          : "F1 24/25/26 + ACC + WRC";
     const trackLabel = isAcc
       ? accState.track
-      : isF1
-        ? state.session?.trackName ?? null
-        : accState.track || state.session?.trackName || null;
+      : isWrc
+        ? wrcState.stageLabel
+        : isF1
+          ? state.session?.trackName ?? null
+          : accState.track || wrcState.stageLabel || state.session?.trackName || null;
 
     return {
       ok: true,
@@ -1577,12 +1654,13 @@ export function createF1RecorderController(opts) {
         Boolean(manualPaused) ||
         (Boolean(stream) &&
           ((isF1 && ((lastPacketAt > 0 && Date.now() - lastPacketAt > opts.idleMs) || state.wasPausedOrGarage)) ||
-            (isAcc && accState.wasPausedOrMenu))),
+            (isAcc && accState.wasPausedOrMenu) ||
+            (isWrc && wrcState.gamePaused))),
       udpPort: opts.port,
       controlPort: opts.noControl ? null : opts.controlPort,
       outDir: opts.out,
       game: gameLabel,
-      packetFormat: isAcc ? null : state.packetFormat || null,
+      packetFormat: isAcc || isWrc ? null : state.packetFormat || null,
       track: trackLabel,
       rows,
       file: activeFile || null,
@@ -1753,7 +1831,9 @@ function startRecorder(opts) {
     });
   }
 
-  console.log(`Supports F1 24 / F1 25 / F1 26 (& 2026 Season Pack) + ACC (via tools/acc-shm-bridge.py)`);
+  console.log(
+    `Supports F1 24 / F1 25 / F1 26 (& 2026 Season Pack) + ACC (via tools/acc-shm-bridge.py) + EA Sports WRC`
+  );
   console.log(`Writing Pit Wall Coach session CSVs to: ${opts.out}`);
   if (opts.standby) {
     console.log("Started in standby mode. Click Start UDP in Pit Wall Coach or the overlay to enable listening.");

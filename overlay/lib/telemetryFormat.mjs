@@ -1,4 +1,7 @@
 const KG_TO_LBS = 2.20462;
+const LITERS_TO_GAL = 0.2641720524;
+const KPH_TO_MPH = 0.6213711922;
+const METERS_TO_MILES = 1 / 1609.344;
 
 /**
  * Convert Celsius to Fahrenheit rounded to integer for compact HUD display.
@@ -30,6 +33,80 @@ export function formatFuelMass(kg, units = "imperial") {
     return `${val.toFixed(1)} kg`;
   }
   return `${(val * KG_TO_LBS).toFixed(1)} lbs`;
+}
+
+/**
+ * Format fuel load volume (ACC) in Imperial (gal) or Metric (L).
+ */
+export function formatFuelVolume(liters, units = "imperial") {
+  if (liters === null || liters === undefined || !Number.isFinite(Number(liters))) {
+    return units === "metric" ? "-- L" : "-- gal";
+  }
+  const val = Number(liters);
+  if (units === "metric") {
+    return `${val.toFixed(1)} L`;
+  }
+  return `${(val * LITERS_TO_GAL).toFixed(1)} gal`;
+}
+
+/**
+ * Format speed in Imperial (MPH) or Metric (KM/H).
+ */
+export function formatSpeed(kph, units = "imperial") {
+  if (kph === null || kph === undefined || !Number.isFinite(Number(kph))) {
+    return { value: "--", unit: units === "metric" ? "KM/H" : "MPH" };
+  }
+  const val = Number(kph);
+  return {
+    value: String(Math.round(units === "metric" ? val : val * KPH_TO_MPH)),
+    unit: units === "metric" ? "KM/H" : "MPH",
+  };
+}
+
+/**
+ * Format stage/track distance in Imperial (mi) or Metric (km).
+ */
+export function formatDistance(meters, units = "imperial") {
+  if (meters === null || meters === undefined || !Number.isFinite(Number(meters))) {
+    return units === "metric" ? "-- km" : "-- mi";
+  }
+  const m = Math.max(0, Number(meters));
+  if (units === "metric") {
+    return `${(m / 1000).toFixed(2)} km`;
+  }
+  return `${(m * METERS_TO_MILES).toFixed(2)} mi`;
+}
+
+/**
+ * Format elapsed stage time (seconds) as MM:SS.d.
+ */
+export function formatStageClock(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) {
+    return "00:00.0";
+  }
+  const s = Math.max(0, Number(seconds));
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  const whole = Math.floor(rem);
+  const tenths = Math.floor((rem - whole) * 10);
+  return `${String(mins).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+}
+
+/**
+ * Format countdown timer (ms) as HH:MM:SS or MM:SS (for ACC timed sessions).
+ */
+export function formatCountdownMs(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(Number(ms)) || Number(ms) <= 0) {
+    return null;
+  }
+  const totalSec = Math.floor(Number(ms) / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 /**
@@ -95,6 +172,72 @@ export function classifyTyreTemp(tempC, { isWet = false, kind = "carcass" } = {}
   return "hot";
 }
 
+/**
+ * Classify ACC GT3 hot tyre pressure (PSI).
+ * Dry slick target window: 26.0–27.0 PSI (acceptable 25.5–27.3).
+ * Wet tyre target window: 29.5–30.5 PSI (acceptable 29.0–30.8).
+ */
+export function classifyAccPressure(psi, { isWet = false } = {}) {
+  if (psi === null || psi === undefined || !Number.isFinite(Number(psi))) {
+    return "muted";
+  }
+  const p = Number(psi);
+  if (p <= 5) return "muted";
+  if (isWet) {
+    if (p < 29.0) return "cold";
+    if (p <= 30.8) return "optimal";
+    if (p <= 31.8) return "warm";
+    return "hot";
+  }
+  if (p < 25.5) return "cold";
+  if (p <= 27.3) return "optimal";
+  if (p <= 28.2) return "warm";
+  return "hot";
+}
+
+/**
+ * Classify ACC GT3 core tyre temperature (°C).
+ */
+export function classifyAccTyreTemp(tempC, { isWet = false } = {}) {
+  if (tempC === null || tempC === undefined || !Number.isFinite(Number(tempC))) {
+    return "muted";
+  }
+  const t = Number(tempC);
+  if (t <= 0) return "muted";
+  if (isWet) {
+    if (t < 40) return "cold";
+    if (t <= 72) return "optimal";
+    if (t <= 84) return "warm";
+    return "hot";
+  }
+  if (t < 70) return "cold";
+  if (t <= 96) return "optimal";
+  if (t <= 106) return "warm";
+  return "hot";
+}
+
+/**
+ * Classify brake disc temperature (°C) for ACC GT3 or EA Sports WRC.
+ */
+export function classifyBrakeTemp(tempC, { sim = "acc" } = {}) {
+  if (tempC === null || tempC === undefined || !Number.isFinite(Number(tempC))) {
+    return "muted";
+  }
+  const t = Number(tempC);
+  if (t <= 0) return "muted";
+  if (sim === "ea_wrc") {
+    if (t < 120) return "cold";
+    if (t <= 450) return "optimal";
+    if (t <= 620) return "warm";
+    return "hot";
+  }
+  // ACC GT3 steel brakes
+  if (t < 200) return "cold";
+  if (t <= 620) return "optimal";
+  if (t <= 750) return "warm";
+  return "hot";
+}
+
 function interpolateHex(hexA, hexB, t) {
   const f = Math.max(0, Math.min(1, t));
   const a = Number.parseInt(hexA.slice(1), 16);
@@ -155,6 +298,17 @@ export function classifyDamage(pct, fault = false) {
   return "minor";
 }
 
+/**
+ * Classify ACC 5-zone body/aero damage points (0 = clean, <15 minor, <35 moderate, >=35 severe).
+ */
+export function classifyAccDamage(pts) {
+  const d = Number(pts ?? 0);
+  if (!Number.isFinite(d) || d <= 0.1) return "ok";
+  if (d >= 35) return "severe";
+  if (d >= 15) return "moderate";
+  return "minor";
+}
+
 export const DAMAGE_COLORS = {
   ok: "#22c55e",
   minor: "#eab308",
@@ -163,7 +317,7 @@ export const DAMAGE_COLORS = {
 };
 
 /**
- * Extract active body/physical damage callout chips (excludes engine/PU/gearbox/ERS).
+ * Extract active body/physical damage callout chips for F1 (excludes engine/PU/gearbox/ERS).
  */
 export function getActiveDamageItems(damage) {
   if (!damage) return [];
@@ -199,7 +353,34 @@ export function getActiveDamageItems(damage) {
 }
 
 /**
- * Returns compound badge accent color matching F1 Pirelli tyre branding.
+ * Extract active 5-zone GT3 body & suspension damage callout chips for ACC.
+ */
+export function getActiveAccDamageItems(damage) {
+  if (!damage) return [];
+  const items = [];
+  const pushPts = (label, value) => {
+    const pts = Math.round(Number(value ?? 0));
+    if (pts > 0) {
+      items.push({ label, valueText: `${pts} pts`, level: classifyAccDamage(pts) });
+    }
+  };
+  pushPts("FRONT", damage.front);
+  pushPts("REAR", damage.rear);
+  pushPts("LEFT", damage.left);
+  pushPts("RIGHT", damage.right);
+  pushPts("AERO/CTR", damage.center);
+
+  const suspLabels = ["FL SUSP", "FR SUSP", "RL SUSP", "RR SUSP"];
+  for (let i = 0; i < 4; i++) {
+    pushPts(suspLabels[i], damage.suspension?.[i]);
+  }
+
+  const order = { severe: 0, moderate: 1, minor: 2, ok: 3 };
+  return items.sort((a, b) => (order[a.level] ?? 9) - (order[b.level] ?? 9));
+}
+
+/**
+ * Returns compound badge accent color matching F1 Pirelli / GT3 tyre branding.
  */
 export function getCompoundColor(code) {
   switch (code) {
@@ -209,6 +390,7 @@ export function getCompoundColor(code) {
     case "M":
       return "#eab308";
     case "H":
+    case "D":
       return "#e4e4e7";
     case "I":
       return "#22c55e";

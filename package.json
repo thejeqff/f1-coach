@@ -15,6 +15,8 @@
     "db:migrate:remote": "wrangler d1 migrations apply f1-coach-db --remote",
     "udp:recorder": "node tools/f1-udp-recorder.mjs",
     "udp:sim": "node tools/f1-udp-simulator.mjs",
+    "udp:sim:acc": "node tools/f1-udp-simulator.mjs --sim acc",
+    "udp:sim:wrc": "node tools/f1-udp-simulator.mjs --sim wrc",
     "overlay": "npm --prefix overlay start"
   },
   "dependencies": {
