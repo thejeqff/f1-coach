@@ -168,6 +168,24 @@ function createMockTelemetryD1() {
                 found.add(sid);
               }
             }
+            if (sql.includes("MAX(l.lap_number) - MIN(l.lap_number)")) {
+              const lapsBySid = new Map<string, number[]>();
+              for (const l of laps) {
+                const sid = String(l.session_id || "");
+                const s = sessions.get(sid);
+                if (!s) continue;
+                if (String(s.session_format || "circuit") === "stage") continue;
+                if (String(s.sim || "ea_f1").toLowerCase() !== "acc") continue;
+                const arr = lapsBySid.get(sid) ?? [];
+                arr.push(Number(l.lap_number));
+                lapsBySid.set(sid, arr);
+              }
+              for (const [sid, nums] of lapsBySid.entries()) {
+                if (nums.length > 1 && Math.max(...nums) - Math.min(...nums) + 1 !== nums.length) {
+                  found.add(sid);
+                }
+              }
+            }
             return { results: [...found].map((session_id) => ({ session_id })) as T[] };
           }
           if (sql.includes("FROM sessions")) {
@@ -1906,11 +1924,29 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
       { id: "l6", session_id: "acc-clean", lap_number: 2, lap_time_s: 95.1, coverage_pct: 100.0, is_partial: 0, is_valid: 1, is_best: 1 }
     );
 
+    // Session 4: clean lap times & coverage, but alternating odd lap numbers (1, 3, 5) -> MUST be flagged
+    db.sessions.set(
+      "acc-odd-laps",
+      makeAccSession({
+        id: "acc-odd-laps",
+        filename: "ACC-1798400000004.csv",
+        best_lap_s: 94.8,
+        valid_lap_count: 3,
+        total_lap_count: 3,
+      })
+    );
+    db.laps.push(
+      { id: "l7", session_id: "acc-odd-laps", lap_number: 1, lap_time_s: 96.5, coverage_pct: 100.0, is_partial: 0, is_valid: 1, is_best: 0 },
+      { id: "l8", session_id: "acc-odd-laps", lap_number: 3, lap_time_s: 95.4, coverage_pct: 100.0, is_partial: 0, is_valid: 1, is_best: 0 },
+      { id: "l9", session_id: "acc-odd-laps", lap_number: 5, lap_time_s: 94.8, coverage_pct: 100.0, is_partial: 0, is_valid: 1, is_best: 1 }
+    );
+
     const fnRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
     const fnBody = (await fnRes.json()) as { files: KnownTelemetryFile[] };
     const byId = new Map(fnBody.files.map((f) => [f.id, f]));
     expect(byId.get("acc-poisoned-best")?.needs_reparse).toBe(true);
     expect(byId.get("acc-short-stub")?.needs_reparse).toBe(true);
+    expect(byId.get("acc-odd-laps")?.needs_reparse).toBe(true);
     expect(byId.get("acc-clean")?.needs_reparse).toBe(false);
 
     // Re-uploading acc-poisoned-best without force_reparse upgrades it in place and clears needs_reparse
@@ -1985,9 +2021,85 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
       gained_laps: false,
     });
 
+    // Re-uploading acc-odd-laps with contiguous 1, 2, 3 upgrades in place and clears needs_reparse
+    const makeCleanLap = (lap_number: number, lap_time_s: number, is_best: boolean) => ({
+      lap_number,
+      lap_time_s,
+      is_valid: true,
+      is_partial: false,
+      is_best,
+      coverage_pct: 100.0,
+      compound: "Dry Slick",
+      tyre_age: 0,
+      fuel_start_kg: 40,
+      fuel_end_kg: 37,
+      wear_fl_pct: 99,
+      wear_fr_pct: 99,
+      wear_rl_pct: 99,
+      wear_rr_pct: 99,
+      max_speed_kph: 255,
+      avg_tyre_temp_c: 85,
+      max_tyre_temp_c: 92,
+      ers_end_pct: 0,
+      pos_end: 3,
+      lockup_events: 0,
+      wheelspin_events: 0,
+      corner_metrics: [],
+    });
+    const fixOddRes = await telemetryRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sim: "acc",
+          game_display_name: "Assetto Corsa Competizione (SRT)",
+          filename: "ACC-1798400000004.csv",
+          car_id: "BMW M4 GT3",
+          track_raw: "misano",
+          track_city: "Misano",
+          track_length_m: 4226,
+          regulation_year: "",
+          discipline: "gt",
+          car_class: "GT3",
+          session_type: "RACE",
+          session_confidence: "high",
+          session_reason: "re-parsed",
+          game_mode_label: "Race",
+          recorded_at: "2026-12-28T10:00:00.000Z",
+          weather: "Dry",
+          track_temp_c: 28,
+          air_temp_c: 21,
+          best_lap_s: 94.8,
+          valid_lap_count: 3,
+          total_lap_count: 3,
+          constant_groups: { "Session & Rules": { "Completion Status": "Race Finished" } },
+          assists: {},
+          setup: {},
+          events: [],
+          preamble_text: "",
+          laps: [
+            makeCleanLap(1, 96.5, false),
+            makeCleanLap(2, 95.4, false),
+            makeCleanLap(3, 94.8, true),
+          ],
+          traces: [],
+          source_file_size: 20000,
+        }),
+      },
+      env
+    );
+    expect(await fixOddRes.json()).toEqual({
+      id: "acc-odd-laps",
+      status: "upgraded",
+      upgraded: true,
+      gained_laps: false,
+    });
+
     const afterRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
     const afterBody = (await afterRes.json()) as { files: KnownTelemetryFile[] };
     const afterById = new Map(afterBody.files.map((f) => [f.id, f]));
     expect(afterById.get("acc-poisoned-best")?.needs_reparse).toBe(false);
+    expect(afterById.get("acc-odd-laps")?.needs_reparse).toBe(false);
   });
 });

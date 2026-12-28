@@ -214,7 +214,15 @@ telemetryRoutes.get("/filenames", async (c) => {
                WHERE l2.session_id = s.id AND l2.coverage_pct >= ${ACC_MIN_LAP_COVERAGE_PCT}
              )
            )
-         )`
+         )
+       UNION
+       SELECT l.session_id
+       FROM laps l
+       JOIN sessions s ON s.id = l.session_id
+       WHERE COALESCE(s.session_format, 'circuit') != 'stage'
+         AND LOWER(COALESCE(s.sim, 'ea_f1')) = 'acc'
+       GROUP BY l.session_id
+       HAVING COUNT(*) > 1 AND (MAX(l.lap_number) - MIN(l.lap_number) + 1) != COUNT(*)`
     ).all<{ session_id: string }>();
     for (const row of brokenLapRows) {
       if (row.session_id) brokenPartialSessionIds.add(String(row.session_id));
@@ -620,7 +628,7 @@ telemetryRoutes.post("/", async (c) => {
 
     if (!needsUpgrade && String(existing.session_format || "circuit") !== "stage") {
       const { results: existingLapRows } = await c.env.DB.prepare(
-        "SELECT lap_time_s, coverage_pct, is_partial, is_valid, is_best FROM laps WHERE session_id = ?"
+        "SELECT lap_number, lap_time_s, coverage_pct, is_partial, is_valid, is_best FROM laps WHERE session_id = ?"
       )
         .bind(existing.id)
         .all<Record<string, unknown>>();
@@ -642,7 +650,16 @@ telemetryRoutes.post("/", async (c) => {
         existingTrackLen > 100 &&
         existingLapRows.some((l) => Number(l.coverage_pct ?? 100) < ACC_MIN_LAP_COVERAGE_PCT) &&
         existingLapRows.some((l) => Number(l.coverage_pct ?? 100) >= ACC_MIN_LAP_COVERAGE_PCT);
-      if (hasBrokenPartial || hasAccShortStub) {
+      let hasNonContiguousAccLaps = false;
+      if (sim === "acc" && existingLapRows.length > 1) {
+        const nums = existingLapRows
+          .map((l) => Number(l.lap_number))
+          .filter((n) => Number.isFinite(n));
+        if (nums.length === existingLapRows.length) {
+          hasNonContiguousAccLaps = Math.max(...nums) - Math.min(...nums) + 1 !== nums.length;
+        }
+      }
+      if (hasBrokenPartial || hasAccShortStub || hasNonContiguousAccLaps) {
         needsUpgrade = true;
       }
     }

@@ -1502,6 +1502,7 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
           : 100;
       segCoverageBySeg.set(seg, cov);
     }
+    let omittedLeadingShortLap = false;
     if (isAcc && trackLengthM > 100 && sortedRawLaps.length > 1) {
       const substantialLaps = sortedRawLaps.filter(
         (seg) =>
@@ -1509,21 +1510,25 @@ export class MultiSrtAdapter implements TelemetryFileAdapter {
           (segCoverageBySeg.get(seg) ?? 100) >= ACC_MIN_LAP_COVERAGE_PCT
       );
       if (substantialLaps.length > 0) {
+        omittedLeadingShortLap = substantialLaps[0] !== sortedRawLaps[0];
         sortedRawLaps = substantialLaps;
       }
     }
 
-    // Assign lap numbers sequentially if segments aren't strictly increasing (e.g., pause splits)
-    let strictlyIncreasing = sortedRawLaps.length > 0;
+    // Assign lap numbers sequentially (1, 2, 3, ...) unless raw lap numbers are strictly
+    // contiguous (+1 per segment) with no dropped leading short-lap stubs — recovers
+    // previously recorded ACC CSVs with +2 S/F lapShift gaps (1,3,5,7 or 1,2,4,6,8),
+    // pause splits, and omitted mid-session <12% stubs while keeping mid-race starts (5,6,7).
+    let strictlyContiguous = sortedRawLaps.length > 0 && !omittedLeadingShortLap;
     for (let i = 1; i < sortedRawLaps.length; i++) {
-      if (sortedRawLaps[i].rawLap <= sortedRawLaps[i - 1].rawLap) {
-        strictlyIncreasing = false;
+      if (sortedRawLaps[i].rawLap !== sortedRawLaps[i - 1].rawLap + 1) {
+        strictlyContiguous = false;
         break;
       }
     }
     const lapOffset = sortedRawLaps.length > 0 && sortedRawLaps[0].rawLap === 0 ? 1 : 0;
     const lapNumbers = sortedRawLaps.map((seg, i) =>
-      strictlyIncreasing ? seg.rawLap + lapOffset : i + 1
+      strictlyContiguous ? seg.rawLap + lapOffset : i + 1
     );
     const segToLapNumber = new Map<LapBucket, number>();
     sortedRawLaps.forEach((seg, i) => segToLapNumber.set(seg, lapNumbers[i]));

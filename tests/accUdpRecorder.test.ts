@@ -1023,4 +1023,164 @@ describe("ACC UDP protocol & recorder", () => {
     expect(speedParsed.payload.laps[1].is_best).toBe(false);
     expect(speedParsed.payload.best_lap_s).toBeCloseTo(104.0, 2);
   });
+
+  it("prevents S/F lapShift double-increments when normalizedCarPosition wraps early or late, and recovers alternating odd/even ACC CSVs", async () => {
+    const state = new AccSessionState();
+    const colIdx = (name: string) => ACC_SRT_COLUMNS.indexOf(name);
+    const lines: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    let pkt = 1;
+
+    const pushPkt = (overrides: Record<string, unknown>) => {
+      const res = state.ingestPacket(
+        makeAccPacket({
+          pkt: pkt++,
+          track: "misano",
+          trackLen: 4226,
+          valid: 1,
+          mandPit: 1,
+          missPit: 0,
+          ...overrides,
+        })
+      );
+      if (res.row) lines.push(res.row);
+      return res;
+    };
+
+    // Short rolling start (<12% of track, 15s duration, completedLaps stays 0)
+    for (let i = 0; i < 20; i++) {
+      pushPkt({
+        lap: 0,
+        lapDistN: 0.9 + (i / 19) * 0.095,
+        lapMs: 1000 + Math.round((i / 19) * 14000),
+      });
+    }
+
+    // Cross S/F on Green Flag into Race Lap 1 (completedLaps stays 0; lapDistN wraps 1 frame LATE)
+    const rGreen = pushPkt({ lap: 0, lapDistN: 0.998, lapMs: 15 });
+    expect(Number(rGreen.row!.split("\t")[colIdx("lapNum")])).toBe(1);
+    for (let i = 1; i < 60; i++) {
+      const frac = i / 59;
+      pushPkt({ lap: 0, lapDistN: frac, lapMs: Math.round(frac * 105000) });
+    }
+
+    // End of Race Lap 1 -> Lap 2: normalizedCarPosition wraps 1 frame EARLY (0.998 -> 0.001 before iCurrentTime resets)
+    pushPkt({ lap: 0, lapDistN: 0.001, lapMs: 105016 }); // prevLapDistN becomes 0.001!
+    const rLap2Early = pushPkt({ lap: 0, lapDistN: 0.002, lapMs: 15, lastLapMs: 105016 }); // timer resets before completedLaps
+    const rLap2Catch = pushPkt({ lap: 1, lapDistN: 0.004, lapMs: 31, lastLapMs: 105016 }); // completedLaps catches up
+    expect(Number(rLap2Early.row!.split("\t")[colIdx("lapNum")])).toBe(2);
+    expect(Number(rLap2Catch.row!.split("\t")[colIdx("lapNum")])).toBe(2);
+    for (let i = 2; i < 60; i++) {
+      const frac = i / 59;
+      pushPkt({ lap: 1, lapDistN: frac, lapMs: Math.round(frac * 103000), lastLapMs: 105016 });
+    }
+
+    // End of Race Lap 2 -> Lap 3: normalizedCarPosition wraps 1 frame LATE (stays 0.999 when iCurrentTime resets)
+    const rLap3Late = pushPkt({ lap: 1, lapDistN: 0.999, lapMs: 15, lastLapMs: 103000 });
+    const rLap3Catch = pushPkt({ lap: 2, lapDistN: 0.003, lapMs: 31, lastLapMs: 103000 });
+    expect(Number(rLap3Late.row!.split("\t")[colIdx("lapNum")])).toBe(3);
+    expect(Number(rLap3Catch.row!.split("\t")[colIdx("lapNum")])).toBe(3);
+    for (let i = 2; i < 60; i++) {
+      const frac = i / 59;
+      pushPkt({ lap: 2, lapDistN: frac, lapMs: Math.round(frac * 102000), lastLapMs: 103000 });
+    }
+
+    // End of Race Lap 3 -> Lap 4: normal synced crossing
+    for (let i = 0; i < 60; i++) {
+      const frac = i / 59;
+      pushPkt({ lap: 3, lapDistN: frac, lapMs: Math.round(frac * 101500), lastLapMs: 102000 });
+    }
+
+    // Filter saved CSV: drops <12% rolling start and renumbers kept laps contiguously 0..3
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-acc-seq-"));
+    try {
+      const src = path.join(tmpDir, "raw.csv");
+      const dst = path.join(tmpDir, "clean.csv");
+      fs.writeFileSync(src, lines.join("\n") + "\n", "utf8");
+      const filtered = filterShortAccLapsInCsvFile(src, dst, { minCoveragePct: ACC_MIN_LAP_COVERAGE_PCT });
+      expect(filtered.droppedLaps).toBe(1);
+      expect(filtered.keptLaps).toBe(4);
+      const savedCsv = fs.readFileSync(dst, "utf8");
+      const savedLaps = [...new Set(savedCsv.trim().split("\n").slice(1).map((l) => Number(l.split("\t")[colIdx("lapNum")])))];
+      expect(savedLaps).toEqual([0, 1, 2, 3]);
+
+      const { payload } = await parseTelemetryFile({
+        file: new File([savedCsv], "ACC-1735000008000.csv", { type: "text/csv" }),
+      });
+      expect(payload.laps.map((l) => l.lap_number)).toEqual([1, 2, 3, 4]);
+      expect(payload.best_lap_s).toBeCloseTo(101.5, 1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Legacy broken ACC CSV already on disk: rolling start lapNum=0 (<12%) + alternating 1, 3, 5, 7, 9
+    const makeCsvRow = (overrides: Record<string, string | number>) => {
+      const base: Record<string, string | number> = {
+        validBin: 1,
+        carId: "bmw_m4_gt3",
+        trackId: "misano",
+        trackLength: 4226,
+        gameMode: 2,
+        lapNum: 0,
+        lap_distance: 0,
+        lap_time: 0,
+        last_lap_time: 0,
+        lap_time_invalid: 0,
+        lapFlag: 0,
+        race_position: 3,
+        flags_status: 0,
+        pit_status: 0,
+        mandatory_pit: 1,
+        missing_pits: 0,
+        velocity_X: 40,
+        throttle: 0.9,
+        brake: 0,
+        clutch: 1,
+        gear: 4,
+        rpm: 7000,
+        tyre_tempCore_0: 85,
+        tyre_tempCore_1: 85,
+        tyre_tempCore_2: 83,
+        tyre_tempCore_3: 83,
+        fuel: 40,
+      };
+      Object.assign(base, overrides);
+      return ACC_SRT_COLUMNS.map((c) => String(base[c] ?? 0)).join("\t");
+    };
+
+    const brokenOddCsv: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    // <12% rolling start at lapNum=0
+    for (let i = 0; i < 20; i++) {
+      brokenOddCsv.push(makeCsvRow({ lapNum: 0, lap_distance: (3850 + i * 18).toFixed(2), lap_time: (i * 0.7).toFixed(3) }));
+    }
+    for (const [idx, brokenRawLap] of [1, 3, 5, 7, 9].entries()) {
+      for (let i = 0; i < 40; i++) {
+        const frac = i / 39;
+        brokenOddCsv.push(
+          makeCsvRow({
+            lapNum: brokenRawLap,
+            lap_distance: (frac * 4226).toFixed(2),
+            lap_time: (frac * (104 - idx * 0.5)).toFixed(3),
+          })
+        );
+      }
+    }
+    const recoveredOdd = await parseTelemetryFile({
+      file: new File([brokenOddCsv.join("\n") + "\n"], "ACC-1735000009000.csv", { type: "text/csv" }),
+    });
+    expect(recoveredOdd.payload.laps.map((l) => l.lap_number)).toEqual([1, 2, 3, 4, 5]);
+    expect(recoveredOdd.payload.best_lap_s).toBeCloseTo(102.0, 1);
+
+    // Genuine mid-race recording starting at lap 5 with contiguous rawLap [5, 6, 7] preserves [5, 6, 7]
+    const midRaceCsv: string[] = [ACC_SRT_COLUMNS.join("\t")];
+    for (const rawLap of [5, 6, 7]) {
+      for (let i = 0; i < 40; i++) {
+        const frac = i / 39;
+        midRaceCsv.push(makeCsvRow({ lapNum: rawLap, lap_distance: (frac * 4226).toFixed(2), lap_time: (frac * 103).toFixed(3) }));
+      }
+    }
+    const midRaceParsed = await parseTelemetryFile({
+      file: new File([midRaceCsv.join("\n") + "\n"], "ACC-1735000010000.csv", { type: "text/csv" }),
+    });
+    expect(midRaceParsed.payload.laps.map((l) => l.lap_number)).toEqual([5, 6, 7]);
+  });
 });

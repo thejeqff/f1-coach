@@ -426,33 +426,41 @@ export class AccSessionState {
     if (this.prevRawLap < 0) {
       if (distTraveled > 0) this.lapStartDistTraveled = distTraveled;
     } else if (rawLap === this.prevRawLap) {
-      if (this.pendingSfCatchup) {
-        if (lapMs > 5000) {
+      if (
+        this.wasPausedOrMenu &&
+        this.prevLapMs > 2000 &&
+        lapMs < 3000 &&
+        lapMs < this.prevLapMs - 1000
+      ) {
+        // Garage return / pause restart on SAME rawLap: advance sequentially past lastEmittedLap
+        this.lapShift = Math.max(
+          this.lapShift + 1,
+          this.lastEmittedLap >= 0 ? this.lastEmittedLap + 1 - rawLap : 0
+        );
+        this.pendingSfCatchup = false;
+        emittedLap = rawLap + this.lapShift;
+        startNewLapDist = true;
+      } else if (this.pendingSfCatchup) {
+        if (lapMs > 5000 && lapMs < 30000) {
+          // completedLaps did not catch up (e.g. rolling start -> Race Lap 1 or non-paused teleport)
           this.lapShift += 1;
+          this.pendingSfCatchup = false;
+          emittedLap = rawLap + this.lapShift;
+        } else if (lapMs >= 30000) {
+          // Stale/torn read jumped back to the old lap's timer — cancel pending catchup without shifting
           this.pendingSfCatchup = false;
           emittedLap = rawLap + this.lapShift;
         } else {
           emittedLap = rawLap + this.lapShift + 1;
         }
-      } else if (
-        this.prevLapMs > 15000 &&
-        lapMs < 3000 &&
-        !this.wasPausedOrMenu &&
-        ((this.prevLapDistN > 0.8 && lapDistN < 0.2) || (this.prevLapDistN <= 0 && spd > 20))
-      ) {
+      } else if (this.prevLapMs > 10000 && lapMs < 3000) {
         // Case 1: iCurrentTime reset 1–2 frames BEFORE completedLaps incremented at S/F
+        // (regardless of whether normalizedCarPosition wrapped a frame early, in sync, or late).
+        // Hold in pendingSfCatchup so completedLaps incrementing a frame later never double-bumps
+        // emittedLap (+2); if completedLaps never increments (e.g. rolling start -> Race Lap 1 or
+        // a non-paused teleport), lapShift commits cleanly once lapMs crosses 5s.
         this.pendingSfCatchup = true;
         emittedLap = rawLap + this.lapShift + 1;
-        startNewLapDist = true;
-      } else if (
-        (this.prevLapMs > 10000 &&
-          lapMs < 3000 &&
-          (this.wasPausedOrMenu || !(this.prevLapDistN > 0.8 && lapDistN < 0.2))) ||
-        (this.wasPausedOrMenu && this.prevLapMs > 2000 && lapMs < 3000 && lapMs < this.prevLapMs - 1000)
-      ) {
-        // Case 2: garage return / teleport / pause restart on SAME rawLap
-        this.lapShift += 1;
-        emittedLap = rawLap + this.lapShift;
         startNewLapDist = true;
       }
     } else if (rawLap > this.prevRawLap) {
@@ -1178,7 +1186,23 @@ export function filterShortAccLapsInCsvFile(
     .some((s) => !s.keep && s.sawCheckered);
   const shouldStampCheckered = !keptSawCheckered && droppedTrailingSawCheckered && idxFlags >= 0;
   const lastKeptLineIdx = segments[lastKeptSegIdx].endLine;
-  const keptRanges = segments.filter((s) => s.keep).map((s) => [s.startLine, s.endLine]);
+  const keptSegs = segments.filter((s) => s.keep);
+  const droppedNonTrailing = segments.slice(0, lastKeptSegIdx).some((s) => !s.keep);
+  const keptRaceSegs = keptSegs.filter((s) => !s.hasRaceStartFlag);
+  let hasKeptLapGap = false;
+  for (let i = 1; i < keptRaceSegs.length; i++) {
+    if (keptRaceSegs[i].rawLap !== keptRaceSegs[i - 1].rawLap + 1) {
+      hasKeptLapGap = true;
+      break;
+    }
+  }
+  const shouldRenumberLaps = (droppedNonTrailing || hasKeptLapGap) && idxLapNum >= 0;
+  let nextSeqLap = 0;
+  const keptRanges = keptSegs.map((s) => ({
+    start: s.startLine,
+    end: s.endLine,
+    outLap: shouldRenumberLaps ? (s.hasRaceStartFlag ? 0 : nextSeqLap++) : null,
+  }));
 
   const writeTarget = path.join(path.dirname(dstPath), `.${path.basename(dstPath)}.filtered.tmp`);
   const outFd = fs.openSync(writeTarget, "w");
@@ -1197,22 +1221,25 @@ export function filterShortAccLapsInCsvFile(
         outBuf += line + "\n";
         return;
       }
-      while (rangePtr < keptRanges.length && lineIdx > keptRanges[rangePtr][1]) {
+      while (rangePtr < keptRanges.length && lineIdx > keptRanges[rangePtr].end) {
         rangePtr++;
       }
       if (rangePtr >= keptRanges.length) return;
-      const [s, e] = keptRanges[rangePtr];
-      if (lineIdx < s || lineIdx > e) return;
+      const range = keptRanges[rangePtr];
+      if (lineIdx < range.start || lineIdx > range.end) return;
 
-      if (shouldStampCheckered && lineIdx === lastKeptLineIdx) {
+      const stampHere = shouldStampCheckered && lineIdx === lastKeptLineIdx;
+      const renumberHere = range.outLap !== null;
+      if (stampHere || renumberHere) {
         const parts = line.split("\t");
-        if (idxFlags < parts.length) {
-          parts[idxFlags] = "5";
-          outBuf += parts.join("\t") + "\n";
-          preservedCheckered = true;
-        } else {
-          outBuf += line + "\n";
+        if (renumberHere && idxLapNum < parts.length) {
+          parts[idxLapNum] = String(range.outLap);
         }
+        if (stampHere && idxFlags < parts.length) {
+          parts[idxFlags] = "5";
+          preservedCheckered = true;
+        }
+        outBuf += parts.join("\t") + "\n";
       } else {
         outBuf += line + "\n";
       }
