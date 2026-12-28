@@ -31,7 +31,7 @@ export interface GeminiUsage {
 
 export function normalizeThinkingLevel(
   raw: string | undefined,
-  fallback: ThinkingLevel = "MEDIUM"
+  fallback: ThinkingLevel = "HIGH"
 ): ThinkingLevel {
   const normalized = raw?.trim().toUpperCase();
   if (normalized && VALID_THINKING_LEVELS.includes(normalized as ThinkingLevel)) {
@@ -781,7 +781,7 @@ export async function callGemini(opts: GeminiCallOptions): Promise<GeminiResult>
     toolExecutor,
     maxToolRounds = 4,
     temperature = undefined,
-    thinkingLevel = "MEDIUM",
+    thinkingLevel = "HIGH",
     maxOutputTokens = 6144,
     attemptTimeoutMs = 45_000,
     totalBudgetMs = functionDeclarations && functionDeclarations.length > 0 ? 90_000 : 75_000,

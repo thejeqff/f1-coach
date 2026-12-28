@@ -3,7 +3,7 @@ export const DEFAULT_OVERLAY_HEIGHT = 940;
 export const DEFAULT_MARGIN_X = 16;
 
 export const DEFAULT_OVERLAY_CONFIG = {
-  opacity: 0.6,
+  opacity: 0.7,
   units: "imperial", // "imperial" (°F / lbs) | "metric" (°C / kg)
   x: null,
   y: null,

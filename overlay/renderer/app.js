@@ -66,14 +66,14 @@ function loadBrowserPrefs() {
   try {
     const raw = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
     return {
-      opacity: typeof raw.opacity === "number" ? raw.opacity : 0.6,
+      opacity: typeof raw.opacity === "number" ? raw.opacity : 0.7,
       units: raw.units === "metric" ? "metric" : "imperial",
       locked: false,
       controlUrl: queryControlUrl || DEFAULT_CONTROL_URL,
     };
   } catch {
     return {
-      opacity: 0.6,
+      opacity: 0.7,
       units: "imperial",
       locked: false,
       controlUrl: queryControlUrl || DEFAULT_CONTROL_URL,
@@ -809,6 +809,45 @@ function bindEvents() {
   };
   shell.addEventListener("pointerup", endDrag);
   shell.addEventListener("pointercancel", endDrag);
+
+  // When locked (click-through), Electron forwards mousemove coordinates via
+  // setIgnoreMouseEvents(true, { forward: true }). Temporarily enable clicks
+  // only while the cursor is directly over the lock button so it can unlock.
+  if (api?.setLockButtonHovered) {
+    let lastLockHover = false;
+    const setHover = (next) => {
+      const hovered = Boolean(next);
+      if (hovered === lastLockHover) return;
+      lastLockHover = hovered;
+      void api.setLockButtonHovered(hovered);
+    };
+
+    const lockBtn = el("btn-lock");
+    const isPointInLockBtn = (x, y) => {
+      if (!lockBtn) return false;
+      const r = lockBtn.getBoundingClientRect();
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    };
+
+    window.addEventListener(
+      "mousemove",
+      (ev) => {
+        if (!overlayState.config.locked) {
+          if (lastLockHover) setHover(false);
+          return;
+        }
+        setHover(isPointInLockBtn(ev.clientX, ev.clientY));
+      },
+      { passive: true }
+    );
+
+    if (lockBtn) {
+      lockBtn.addEventListener("mouseenter", () => setHover(true));
+      lockBtn.addEventListener("mouseleave", () => setHover(false));
+    }
+
+    document.documentElement.addEventListener("mouseleave", () => setHover(false));
+  }
 }
 
 async function init() {

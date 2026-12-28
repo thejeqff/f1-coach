@@ -313,13 +313,78 @@ describe("F1 Overlay Control API (pause/resume, /live, /stream SSE)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("manages ACC bridge and overlay child processes over HTTP control endpoints", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-proc-test-"));
+    const spawned: Array<{ cmd: string; args: string[]; killed: boolean }> = [];
+    const mockSpawn = (cmd: string, args: string[]) => {
+      const record = { cmd, args, killed: false };
+      spawned.push(record);
+      return {
+        pid: 1000 + spawned.length,
+        exitCode: null as number | null,
+        killed: false,
+        stderr: { on: () => {} },
+        on: () => {},
+        kill() {
+          this.killed = true;
+          this.exitCode = 0;
+          record.killed = true;
+        },
+      };
+    };
+
+    const controller = createF1RecorderController({
+      out: tmpDir,
+      port: 20777,
+      controlPort: 0,
+      noControl: false,
+      standby: true,
+      idleMs: 15000,
+      spawnProcess: mockSpawn,
+      pythonCommand: { cmd: "python", args: [] },
+      overlayLaunchSpec: { cmd: "electron", args: ["."], cwd: tmpDir },
+    });
+    const server = createControlHttpServer(controller);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const initStatus = await (await fetch(`${baseUrl}/status`)).json();
+      expect(initStatus.processes.accBridge.running).toBe(false);
+      expect(initStatus.processes.overlay.running).toBe(false);
+
+      const startAcc = await (await fetch(`${baseUrl}/acc-bridge/start`, { method: "POST" })).json();
+      expect(startAcc.processes.accBridge.running).toBe(true);
+      expect(startAcc.processes.accBridge.pid).toBe(1001);
+      expect(spawned[0].cmd).toBe("python");
+      expect(spawned[0].args.some((a) => a.includes("acc-shm-bridge.py"))).toBe(true);
+
+      const startOverlay = await (await fetch(`${baseUrl}/overlay/start`, { method: "POST" })).json();
+      expect(startOverlay.processes.overlay.running).toBe(true);
+      expect(startOverlay.processes.overlay.pid).toBe(1002);
+
+      const stopAcc = await (await fetch(`${baseUrl}/acc-bridge/stop`, { method: "POST" })).json();
+      expect(stopAcc.processes.accBridge.running).toBe(false);
+      expect(spawned[0].killed).toBe(true);
+
+      const stopOverlay = await (await fetch(`${baseUrl}/overlay/stop`, { method: "POST" })).json();
+      expect(stopOverlay.processes.overlay.running).toBe(false);
+      expect(spawned[1].killed).toBe(true);
+    } finally {
+      await controller.shutdown();
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Overlay Layout & Telemetry Format Helpers", () => {
-  it("defaults to 2x HUD size, 60% opacity, Imperial units, and full left-center positioning", () => {
+  it("defaults to 2x HUD size, 70% opacity, Imperial units, and full left-center positioning", () => {
     expect(DEFAULT_OVERLAY_WIDTH).toBe(560);
     expect(DEFAULT_OVERLAY_HEIGHT).toBe(940);
-    expect(DEFAULT_OVERLAY_CONFIG.opacity).toBe(0.6);
+    expect(DEFAULT_OVERLAY_CONFIG.opacity).toBe(0.7);
     expect(DEFAULT_OVERLAY_CONFIG.units).toBe("imperial");
     expect(clampOpacity(0.05)).toBe(0.2);
     expect(clampOpacity(1.4)).toBe(1.0);
@@ -337,7 +402,7 @@ describe("Overlay Layout & Telemetry Format Helpers", () => {
     ).toEqual({ x: 0, y: 140 });
 
     expect(normalizeOverlayConfig({ opacity: 0.75, units: "metric" }).units).toBe("metric");
-    expect(normalizeOverlayConfig({ opacity: "bad" }).opacity).toBe(0.6);
+    expect(normalizeOverlayConfig({ opacity: "bad" }).opacity).toBe(0.7);
   });
 
   it("formats Imperial (°F / lbs) and Metric (°C / kg) values, smooth wear gradient, and body-only damage", () => {

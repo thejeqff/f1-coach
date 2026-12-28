@@ -1075,8 +1075,8 @@ describe("Gemini Helium & future-proofing safeguards", () => {
     expect(normalizeThinkingLevel("Low")).toBe("LOW");
     expect(normalizeThinkingLevel("XHIGH")).toBe("XHIGH");
     expect(normalizeThinkingLevel("ultra", "HIGH")).toBe("HIGH");
-    expect(normalizeThinkingLevel(undefined)).toBe("MEDIUM");
-    expect(normalizeThinkingLevel("   ")).toBe("MEDIUM");
+    expect(normalizeThinkingLevel(undefined)).toBe("HIGH");
+    expect(normalizeThinkingLevel("   ")).toBe("HIGH");
 
     expect(parseFallbackModels(" gemini-helium , gemini-4-neon, , gemini-helium ")).toEqual([
       "gemini-helium",

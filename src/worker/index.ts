@@ -26,7 +26,7 @@ app.get("/api/health", (c) => {
     ok: true,
     model,
     summary_model: c.env.GEMINI_SUMMARY_MODEL?.trim() || model,
-    thinking_level: normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM"),
+    thinking_level: normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "HIGH"),
     auth_mode: c.env.AUTH_MODE || "dev",
     gemini_configured: Boolean(c.env.GEMINI_API_KEY && c.env.GEMINI_API_KEY !== "your_gemini_api_key_here"),
   });

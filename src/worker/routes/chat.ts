@@ -447,7 +447,7 @@ chatRoutes.post("/", async (c) => {
   const apiKey = c.env.GEMINI_API_KEY;
   const model = c.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const summaryModel = c.env.GEMINI_SUMMARY_MODEL?.trim() || model;
-  const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM");
+  const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "HIGH");
   const fallbackModels = parseFallbackModels(c.env.GEMINI_FALLBACK_MODELS);
 
   const searchIntent = detectExplicitWebSearchIntent(userText);
@@ -1117,7 +1117,7 @@ chatRoutes.post("/actions/:id", async (c) => {
   const apiKey = c.env.GEMINI_API_KEY ?? "";
   const model = c.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const summaryModel = c.env.GEMINI_SUMMARY_MODEL?.trim() || model;
-  const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "MEDIUM");
+  const thinkingLevel = normalizeThinkingLevel(c.env.GEMINI_THINKING_LEVEL, "HIGH");
   const fallbackModels = parseFallbackModels(c.env.GEMINI_FALLBACK_MODELS);
 
   const cont = JSON.parse(String(actionRow.continuation_json || "{}")) as PendingContinuationState;

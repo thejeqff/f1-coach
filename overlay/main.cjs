@@ -24,6 +24,7 @@ let layoutMod = null;
 let config = null;
 let moveMode = false;
 let isVisible = true;
+let lockButtonHovered = false;
 
 function getConfigPath() {
   return path.join(app.getPath("userData"), "overlay-config.json");
@@ -74,12 +75,20 @@ function applyOpacity(value) {
   sendStateUpdate();
 }
 
+function syncIgnoreMouseEvents() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const shouldIgnore = Boolean(config.locked) && !lockButtonHovered;
+  mainWindow.setIgnoreMouseEvents(shouldIgnore, { forward: true });
+}
+
 function applyLocked(locked) {
   config.locked = Boolean(locked);
-  if (config.locked) moveMode = false;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setIgnoreMouseEvents(config.locked, { forward: true });
+  if (config.locked) {
+    moveMode = false;
+  } else {
+    lockButtonHovered = false;
   }
+  syncIgnoreMouseEvents();
   saveConfig();
   rebuildTrayMenu();
   sendStateUpdate();
@@ -89,9 +98,8 @@ function applyMoveMode(next) {
   moveMode = Boolean(next);
   if (moveMode && config.locked) {
     config.locked = false;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setIgnoreMouseEvents(false, { forward: true });
-    }
+    lockButtonHovered = false;
+    syncIgnoreMouseEvents();
     saveConfig();
   }
   rebuildTrayMenu();
@@ -116,6 +124,8 @@ function resetToLeftCenter() {
 function toggleVisibility() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (isVisible) {
+    lockButtonHovered = false;
+    syncIgnoreMouseEvents();
     mainWindow.hide();
     isVisible = false;
   } else {
@@ -178,8 +188,8 @@ function rebuildTrayMenu() {
     { type: "separator" },
     {
       label: "Opacity",
-      submenu: [0.4, 0.6, 0.8, 1.0].map((val) => ({
-        label: `${Math.round(val * 100)}%${val === 0.6 ? " (Default)" : ""}`,
+      submenu: [0.4, 0.5, 0.7, 0.85, 1.0].map((val) => ({
+        label: `${Math.round(val * 100)}%${val === 0.7 ? " (Default)" : ""}`,
         type: "radio",
         checked: Math.abs(config.opacity - val) < 0.03,
         click: () => applyOpacity(val),
@@ -321,6 +331,13 @@ function registerIpc() {
   ipcMain.handle("overlay:set-locked", (_ev, locked) => {
     applyLocked(locked);
     return { config, moveMode, visible: isVisible };
+  });
+
+  ipcMain.handle("overlay:set-lock-btn-hover", (_ev, hovered) => {
+    const next = Boolean(hovered);
+    if (next === lockButtonHovered) return;
+    lockButtonHovered = next;
+    syncIgnoreMouseEvents();
   });
 
   ipcMain.handle("overlay:set-move-mode", (_ev, next) => {

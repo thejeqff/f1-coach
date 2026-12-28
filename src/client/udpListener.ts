@@ -1,5 +1,17 @@
 export const DEFAULT_UDP_CONTROL_URL = "http://127.0.0.1:20778";
 
+export interface ManagedProcessStatus {
+  running: boolean;
+  pid: number | null;
+  error: string | null;
+  startedAt: number | null;
+}
+
+export interface LocalProcessesStatus {
+  accBridge: ManagedProcessStatus;
+  overlay: ManagedProcessStatus;
+}
+
 export interface UdpListenerStatus {
   ok: boolean;
   listening: boolean;
@@ -20,6 +32,7 @@ export interface UdpListenerStatus {
   savedCount: number;
   lastSavedFile: string | null;
   error: string | null;
+  processes?: LocalProcessesStatus;
 }
 
 async function requestControl(
@@ -73,4 +86,28 @@ export function resumeUdpRecording(
   baseUrl = DEFAULT_UDP_CONTROL_URL
 ): Promise<UdpListenerStatus> {
   return requestControl("/resume", "POST", baseUrl, 3000);
+}
+
+export function startAccBridge(
+  baseUrl = DEFAULT_UDP_CONTROL_URL
+): Promise<UdpListenerStatus> {
+  return requestControl("/acc-bridge/start", "POST", baseUrl, 5000);
+}
+
+export function stopAccBridge(
+  baseUrl = DEFAULT_UDP_CONTROL_URL
+): Promise<UdpListenerStatus> {
+  return requestControl("/acc-bridge/stop", "POST", baseUrl, 5000);
+}
+
+export function startOverlay(
+  baseUrl = DEFAULT_UDP_CONTROL_URL
+): Promise<UdpListenerStatus> {
+  return requestControl("/overlay/start", "POST", baseUrl, 5000);
+}
+
+export function stopOverlay(
+  baseUrl = DEFAULT_UDP_CONTROL_URL
+): Promise<UdpListenerStatus> {
+  return requestControl("/overlay/stop", "POST", baseUrl, 5000);
 }

@@ -39,6 +39,7 @@
   ],
   "vars": {
     "GEMINI_MODEL": "gemini-helium",
+    "GEMINI_THINKING_LEVEL": "HIGH",
     "AUTH_MODE": "cloudflare-access"
   }
 }

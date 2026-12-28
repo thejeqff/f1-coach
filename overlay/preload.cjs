@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld("overlayApi", {
   setOpacity: (value) => ipcRenderer.invoke("overlay:set-opacity", value),
   setUnits: (units) => ipcRenderer.invoke("overlay:set-units", units),
   setLocked: (locked) => ipcRenderer.invoke("overlay:set-locked", locked),
+  setLockButtonHovered: (hovered) => ipcRenderer.invoke("overlay:set-lock-btn-hover", hovered),
   setMoveMode: (next) => ipcRenderer.invoke("overlay:set-move-mode", next),
   moveBy: (dx, dy) => ipcRenderer.invoke("overlay:move-by", { dx, dy }),
   resetPosition: () => ipcRenderer.invoke("overlay:reset-position"),

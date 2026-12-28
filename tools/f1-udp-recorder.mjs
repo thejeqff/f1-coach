@@ -12,6 +12,7 @@
  *   node tools/f1-udp-recorder.mjs --out "C:\\Telemetry" --standby --control-port 20778
  */
 
+import { spawn, spawnSync } from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
 import http from "node:http";
@@ -1293,12 +1294,88 @@ function parseArgs(argv) {
   return opts;
 }
 
+const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function resolvePythonCommand() {
+  const candidates =
+    process.platform === "win32"
+      ? [
+          { cmd: "python", args: [] },
+          { cmd: "py", args: ["-3"] },
+          { cmd: "python3", args: [] },
+        ]
+      : [
+          { cmd: "python3", args: [] },
+          { cmd: "python", args: [] },
+        ];
+  for (const c of candidates) {
+    try {
+      const check = spawnSync(c.cmd, [...c.args, "--version"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 2000,
+      });
+      if (check.status === 0) return c;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+function resolveOverlayLaunchSpec(repoRoot) {
+  const overlayDir = path.join(repoRoot, "overlay");
+  if (!fs.existsSync(overlayDir)) {
+    return { error: `Overlay folder not found at ${overlayDir}` };
+  }
+  if (process.platform === "win32") {
+    const winBin = path.join(overlayDir, "node_modules", "electron", "dist", "electron.exe");
+    if (fs.existsSync(winBin)) {
+      return { cmd: winBin, args: ["."], cwd: overlayDir };
+    }
+    const winCmd = path.join(overlayDir, "node_modules", ".bin", "electron.cmd");
+    if (fs.existsSync(winCmd)) {
+      return { cmd: winCmd, args: ["."], cwd: overlayDir, shell: true };
+    }
+    return { cmd: "npm.cmd", args: ["--prefix", overlayDir, "start"], cwd: repoRoot, shell: true };
+  }
+  const unixBin = path.join(overlayDir, "node_modules", ".bin", "electron");
+  if (fs.existsSync(unixBin)) {
+    return { cmd: unixBin, args: ["."], cwd: overlayDir };
+  }
+  return { cmd: "npm", args: ["--prefix", overlayDir, "start"], cwd: repoRoot };
+}
+
+function killChildTree(child) {
+  if (!child || child.exitCode !== null || child.killed) return;
+  try {
+    if (process.platform === "win32" && child.pid) {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 3000,
+      });
+      return;
+    }
+    child.kill("SIGTERM");
+  } catch {
+    // ignore already-exited child
+  }
+}
+
 export function createF1RecorderController(opts) {
   fs.mkdirSync(opts.out, { recursive: true });
+  const repoRoot = opts.repoRoot || DEFAULT_REPO_ROOT;
+  const spawnFn = opts.spawnProcess || spawn;
   const state = new F1SessionState();
   const accState = new AccSessionState();
   const wrcState = new WrcSessionState();
   const liveSubscribers = new Set();
+
+  const managedProcesses = {
+    accBridge: { child: null, running: false, pid: null, error: null, startedAt: null },
+    overlay: { child: null, running: false, pid: null, error: null, startedAt: null },
+  };
 
   let socket = null;
   let listening = false;
@@ -1671,6 +1748,16 @@ export function createF1RecorderController(opts) {
           ? state.session?.trackName ?? null
           : accState.track || wrcState.stageLabel || state.session?.trackName || null;
 
+    const getProcessSummary = (key) => {
+      const entry = managedProcesses[key];
+      return {
+        running: Boolean(entry.running),
+        pid: entry.pid || null,
+        error: entry.error || null,
+        startedAt: entry.startedAt || null,
+      };
+    };
+
     return {
       ok: true,
       listening,
@@ -1694,8 +1781,133 @@ export function createF1RecorderController(opts) {
       savedCount,
       lastSavedFile: lastSavedFile || null,
       error: lastError || null,
+      processes: {
+        accBridge: getProcessSummary("accBridge"),
+        overlay: getProcessSummary("overlay"),
+      },
     };
   };
+
+  const launchManagedProcess = (key, label, spec) => {
+    const entry = managedProcesses[key];
+    if (entry.running && entry.child) {
+      return getStatus();
+    }
+    if (spec?.error) {
+      entry.running = false;
+      entry.pid = null;
+      entry.error = spec.error;
+      entry.startedAt = null;
+      emitStatus();
+      return getStatus();
+    }
+
+    entry.error = null;
+    try {
+      const child = spawnFn(spec.cmd, spec.args, {
+        cwd: spec.cwd || repoRoot,
+        shell: Boolean(spec.shell),
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: Boolean(spec.windowsHide),
+      });
+
+      entry.child = child;
+      entry.running = true;
+      entry.pid = child.pid ?? null;
+      entry.startedAt = Date.now();
+      let stderrTail = "";
+
+      if (child.stderr && typeof child.stderr.on === "function") {
+        child.stderr.on("data", (chunk) => {
+          stderrTail = (stderrTail + String(chunk)).slice(-400);
+        });
+      }
+
+      child.on?.("error", (err) => {
+        if (entry.child === child) {
+          entry.child = null;
+          entry.running = false;
+          entry.pid = null;
+          entry.startedAt = null;
+          entry.error = `Failed to start ${label}: ${err?.message || String(err)}`;
+          emitStatus();
+        }
+      });
+
+      child.on?.("exit", (code, signal) => {
+        if (entry.child === child) {
+          entry.child = null;
+          entry.running = false;
+          entry.pid = null;
+          entry.startedAt = null;
+          if (code !== 0 && code !== null && !signal) {
+            const detail = stderrTail.trim().split(/\r?\n/).pop();
+            entry.error = detail
+              ? `${label} exited (${code}): ${detail}`
+              : `${label} exited with code ${code}`;
+          }
+          emitStatus();
+        }
+      });
+
+      console.log(`[helper] Started ${label} (pid=${entry.pid ?? "?"})`);
+      emitStatus();
+    } catch (err) {
+      entry.child = null;
+      entry.running = false;
+      entry.pid = null;
+      entry.startedAt = null;
+      entry.error = `Failed to start ${label}: ${err?.message || String(err)}`;
+      emitStatus();
+    }
+    return getStatus();
+  };
+
+  const stopManagedProcess = (key, label) => {
+    const entry = managedProcesses[key];
+    const child = entry.child;
+    entry.child = null;
+    entry.running = false;
+    entry.pid = null;
+    entry.startedAt = null;
+    entry.error = null;
+    if (child) {
+      killChildTree(child);
+      console.log(`[helper] Stopped ${label}`);
+    }
+    emitStatus();
+    return getStatus();
+  };
+
+  const startAccBridge = () => {
+    const scriptPath = path.join(repoRoot, "tools", "acc-shm-bridge.py");
+    if (!fs.existsSync(scriptPath)) {
+      return launchManagedProcess("accBridge", "ACC Bridge", {
+        error: `ACC bridge script not found at ${scriptPath}`,
+      });
+    }
+    const py = opts.pythonCommand || resolvePythonCommand();
+    if (!py) {
+      return launchManagedProcess("accBridge", "ACC Bridge", {
+        error: "Python 3 not found on PATH. Install Python 3 to run the ACC shared-memory bridge.",
+      });
+    }
+    return launchManagedProcess("accBridge", "ACC Bridge", {
+      cmd: py.cmd,
+      args: [...py.args, scriptPath, "--host", "127.0.0.1", "--port", String(opts.port), "--hz", "60"],
+      cwd: repoRoot,
+      windowsHide: true,
+    });
+  };
+
+  const stopAccBridge = () => stopManagedProcess("accBridge", "ACC Bridge");
+
+  const startOverlay = () => {
+    const spec = opts.overlayLaunchSpec || resolveOverlayLaunchSpec(repoRoot);
+    return launchManagedProcess("overlay", "Overlay", spec);
+  };
+
+  const stopOverlay = () => stopManagedProcess("overlay", "Overlay");
 
   const idleTimer = setInterval(() => {
     if (!stream || lastPacketAt <= 0 || manualPaused) return;
@@ -1712,6 +1924,8 @@ export function createF1RecorderController(opts) {
 
   const shutdown = async () => {
     clearInterval(idleTimer);
+    stopAccBridge();
+    stopOverlay();
     await stopListening("interrupt");
   };
 
@@ -1720,6 +1934,10 @@ export function createF1RecorderController(opts) {
     stopListening,
     pauseRecording,
     resumeRecording,
+    startAccBridge,
+    stopAccBridge,
+    startOverlay,
+    stopOverlay,
     getStatus,
     getLiveTelemetry,
     subscribeLive,
@@ -1839,6 +2057,34 @@ export function createControlHttpServer(controller) {
       return;
     }
 
+    if (req.method === "POST" && urlPath === "/acc-bridge/start") {
+      const status = controller.startAccBridge();
+      res.writeHead(status.processes?.accBridge?.error ? 500 : 200);
+      res.end(JSON.stringify(status));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/acc-bridge/stop") {
+      const status = controller.stopAccBridge();
+      res.writeHead(200);
+      res.end(JSON.stringify(status));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/overlay/start") {
+      const status = controller.startOverlay();
+      res.writeHead(status.processes?.overlay?.error ? 500 : 200);
+      res.end(JSON.stringify(status));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/overlay/stop") {
+      const status = controller.stopOverlay();
+      res.writeHead(200);
+      res.end(JSON.stringify(status));
+      return;
+    }
+
     res.writeHead(404);
     res.end(JSON.stringify({ ok: false, error: "Not found" }));
   });
@@ -1852,7 +2098,7 @@ function startRecorder(opts) {
     controlServer = createControlHttpServer(controller);
     controlServer.listen(opts.controlPort, "127.0.0.1", () => {
       console.log(
-        `Pit Wall Coach control API ready on http://127.0.0.1:${opts.controlPort} (/status, /live, /stream, /start, /stop, /pause, /resume)`
+        `Pit Wall Coach control API ready on http://127.0.0.1:${opts.controlPort} (/status, /live, /stream, /start, /stop, /pause, /resume, /acc-bridge/*, /overlay/*)`
       );
     });
   }
