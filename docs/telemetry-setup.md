@@ -13,17 +13,38 @@ Pit Wall Coach supports **one single watched telemetry folder**. Drop exports fr
 
 You have **two** fully supported options:
 
-### Option A — Direct UDP Recorder (Zero extra software / SRT replacement)
-Pit Wall Coach includes a zero-dependency Node.js recorder (`tools/f1-udp-recorder.mjs`) that auto-detects F1 24, F1 25 (22-car), and F1 26 / F1 25 2026 Season Pack (24-car + Active Aero / Overtake) UDP packets and writes SRT-compatible TSV sessions straight into your watched sync folder:
+### Option A — Direct UDP Receiver (Zero extra software / no SRT app required)
+Pit Wall Coach includes a zero-dependency Node.js receiver (`tools/f1-udp-recorder.mjs`) that auto-detects F1 24, F1 25 (22-car), and F1 26 / F1 25 2026 Season Pack (24-car + Active Aero / Overtake) UDP packets and writes Pit Wall Coach CSV sessions straight into your watched sync folder:
 1. In the game, open **Settings → Telemetry Settings**, enable **UDP Telemetry**, and point it at your PC's IP on port `20777` (60Hz recommended; consoles work over LAN too).
-2. Run the recorder pointing at your watched sync folder (use `--standby` if you want it ready at Windows login and controlled from the **Start UDP** button in Pit Wall Coach):
+2. Run the receiver pointing at your watched sync folder (use `--standby` if you want it ready at Windows login and controlled from the **Start UDP** button in Pit Wall Coach or the live overlay):
    ```bash
    node tools/f1-udp-recorder.mjs --out "C:\YourSyncFolder" --port 20777 --standby
    ```
-   *(Control API runs locally on `http://127.0.0.1:20778`; customize with `--control-port` or disable with `--no-control`. No Steam or SRT required, so your Steam Deck stays free.)*
+   *(Local HTTP + live SSE API runs on `http://127.0.0.1:20778` — customize with `--control-port` or disable with `--no-control`. No Steam or SRT app required, so your Steam Deck stays free.)*
 3. Each completed session (`SEND`, new `SSTA` with a different `sessionUID`, `sessionUID` change, true restart, idle beyond `--pause-grace-ms`, or clicking Stop) saves atomically as `F1YYYY-<epoch>.csv` and uploads automatically. Mid-session pauses and pit garage visits stay inside the same session file (`--pause-grace-ms` defaults to 10 minutes).
 
-### Option B — Sim Racing Telemetry (SRT) `.csv`
+### In-Game HUD Overlay (F1 25 — Phase 1)
+The desktop overlay lives in the isolated `overlay/` folder and reads live telemetry straight from the Pit Wall Coach receiver on `http://127.0.0.1:20778` (no second UDP port needed):
+- **Data flow:** `F1 25 (UDP :20777)` → `tools/f1-udp-recorder.mjs` → `Overlay HUD (SSE/HTTP :20778)`
+- **One-time install:**
+  ```bash
+  cd overlay && npm install
+  ```
+- **Run:**
+  ```bash
+  npm run overlay
+  ```
+  *(Tip: You can test without F1 25 open by running `node tools/f1-udp-simulator.mjs --port 20777 --damage` in another terminal.)*
+- **Display mode:** Set **F1 25 → Settings → Video Mode → Display Mode** to **Windowed (Fullscreen) / Borderless** so the transparent always-on-top HUD renders cleanly without any DLL/DirectX injection.
+- **Defaults & panels:** Full left-center alignment at **60% opacity**, Imperial units (`°F` / `lbs`) with a `°C` / `kg` toggle, **Track Status** (weather, track/air temp, SC/VSC), **Tire Status** (wear %, surface temp, carcass temp, compound/age, blistering), **Car Status** (fuel load + estimated laps remaining + top-down SVG damage diagram with color-coded markers), and **Pit Wall Coach toggles** (Start/Stop UDP, Pause/Resume CSV recording while keeping the HUD live, Move, Lock click-through, Reset Left-Center, and Opacity slider).
+- **Global hotkeys** (work while F1 25 is focused):
+  - `Ctrl+Shift+O` — Show / Hide overlay
+  - `Ctrl+Shift+L` — Lock / Unlock mouse click-through
+  - `Ctrl+Shift+M` — Toggle Move Mode
+  - `Ctrl+Shift+P` — Pause / Resume CSV recording
+  - `Ctrl+Shift+R` — Start / Stop UDP listener
+
+### Option B — Sim Racing Telemetry (SRT) `.csv` (Legacy / Optional)
 1. Open **Sim Racing Telemetry (SRT)** and record your session as usual.
 2. Export CSV files (`F12026-<timestamp>.csv`, `F12027-<timestamp>.csv`, etc.) directly into your watched sync folder.
 3. Pit Wall Coach detects `F1YYYY-<epoch>.csv` automatically, applies the right regulation guide (including Active Aero & Overtake for 2026+), and discovers any new future-season columns automatically.

@@ -12,7 +12,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "db:migrate:local": "wrangler d1 migrations apply f1-coach-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply f1-coach-db --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply f1-coach-db --remote",
+    "udp:recorder": "node tools/f1-udp-recorder.mjs",
+    "udp:sim": "node tools/f1-udp-simulator.mjs",
+    "overlay": "npm --prefix overlay start"
   },
   "dependencies": {
     "hono": "^4.7.6",

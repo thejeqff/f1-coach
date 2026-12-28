@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pit Wall Coach Overlay — F1 25</title>
+    <link rel="stylesheet" href="./overlay.css" />
+  </head>
+  <body>
+    <div id="overlay-shell" class="overlay-shell">
+      <!-- Top Status & Controls Header -->
+      <header id="drag-header" class="hud-header">
+        <div class="header-top">
+          <div class="status-group">
+            <span id="status-dot" class="status-dot offline"></span>
+            <span id="status-label" class="status-label">OFFLINE</span>
+          </div>
+          <span id="session-meta" class="session-meta">Waiting for F1 25</span>
+        </div>
+
+        <div class="controls-bar">
+          <button
+            id="btn-udp"
+            type="button"
+            class="ctrl-btn"
+            title="Start / Stop UDP Listener (Ctrl+Shift+R)"
+          >
+            <svg id="icon-udp" viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="6 4 20 12 6 20 6 4"></polygon>
+            </svg>
+            <span id="label-udp">Start</span>
+          </button>
+
+          <button
+            id="btn-pause"
+            type="button"
+            class="ctrl-btn"
+            title="Pause / Resume CSV Recording (keeps live HUD running) (Ctrl+Shift+P)"
+            disabled
+          >
+            <svg id="icon-pause" viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="4" width="4" height="16"></rect>
+              <rect x="14" y="4" width="4" height="16"></rect>
+            </svg>
+            <span id="label-pause">Pause</span>
+          </button>
+
+          <button
+            id="btn-move"
+            type="button"
+            class="ctrl-btn icon-only"
+            title="Move Overlay (Ctrl+Shift+M)"
+          >
+            <svg viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="5 9 2 12 5 15"></polyline>
+              <polyline points="9 5 12 2 15 5"></polyline>
+              <polyline points="15 19 12 22 9 19"></polyline>
+              <polyline points="19 9 22 12 19 15"></polyline>
+              <line x1="2" y1="12" x2="22" y2="12"></line>
+              <line x1="12" y1="2" x2="12" y2="22"></line>
+            </svg>
+          </button>
+
+          <button
+            id="btn-lock"
+            type="button"
+            class="ctrl-btn icon-only"
+            title="Lock Click-Through (Ctrl+Shift+L)"
+          >
+            <svg id="icon-lock" viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+              <path d="M7 11V7a5 5 0 0 1 9.9-1"></path>
+            </svg>
+          </button>
+
+          <button
+            id="btn-settings"
+            type="button"
+            class="ctrl-btn icon-only"
+            title="Overlay Settings (Opacity, Units, Position)"
+          >
+            <svg viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+
+        <div id="move-banner" class="move-banner hidden">
+          MOVE MODE — Drag anywhere to reposition
+        </div>
+
+        <div id="settings-drawer" class="settings-drawer hidden">
+          <div class="setting-row">
+            <label for="opacity-slider">Opacity</label>
+            <div class="opacity-control">
+              <input id="opacity-slider" type="range" min="20" max="100" step="5" value="60" />
+              <span id="opacity-value" class="mono">60%</span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <span>Units</span>
+            <div class="unit-toggle">
+              <button id="unit-imperial" type="button" class="unit-btn active">°F / lbs</button>
+              <button id="unit-metric" type="button" class="unit-btn">°C / kg</button>
+            </div>
+          </div>
+
+          <div class="setting-actions">
+            <button id="btn-reset-pos" type="button" class="mini-btn">Reset Left-Center</button>
+            <button id="btn-quit" type="button" class="mini-btn danger">Quit</button>
+          </div>
+
+          <div class="hotkey-grid">
+            <span><kbd>Ctrl+Shift+L</kbd> Lock</span>
+            <span><kbd>Ctrl+Shift+M</kbd> Move</span>
+            <span><kbd>Ctrl+Shift+P</kbd> Pause</span>
+            <span><kbd>Ctrl+Shift+O</kbd> Hide</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Track Status Strip -->
+      <section class="hud-card track-strip" aria-label="Track Status">
+        <div class="weather-block">
+          <span id="weather-icon" class="weather-icon"></span>
+          <div>
+            <div id="weather-label" class="weather-label">Clear</div>
+            <div id="sc-badge" class="sc-badge hidden">VSC</div>
+          </div>
+        </div>
+        <div class="track-temps">
+          <div class="temp-pill">
+            <span class="k-label">TRK</span>
+            <span id="track-temp" class="temp-val mono">--°F</span>
+          </div>
+          <div class="temp-pill">
+            <span class="k-label">AIR</span>
+            <span id="air-temp" class="temp-val mono">--°F</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tire Status Card -->
+      <section class="hud-card" aria-label="Tire Status">
+        <div class="card-title-row">
+          <span class="card-title">TIRES</span>
+          <div class="compound-wrap">
+            <span id="compound-badge" class="compound-badge">?</span>
+            <span id="compound-label" class="compound-label">—</span>
+            <span id="tyre-age" class="tyre-age mono">L0</span>
+          </div>
+        </div>
+
+        <div class="tyre-grid">
+          <div class="tyre-cell" data-wheel="0">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">FL</span>
+              <span id="wear-val-0" class="wear-val mono">--%</span>
+            </div>
+            <div class="wear-bar-track"><div id="wear-bar-0" class="wear-bar-fill"></div></div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">SURF</span>
+                <span id="surf-0" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">CARC</span>
+                <span id="carc-0" class="t-val mono">--°</span>
+              </div>
+            </div>
+            <span id="blister-0" class="blister-badge hidden">BLISTER</span>
+          </div>
+
+          <div class="tyre-cell" data-wheel="1">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">FR</span>
+              <span id="wear-val-1" class="wear-val mono">--%</span>
+            </div>
+            <div class="wear-bar-track"><div id="wear-bar-1" class="wear-bar-fill"></div></div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">SURF</span>
+                <span id="surf-1" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">CARC</span>
+                <span id="carc-1" class="t-val mono">--°</span>
+              </div>
+            </div>
+            <span id="blister-1" class="blister-badge hidden">BLISTER</span>
+          </div>
+
+          <div class="tyre-cell" data-wheel="2">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">RL</span>
+              <span id="wear-val-2" class="wear-val mono">--%</span>
+            </div>
+            <div class="wear-bar-track"><div id="wear-bar-2" class="wear-bar-fill"></div></div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">SURF</span>
+                <span id="surf-2" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">CARC</span>
+                <span id="carc-2" class="t-val mono">--°</span>
+              </div>
+            </div>
+            <span id="blister-2" class="blister-badge hidden">BLISTER</span>
+          </div>
+
+          <div class="tyre-cell" data-wheel="3">
+            <div class="tyre-cell-head">
+              <span class="wheel-pos">RR</span>
+              <span id="wear-val-3" class="wear-val mono">--%</span>
+            </div>
+            <div class="wear-bar-track"><div id="wear-bar-3" class="wear-bar-fill"></div></div>
+            <div class="tyre-temps">
+              <div class="tyre-temp-row">
+                <span class="k-label">SURF</span>
+                <span id="surf-3" class="t-val mono">--°</span>
+              </div>
+              <div class="tyre-temp-row">
+                <span class="k-label">CARC</span>
+                <span id="carc-3" class="t-val mono">--°</span>
+              </div>
+            </div>
+            <span id="blister-3" class="blister-badge hidden">BLISTER</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Car Status Card (Fuel + Visual Damage Map) -->
+      <section class="hud-card" aria-label="Car Status">
+        <div class="card-title-row">
+          <span class="card-title">CAR STATUS</span>
+          <span id="dmg-summary" class="dmg-summary nominal">ALL NOMINAL</span>
+        </div>
+
+        <div class="fuel-block">
+          <div class="fuel-top">
+            <div>
+              <span class="k-label">FUEL LOAD</span>
+              <div id="fuel-mass" class="fuel-mass mono">-- lbs</div>
+            </div>
+            <div class="fuel-laps-wrap">
+              <span class="k-label">LAPS EST.</span>
+              <div class="fuel-laps-line">
+                <span id="fuel-laps" class="fuel-laps mono">--</span>
+                <span id="fuel-delta" class="fuel-delta mono hidden">+0.00</span>
+              </div>
+            </div>
+          </div>
+          <div class="fuel-bar-track">
+            <div id="fuel-bar-fill" class="fuel-bar-fill"></div>
+          </div>
+        </div>
+
+        <div class="damage-layout">
+          <svg
+            id="f1-damage-svg"
+            class="f1-damage-svg"
+            viewBox="0 0 116 172"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-label="F1 Car Damage Diagram"
+          >
+            <!-- Subtle center guide -->
+            <line x1="58" y1="8" x2="58" y2="164" stroke="rgba(255,255,255,0.08)" stroke-width="1" stroke-dasharray="3 3" />
+
+            <!-- Front Wing Left & Right -->
+            <path id="dmg-fl-wing" d="M16 20 L57 14 L57 26 L18 31 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+            <path id="dmg-fr-wing" d="M100 20 L59 14 L59 26 L98 31 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Nose cone -->
+            <path d="M51 24 L65 24 L63 58 L53 58 Z" fill="#18181b" stroke="#52525b" stroke-width="1.2" />
+
+            <!-- Front Suspension Arms -->
+            <line x1="30" y1="45" x2="53" y2="48" stroke="#71717a" stroke-width="2" />
+            <line x1="86" y1="45" x2="63" y2="48" stroke="#71717a" stroke-width="2" />
+
+            <!-- Front Wheels (damage markers) -->
+            <rect id="dmg-wheel-fl" x="15" y="34" width="16" height="28" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+            <rect id="dmg-wheel-fr" x="85" y="34" width="16" height="28" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Floor Plate -->
+            <path id="dmg-floor" d="M35 66 L81 66 L85 128 L31 128 Z" fill="#22c55e" fill-opacity="0.72" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Left & Right Sidepods -->
+            <path id="dmg-sidepod-l" d="M33 68 L48 64 L48 118 L34 114 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+            <path id="dmg-sidepod-r" d="M83 68 L68 64 L68 118 L82 114 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Cockpit & Halo -->
+            <rect x="49" y="58" width="18" height="26" rx="8" fill="#09090b" stroke="#71717a" stroke-width="1.2" />
+
+            <!-- Engine / Power Unit -->
+            <rect id="dmg-engine" x="50" y="86" width="16" height="24" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Gearbox -->
+            <rect id="dmg-gearbox" x="51" y="112" width="14" height="20" rx="3" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Rear Suspension Arms -->
+            <line x1="30" y1="126" x2="51" y2="124" stroke="#71717a" stroke-width="2" />
+            <line x1="86" y1="126" x2="65" y2="124" stroke="#71717a" stroke-width="2" />
+
+            <!-- Rear Wheels (damage markers) -->
+            <rect id="dmg-wheel-rl" x="14" y="110" width="18" height="32" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+            <rect id="dmg-wheel-rr" x="84" y="110" width="18" height="32" rx="4" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Diffuser -->
+            <path id="dmg-diffuser" d="M42 134 L74 134 L78 144 L38 144 Z" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+
+            <!-- Rear Wing -->
+            <rect id="dmg-rear-wing" x="28" y="147" width="60" height="12" rx="2.5" fill="#22c55e" stroke="#09090b" stroke-width="1.5" />
+          </svg>
+
+          <div id="damage-list" class="damage-list">
+            <div class="damage-empty">No damage reported</div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

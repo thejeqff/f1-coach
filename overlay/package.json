@@ -1,0 +1,13 @@
+{
+  "name": "pitwall-coach-overlay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Transparent always-on-top F1 25 telemetry HUD overlay for Pit Wall Coach",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}

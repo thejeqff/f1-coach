@@ -4,8 +4,10 @@ export interface UdpListenerStatus {
   ok: boolean;
   listening: boolean;
   recording: boolean;
-  /** F1 session held open while the game is paused / in garage menus (no UDP). */
+  /** F1 session held open while the game is paused / in garage menus (no UDP), or paused via overlay. */
   paused?: boolean;
+  /** Manually paused CSV recording from overlay while live telemetry keeps streaming. */
+  manualPaused?: boolean;
   udpPort: number;
   controlPort: number | null;
   outDir: string;
@@ -59,4 +61,16 @@ export function stopUdpListener(
   baseUrl = DEFAULT_UDP_CONTROL_URL
 ): Promise<UdpListenerStatus> {
   return requestControl("/stop", "POST", baseUrl, 3000);
+}
+
+export function pauseUdpRecording(
+  baseUrl = DEFAULT_UDP_CONTROL_URL
+): Promise<UdpListenerStatus> {
+  return requestControl("/pause", "POST", baseUrl, 3000);
+}
+
+export function resumeUdpRecording(
+  baseUrl = DEFAULT_UDP_CONTROL_URL
+): Promise<UdpListenerStatus> {
+  return requestControl("/resume", "POST", baseUrl, 3000);
 }

@@ -581,8 +581,12 @@ export function decodeCarStatusPacket(buf, header) {
   return {
     tractionControl: view.getUint8(base + 0),
     antiLockBrakes: view.getUint8(base + 1),
+    fuelMix: view.getUint8(base + 2),
     frontBrakeBias: view.getUint8(base + 3),
+    pitLimiterStatus: view.getUint8(base + 4),
     fuelInTank: view.getFloat32(base + 5, true),
+    fuelCapacity: view.getFloat32(base + 9, true),
+    fuelRemainingLaps: view.getFloat32(base + 13, true),
     drsAllowed: view.getUint8(base + 22),
     actualTyreCompound: view.getUint8(base + 25),
     visualTyreCompound: view.getUint8(base + 26),
@@ -616,9 +620,32 @@ export function decodeCarDamagePacket(buf, header) {
     view.getFloat32(base + 8, true),
     view.getFloat32(base + 12, true),
   ];
+  const tyresDamage = [
+    view.getUint8(base + 16),
+    view.getUint8(base + 17),
+    view.getUint8(base + 18),
+    view.getUint8(base + 19),
+  ];
+  const brakesDamage = [
+    view.getUint8(base + 20),
+    view.getUint8(base + 21),
+    view.getUint8(base + 22),
+    view.getUint8(base + 23),
+  ];
+  const tyreBlisters = is25Plus
+    ? [
+        view.getUint8(base + 24),
+        view.getUint8(base + 25),
+        view.getUint8(base + 26),
+        view.getUint8(base + 27),
+      ]
+    : [0, 0, 0, 0];
   const dOff = is25Plus ? base + 28 : base + 24;
   return {
     tyresWear,
+    tyresDamage,
+    brakesDamage,
+    tyreBlisters,
     frontLeftWingDamage: view.getUint8(dOff + 0),
     frontRightWingDamage: view.getUint8(dOff + 1),
     rearWingDamage: view.getUint8(dOff + 2),
@@ -635,6 +662,8 @@ export function decodeCarDamagePacket(buf, header) {
     iceWear: view.getUint8(dOff + 13),
     mgukWear: view.getUint8(dOff + 14),
     tcWear: view.getUint8(dOff + 15),
+    engineBlown: view.getUint8(dOff + 16),
+    engineSeized: view.getUint8(dOff + 17),
   };
 }
 
@@ -708,6 +737,7 @@ export class F1SessionState {
     this.pendingSfCatchup = false;
     this.lapShift = 0;
     this.wasPausedOrGarage = false;
+    this.pendingManualResume = false;
     this.lastSessionTime = -1;
     this.lastEmittedLap = -1;
   }
@@ -804,7 +834,7 @@ export class F1SessionState {
           emittedLap = rawLapNum + this.lapShift;
         }
       } else if (rawLapNum === this.prevLapNum) {
-        if (this.wasPausedOrGarage && this.prevLapMs > 2000 && lapMs < 3000 && lapMs < this.prevLapMs - 1000) {
+        if ((this.wasPausedOrGarage || this.pendingManualResume) && this.prevLapMs > 2000 && lapMs < 3000 && lapMs < this.prevLapMs - 1000) {
           this.lapShift = Math.max(
             this.lapShift + 1,
             this.lastEmittedLap >= 0 ? this.lastEmittedLap + 1 - rawLapNum : 0
@@ -846,6 +876,7 @@ export class F1SessionState {
           this.prevLapNum = rawLapNum;
           this.prevLapMs = lapMs;
           this.wasPausedOrGarage = false;
+          this.pendingManualResume = false;
           this.lastEmittedLap = rawLapNum;
           this.lastSessionTime = header.sessionTime;
           return { header, row: this.formatSrtRow(rawLapNum), lapReset: true };
@@ -860,6 +891,7 @@ export class F1SessionState {
       }
 
       this.wasPausedOrGarage = false;
+      this.pendingManualResume = false;
       this.lastEmittedLap = emittedLap;
       if (Number.isFinite(header.sessionTime) && header.sessionTime > this.lastSessionTime) {
         this.lastSessionTime = header.sessionTime;
@@ -1015,8 +1047,218 @@ export class F1SessionState {
   }
 }
 
+const F1_WEATHER_LABELS = {
+  0: "Clear",
+  1: "Light Cloud",
+  2: "Overcast",
+  3: "Light Rain",
+  4: "Heavy Rain",
+  5: "Storm",
+};
+
+const F1_SAFETY_CAR_LABELS = {
+  0: "None",
+  1: "Safety Car",
+  2: "VSC",
+  3: "Formation Lap",
+};
+
+const F1_SESSION_TYPE_LABELS = {
+  0: "Unknown",
+  1: "Practice 1",
+  2: "Practice 2",
+  3: "Practice 3",
+  4: "Short Practice",
+  5: "Quali 1",
+  6: "Quali 2",
+  7: "Quali 3",
+  8: "Short Quali",
+  9: "One-Shot Quali",
+  10: "Sprint Shootout 1",
+  11: "Sprint Shootout 2",
+  12: "Sprint Shootout 3",
+  13: "Short Shootout",
+  14: "One-Shot Shootout",
+  15: "Race",
+  16: "Race 2",
+  17: "Race 3",
+  18: "Time Trial",
+};
+
+const F1_VISUAL_TYRE_MAP = {
+  7: { label: "Inter", code: "I", wet: true },
+  8: { label: "Wet", code: "W", wet: true },
+  16: { label: "Soft", code: "S", wet: false },
+  17: { label: "Medium", code: "M", wet: false },
+  18: { label: "Hard", code: "H", wet: false },
+  19: { label: "Super Soft", code: "SS", wet: false },
+  20: { label: "Soft", code: "S", wet: false },
+  21: { label: "Medium", code: "M", wet: false },
+  22: { label: "Hard", code: "H", wet: false },
+};
+
+const F1_ACTUAL_TYRE_FALLBACK = {
+  7: { label: "Inter", code: "I", wet: true },
+  8: { label: "Wet", code: "W", wet: true },
+  16: { label: "C5 Soft", code: "S", wet: false },
+  17: { label: "C4", code: "M", wet: false },
+  18: { label: "C3", code: "M", wet: false },
+  19: { label: "C2", code: "H", wet: false },
+  20: { label: "C1 Hard", code: "H", wet: false },
+  21: { label: "C0 Hard", code: "H", wet: false },
+  22: { label: "C6 Soft", code: "S", wet: false },
+};
+
+function roundNum(value, digits = 1) {
+  if (!Number.isFinite(value)) return 0;
+  const mult = 10 ** digits;
+  return Math.round(value * mult) / mult;
+}
+
+/**
+ * Build a normalized, sim-extensible live telemetry snapshot for the overlay HUD.
+ * Wheel arrays are mapped from UDP [RL, RR, FL, FR] to display [FL, FR, RL, RR].
+ */
+export function buildLiveF1TelemetrySnapshot(state, { connected = false, now = Date.now() } = {}) {
+  const s = state.session;
+  const l = state.lap;
+  const t = state.telemetry;
+  const st = state.status;
+  const d = state.damage;
+
+  const hasAny = Boolean(s || l || t || st || d);
+  if (!hasAny) return null;
+
+  const visualCode = st?.visualTyreCompound ?? 0;
+  const actualCode = st?.actualTyreCompound ?? 0;
+  const compoundInfo =
+    F1_VISUAL_TYRE_MAP[visualCode] ??
+    F1_ACTUAL_TYRE_FALLBACK[actualCode] ??
+    { label: "Unknown", code: "?", wet: false };
+
+  const wearPct = remapWheelsToSrt(d?.tyresWear).map((v) => roundNum(v, 1));
+  const surfaceTempC = remapWheelsToSrt(t?.tyresSurfaceTemp).map((v) => roundNum(v, 0));
+  const carcassTempC = remapWheelsToSrt(t?.tyresInnerTemp).map((v) => roundNum(v, 0));
+  const damagePct = remapWheelsToSrt(d?.tyresDamage).map((v) => Math.round(v || 0));
+  const blisterPct = remapWheelsToSrt(d?.tyreBlisters).map((v) => Math.round(v || 0));
+  const pressurePsi = remapWheelsToSrt(t?.tyresPressure).map((v) => roundNum(v, 1));
+  const brakesPct = remapWheelsToSrt(d?.brakesDamage).map((v) => Math.round(v || 0));
+
+  const trackLength = s?.trackLength ?? 0;
+  const lapDistance = l?.lapDistance ?? 0;
+  const lapProgress =
+    trackLength > 0 ? Math.max(0, Math.min(1, lapDistance / trackLength)) : 0;
+
+  const currentLap = l?.currentLapNum ?? 0;
+  const totalLaps = s?.totalLaps ?? 0;
+  const remainingLapsRaw = st?.fuelRemainingLaps;
+  const remainingLaps =
+    Number.isFinite(remainingLapsRaw) && remainingLapsRaw >= 0
+      ? roundNum(remainingLapsRaw, 2)
+      : null;
+
+  // F1 UDP m_fuelRemainingLaps is fuel remaining in terms of laps (the MFD value).
+  // In races (totalLaps > 1, currentLap >= 1), it already represents surplus/deficit
+  // relative to race finish when small/negative or total laps of fuel in other modes.
+  // Compute explicit raceDeltaLaps only when value clearly reflects total fuel-laps
+  // remaining (> 0) and we know remaining race distance.
+  let raceDeltaLaps = null;
+  if (
+    s &&
+    s.sessionType >= 15 &&
+    s.sessionType <= 17 &&
+    totalLaps > 1 &&
+    currentLap >= 1 &&
+    Number.isFinite(remainingLapsRaw)
+  ) {
+    const lapsLeftInRace = Math.max(0, totalLaps - currentLap + (1 - lapProgress));
+    // F1 games normally report m_fuelRemainingLaps as +/- delta vs race finish on MFD,
+    // which can be negative (deficit) or typically within [-10, +10] of 0, whereas
+    // absolute laps of fuel matches inTank / burnPerLap. Expose raceDeltaLaps when
+    // clearly formatted as total laps >= lapsLeftInRace - 5, or pass through signed.
+    if (remainingLapsRaw < 0 || Math.abs(remainingLapsRaw) < Math.max(3, lapsLeftInRace * 0.45)) {
+      raceDeltaLaps = roundNum(remainingLapsRaw, 2);
+    } else {
+      raceDeltaLaps = roundNum(remainingLapsRaw - lapsLeftInRace, 2);
+    }
+  }
+
+  const weatherCode = s?.weather ?? 0;
+  const safetyCarStatus = s?.safetyCarStatus ?? 0;
+  const sessionType = s?.sessionType ?? 0;
+  const inGarage = (l?.driverStatus ?? -1) === 0 && (t?.speedKph ?? 0) < 5;
+
+  return {
+    schemaVersion: 1,
+    sim: "f1",
+    packetFormat: state.packetFormat || 2025,
+    timestamp: now,
+    connected: Boolean(connected),
+    gamePaused: s?.gamePaused === 1,
+    inGarage,
+    session: {
+      trackName: s?.trackName ?? null,
+      sessionType,
+      sessionLabel: F1_SESSION_TYPE_LABELS[sessionType] ?? "Session",
+      currentLap,
+      totalLaps,
+      lapProgress: roundNum(lapProgress, 3),
+      safetyCarStatus,
+      safetyCarLabel: F1_SAFETY_CAR_LABELS[safetyCarStatus] ?? "None",
+    },
+    track: {
+      weatherCode,
+      weatherLabel: F1_WEATHER_LABELS[weatherCode] ?? "Unknown",
+      trackTempC: s?.trackTemp ?? 0,
+      airTempC: s?.airTemp ?? 0,
+    },
+    tires: {
+      visualCompound: visualCode,
+      actualCompound: actualCode,
+      compoundLabel: compoundInfo.label,
+      compoundCode: compoundInfo.code,
+      isWet: compoundInfo.wet,
+      ageLaps: st?.tyresAgeLaps ?? 0,
+      wearPct,
+      surfaceTempC,
+      carcassTempC,
+      damagePct,
+      blisterPct,
+      pressurePsi,
+    },
+    fuel: {
+      inTankKg: roundNum(st?.fuelInTank ?? 0, 2),
+      capacityKg: roundNum(st?.fuelCapacity ?? 110, 1),
+      remainingLaps: remainingLapsRaw !== undefined && Number.isFinite(remainingLapsRaw)
+        ? roundNum(remainingLapsRaw, 2)
+        : null,
+      remainingLapsSafe: remainingLaps,
+      raceDeltaLaps,
+      mix: st?.fuelMix ?? 1,
+    },
+    damage: {
+      flWing: Math.round(d?.frontLeftWingDamage ?? 0),
+      frWing: Math.round(d?.frontRightWingDamage ?? 0),
+      rearWing: Math.round(d?.rearWingDamage ?? 0),
+      floor: Math.round(d?.floorDamage ?? 0),
+      diffuser: Math.round(d?.diffuserDamage ?? 0),
+      sidepod: Math.round(d?.sidepodDamage ?? 0),
+      gearbox: Math.round(d?.gearBoxDamage ?? 0),
+      engine: Math.round(d?.engineDamage ?? 0),
+      drsFault: Boolean(d?.drsFault),
+      ersFault: Boolean(d?.ersFault),
+      engineBlown: Boolean(d?.engineBlown),
+      engineSeized: Boolean(d?.engineSeized),
+      brakes: brakesPct,
+      tyres: damagePct,
+    },
+  };
+}
+
 const ALLOWED_ORIGIN_RE =
-  /^(https:\/\/f1-coach\.jeffdesurra\.com|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?)$/i;
+  /^(null|https:\/\/f1-coach\.jeffdesurra\.com|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?)$/i;
+
+const LIVE_EMIT_INTERVAL_MS = 66; // ~15 Hz for smooth HUD updates
 
 function parseArgs(argv) {
   const opts = {
@@ -1045,9 +1287,11 @@ export function createF1RecorderController(opts) {
   fs.mkdirSync(opts.out, { recursive: true });
   const state = new F1SessionState();
   const accState = new AccSessionState();
+  const liveSubscribers = new Set();
 
   let socket = null;
   let listening = false;
+  let manualPaused = false;
   let stream = null;
   let tmpPath = "";
   let finalPath = "";
@@ -1056,9 +1300,49 @@ export function createF1RecorderController(opts) {
   let activeGame = ""; // "" | "f1" | "acc"
   let rows = 0;
   let lastPacketAt = 0;
+  let lastLiveEmitAt = 0;
   let savedCount = 0;
   let lastSavedFile = "";
   let lastError = "";
+
+  const getLiveTelemetry = () => {
+    const now = Date.now();
+    const connected = lastPacketAt > 0 && now - lastPacketAt < 3000;
+    if (activeGame === "acc") return null;
+    return buildLiveF1TelemetrySnapshot(state, { connected, now });
+  };
+
+  const emitLive = (event, payload) => {
+    if (liveSubscribers.size === 0) return;
+    for (const cb of liveSubscribers) {
+      try {
+        cb(event, payload);
+      } catch {
+        // ignore broken subscriber callbacks
+      }
+    }
+  };
+
+  const emitStatus = () => {
+    emitLive("status", getStatus());
+  };
+
+  const maybeEmitTelemetry = (force = false) => {
+    if (liveSubscribers.size === 0) return;
+    const now = Date.now();
+    if (!force && now - lastLiveEmitAt < LIVE_EMIT_INTERVAL_MS) return;
+    const snap = getLiveTelemetry();
+    if (!snap) return;
+    lastLiveEmitAt = now;
+    emitLive("telemetry", snap);
+  };
+
+  const subscribeLive = (cb) => {
+    liveSubscribers.add(cb);
+    return () => {
+      liveSubscribers.delete(cb);
+    };
+  };
 
   const closeSession = (reason, { resetState = true } = {}) => {
     const prevGame = activeGame;
@@ -1091,6 +1375,7 @@ export function createF1RecorderController(opts) {
         savedCount++;
         lastSavedFile = fName;
         console.log(`[saved] ${fPath} (${count} rows, reason: ${reason})`);
+        emitStatus();
       } else {
         fs.rmSync(tPath, { force: true });
         console.log(`[discarded] short session (${count} rows, reason: ${reason})`);
@@ -1111,6 +1396,7 @@ export function createF1RecorderController(opts) {
     stream.write(F1_SRT_COLUMNS.join("\t") + "\n");
     const track = state.session?.trackName ?? "detecting...";
     console.log(`[recording] started ${baseName} (format=${header.packetFormat}, track=${track})`);
+    emitStatus();
   };
 
   const openAccSession = (info) => {
@@ -1126,6 +1412,7 @@ export function createF1RecorderController(opts) {
     console.log(
       `[recording] started ${baseName} (game=ACC, track=${info.track || "detecting..."}, car=${info.car || "?"})`
     );
+    emitStatus();
   };
 
   const handleMessage = (msg) => {
@@ -1142,7 +1429,7 @@ export function createF1RecorderController(opts) {
       } else if (result.sessionChanged && stream) {
         closeSession(result.reason || "ACC session changed", { resetState: false });
       }
-      if (result.row) {
+      if (result.row && !manualPaused) {
         if (!stream) openAccSession(result);
         stream.write(result.row + "\n");
         rows++;
@@ -1163,6 +1450,7 @@ export function createF1RecorderController(opts) {
         const evt = decodeEventPacket(msg);
         if (evt?.code === "SEND") {
           closeSession("session ended (SEND)");
+          emitStatus();
           return;
         }
         // Only treat SSTA as a new session when it belongs to a different
@@ -1181,7 +1469,7 @@ export function createF1RecorderController(opts) {
       return;
     }
 
-    if (result.row) {
+    if (result.row && !manualPaused) {
       if (result.lapReset && stream && activeGame === "f1") {
         closeSession("session restarted (lap counter reset)", { resetState: false });
       }
@@ -1189,6 +1477,24 @@ export function createF1RecorderController(opts) {
       stream.write(result.row + "\n");
       rows++;
     }
+
+    maybeEmitTelemetry(false);
+  };
+
+  const pauseRecording = () => {
+    manualPaused = true;
+    state.pendingManualResume = true;
+    const status = getStatus();
+    emitLive("status", status);
+    return status;
+  };
+
+  const resumeRecording = () => {
+    manualPaused = false;
+    state.pendingManualResume = true;
+    const status = getStatus();
+    emitLive("status", status);
+    return status;
   };
 
   const startListening = () =>
@@ -1211,23 +1517,30 @@ export function createF1RecorderController(opts) {
           socket = null;
           listening = false;
         }
-        resolve(getStatus());
+        const status = getStatus();
+        emitLive("status", status);
+        resolve(status);
       });
       sock.on("message", handleMessage);
       sock.bind(opts.port, "0.0.0.0", () => {
         socket = sock;
         listening = true;
         console.log(`[listening] udp://0.0.0.0:${opts.port} -> ${opts.out}`);
-        resolve(getStatus());
+        const status = getStatus();
+        emitLive("status", status);
+        resolve(status);
       });
     });
 
   const stopListening = (reason = "stopped via control API") =>
     new Promise((resolve) => {
+      manualPaused = false;
       closeSession(reason);
       if (!socket) {
         listening = false;
-        resolve(getStatus());
+        const status = getStatus();
+        emitLive("status", status);
+        resolve(status);
         return;
       }
       const sock = socket;
@@ -1235,7 +1548,9 @@ export function createF1RecorderController(opts) {
       listening = false;
       sock.close(() => {
         console.log(`[standby] UDP listener stopped (${reason})`);
-        resolve(getStatus());
+        const status = getStatus();
+        emitLive("status", status);
+        resolve(status);
       });
     });
 
@@ -1257,10 +1572,12 @@ export function createF1RecorderController(opts) {
       ok: true,
       listening,
       recording: Boolean(stream),
+      manualPaused: Boolean(manualPaused),
       paused:
-        Boolean(stream) &&
-        ((isF1 && ((lastPacketAt > 0 && Date.now() - lastPacketAt > opts.idleMs) || state.wasPausedOrGarage)) ||
-          (isAcc && accState.wasPausedOrMenu)),
+        Boolean(manualPaused) ||
+        (Boolean(stream) &&
+          ((isF1 && ((lastPacketAt > 0 && Date.now() - lastPacketAt > opts.idleMs) || state.wasPausedOrGarage)) ||
+            (isAcc && accState.wasPausedOrMenu))),
       udpPort: opts.port,
       controlPort: opts.noControl ? null : opts.controlPort,
       outDir: opts.out,
@@ -1277,7 +1594,7 @@ export function createF1RecorderController(opts) {
   };
 
   const idleTimer = setInterval(() => {
-    if (!stream || lastPacketAt <= 0) return;
+    if (!stream || lastPacketAt <= 0 || manualPaused) return;
     const silentMs = Date.now() - lastPacketAt;
     // ACC streams send explicit pause keepalives, so a silent ACC stream really
     // has stopped. F1 goes quiet in the pause menu / pit garage screens, so keep
@@ -1294,7 +1611,21 @@ export function createF1RecorderController(opts) {
     await stopListening("interrupt");
   };
 
-  return { startListening, stopListening, getStatus, shutdown, handleMessage };
+  return {
+    startListening,
+    stopListening,
+    pauseRecording,
+    resumeRecording,
+    getStatus,
+    getLiveTelemetry,
+    subscribeLive,
+    shutdown,
+    handleMessage,
+  };
+}
+
+function formatSseEvent(event, data) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
 export function createControlHttpServer(controller) {
@@ -1303,6 +1634,8 @@ export function createControlHttpServer(controller) {
     if (origin && ALLOWED_ORIGIN_RE.test(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
+    } else if (!origin) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
     }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
@@ -1317,11 +1650,60 @@ export function createControlHttpServer(controller) {
     }
 
     const urlPath = (req.url || "/").split("?")[0];
+
+    if (req.method === "GET" && urlPath === "/stream") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      res.flushHeaders?.();
+      res.write(
+        formatSseEvent("snapshot", {
+          status: controller.getStatus(),
+          telemetry: controller.getLiveTelemetry(),
+        })
+      );
+
+      const unsubscribe = controller.subscribeLive((event, payload) => {
+        try {
+          res.write(formatSseEvent(event, payload));
+        } catch {
+          // ignore write after close
+        }
+      });
+
+      const heartbeat = setInterval(() => {
+        try {
+          res.write(`: heartbeat ${Date.now()}\n\n`);
+        } catch {
+          // ignore
+        }
+      }, 1000);
+
+      req.on("close", () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      });
+      return;
+    }
+
     res.setHeader("Content-Type", "application/json");
 
     if (req.method === "GET" && urlPath === "/status") {
       res.writeHead(200);
       res.end(JSON.stringify(controller.getStatus()));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/live") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          status: controller.getStatus(),
+          telemetry: controller.getLiveTelemetry(),
+        })
+      );
       return;
     }
 
@@ -1334,6 +1716,20 @@ export function createControlHttpServer(controller) {
 
     if (req.method === "POST" && urlPath === "/stop") {
       const status = await controller.stopListening("stopped from Pit Wall Coach");
+      res.writeHead(200);
+      res.end(JSON.stringify(status));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/pause") {
+      const status = controller.pauseRecording();
+      res.writeHead(200);
+      res.end(JSON.stringify(status));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/resume") {
+      const status = controller.resumeRecording();
       res.writeHead(200);
       res.end(JSON.stringify(status));
       return;
@@ -1352,15 +1748,15 @@ function startRecorder(opts) {
     controlServer = createControlHttpServer(controller);
     controlServer.listen(opts.controlPort, "127.0.0.1", () => {
       console.log(
-        `Pit Wall Coach control API ready on http://127.0.0.1:${opts.controlPort} (/status, /start, /stop)`
+        `Pit Wall Coach control API ready on http://127.0.0.1:${opts.controlPort} (/status, /live, /stream, /start, /stop, /pause, /resume)`
       );
     });
   }
 
   console.log(`Supports F1 24 / F1 25 / F1 26 (& 2026 Season Pack) + ACC (via tools/acc-shm-bridge.py)`);
-  console.log(`Writing SRT-compatible TSV sessions to: ${opts.out}`);
+  console.log(`Writing Pit Wall Coach session CSVs to: ${opts.out}`);
   if (opts.standby) {
-    console.log("Started in standby mode. Click Start UDP in Pit Wall Coach to enable listening.");
+    console.log("Started in standby mode. Click Start UDP in Pit Wall Coach or the overlay to enable listening.");
   } else {
     void controller.startListening();
   }
