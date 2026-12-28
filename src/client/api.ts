@@ -130,6 +130,7 @@ export const api = {
       skipped?: boolean;
       upgraded?: boolean;
       gained_laps?: boolean;
+      reparsed?: boolean;
     }>("/api/sessions", {
       method: "POST",
       body: JSON.stringify(payload),

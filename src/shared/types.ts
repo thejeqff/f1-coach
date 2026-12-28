@@ -408,6 +408,7 @@ export interface KnownTelemetryFile {
   companion_count?: number;
   has_capabilities?: boolean;
   has_session_rules?: boolean;
+  needs_reparse?: boolean;
 }
 
 export interface ParsedSessionPayload {
@@ -445,6 +446,7 @@ export interface ParsedSessionPayload {
   traces: LapTraceBundle[];
   trace_resolution?: TraceResolution;
   source_file_size?: number;
+  force_reparse?: boolean;
 }
 
 export interface SessionListItem {

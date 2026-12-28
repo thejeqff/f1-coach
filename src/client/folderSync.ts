@@ -39,6 +39,7 @@ export interface TelemetryBundle {
   companionHandles: FileHandleLike[];
   parentDir: DirectoryHandleLike;
   existingKnown?: KnownTelemetryFile;
+  forceReparse?: boolean;
 }
 
 export interface FolderSyncScanResult {
@@ -211,6 +212,51 @@ export function isAccMissingSessionRules(
   );
 }
 
+export function getReparseTrackingKey(
+  filename: string,
+  size: number,
+  lastModified: number
+): string {
+  return `${filename.toLowerCase()}:${size}:${lastModified}`;
+}
+
+export function needsKnownFileUpgrade(
+  filename: string,
+  fileSize: number,
+  companionCount: number,
+  existing?: KnownTelemetryFile
+): { needed: boolean; priority: 0 | 1 | 2 } {
+  if (!existing) {
+    return { needed: true, priority: 0 };
+  }
+  if (existing.source_file_size > 0 && fileSize > existing.source_file_size) {
+    return { needed: true, priority: 1 };
+  }
+  if (/\.ld$/i.test(filename) && companionCount > (existing.companion_count ?? 0)) {
+    return { needed: true, priority: 1 };
+  }
+  if (isLegacyNonF1NeedingReparse(filename, existing)) {
+    return { needed: true, priority: 1 };
+  }
+  if (isAccMissingSessionRules(filename, existing)) {
+    return { needed: true, priority: 1 };
+  }
+  if (
+    existing.track_length_m !== undefined &&
+    existing.track_length_m <= 0 &&
+    (existing.total_lap_count ?? 0) > 0
+  ) {
+    return { needed: true, priority: 1 };
+  }
+  if (existing.needs_reparse === true) {
+    return { needed: true, priority: 1 };
+  }
+  if (existing.trace_resolution !== "60hz") {
+    return { needed: true, priority: 2 };
+  }
+  return { needed: false, priority: 2 };
+}
+
 /**
  * Rich multi-format folder scan pairing sibling `.ld` + `.ldx` files, skipping
  * `Processed/` subfolders, and separating files to upload vs already-uploaded
@@ -219,7 +265,13 @@ export function isAccMissingSessionRules(
 export async function scanFolderForSync(
   handle: DirectoryHandleLike,
   knownFiles: Set<string> | Map<string, KnownTelemetryFile>,
-  options?: { maxDepth?: number; minAgeMs?: number; bypassAgeFor?: string[] }
+  options?: {
+    maxDepth?: number;
+    minAgeMs?: number;
+    bypassAgeFor?: string[];
+    reparseTopLevelKnown?: boolean;
+    skipReparseKeys?: Set<string>;
+  }
 ): Promise<FolderSyncScanResult> {
   const maxDepth = options?.maxDepth ?? 3;
   const minAgeMs = options?.minAgeMs ?? 5000;
@@ -229,6 +281,7 @@ export async function scanFolderForSync(
   const readyToArchive: TelemetryBundle[] = [];
 
   async function walk(dir: DirectoryHandleLike, depth: number) {
+    const isTopLevel = depth === 0;
     const primaryEntries: Array<{ handle: FileHandleLike; lower: string; stem: string }> = [];
     const companionByStem = new Map<string, FileHandleLike[]>();
     const subDirs: DirectoryHandleLike[] = [];
@@ -265,6 +318,7 @@ export async function scanFolderForSync(
         const cf = await ch.getFile();
         if (cf.size > 0) compFiles.push(cf);
       }
+      const reparseKey = getReparseTrackingKey(p.handle.name, file.size, file.lastModified);
 
       if (knownFiles instanceof Set) {
         const bundle: TelemetryBundle = {
@@ -274,10 +328,17 @@ export async function scanFolderForSync(
           companionHandles: compHandles,
           parentDir: dir,
         };
-        if (knownFiles.has(p.lower)) {
-          readyToArchive.push(bundle);
-        } else {
+        if (!knownFiles.has(p.lower)) {
           discovered.push({ bundle, priority: 0 });
+        } else if (
+          options?.reparseTopLevelKnown &&
+          isTopLevel &&
+          !options?.skipReparseKeys?.has(reparseKey)
+        ) {
+          bundle.forceReparse = true;
+          discovered.push({ bundle, priority: 1 });
+        } else {
+          readyToArchive.push(bundle);
         }
         continue;
       }
@@ -292,24 +353,24 @@ export async function scanFolderForSync(
         existingKnown: existing,
       };
 
-      if (!existing) {
-        discovered.push({ bundle, priority: 0 });
-      } else if (existing.source_file_size > 0 && file.size > existing.source_file_size) {
-        discovered.push({ bundle, priority: 1 });
-      } else if (isLd && compFiles.length > (existing.companion_count ?? 0)) {
-        discovered.push({ bundle, priority: 1 });
-      } else if (isLegacyNonF1NeedingReparse(p.handle.name, existing)) {
-        discovered.push({ bundle, priority: 1 });
-      } else if (isAccMissingSessionRules(p.handle.name, existing)) {
-        discovered.push({ bundle, priority: 1 });
+      const decision = needsKnownFileUpgrade(
+        p.handle.name,
+        file.size,
+        compFiles.length,
+        existing
+      );
+      if (decision.needed) {
+        if (existing?.needs_reparse) {
+          bundle.forceReparse = true;
+        }
+        discovered.push({ bundle, priority: decision.priority });
       } else if (
-        existing.track_length_m !== undefined &&
-        existing.track_length_m <= 0 &&
-        (existing.total_lap_count ?? 0) > 0
+        options?.reparseTopLevelKnown &&
+        isTopLevel &&
+        !options?.skipReparseKeys?.has(reparseKey)
       ) {
+        bundle.forceReparse = true;
         discovered.push({ bundle, priority: 1 });
-      } else if (existing.trace_resolution !== "60hz") {
-        discovered.push({ bundle, priority: 2 });
       } else {
         readyToArchive.push(bundle);
       }

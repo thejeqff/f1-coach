@@ -9,6 +9,8 @@ import {
 } from "../src/worker/services/traceStorage";
 import { telemetryRoutes } from "../src/worker/routes/telemetry";
 import {
+  getReparseTrackingKey,
+  needsKnownFileUpgrade,
   scanFolderForNewTelemetry,
   scanFolderForSync,
   type DirectoryHandleLike,
@@ -83,6 +85,12 @@ function createMockTelemetryD1() {
   const db = {
     sessions,
     laps,
+    get profile() {
+      return profile;
+    },
+    set profile(next: typeof profile) {
+      profile = next;
+    },
     prepare(sql: string) {
       let params: unknown[] = [];
       const stmt = {
@@ -92,7 +100,16 @@ function createMockTelemetryD1() {
         },
         async first<T = Record<string, unknown>>() {
           if (sql.includes("FROM sessions") && sql.includes("LOWER(filename) = LOWER(?)")) {
-            const [filename, recordedAt, trackCity] = params as [string, string, string];
+            const filename = String(params[0]);
+            if (params.length === 1) {
+              for (const s of sessions.values()) {
+                if (String(s.filename).toLowerCase() === filename.toLowerCase()) {
+                  return { ...s } as T;
+                }
+              }
+              return null;
+            }
+            const [, recordedAt, trackCity] = params as [string, string, string];
             for (const s of sessions.values()) {
               if (
                 String(s.filename).toLowerCase() === filename.toLowerCase() &&
@@ -117,6 +134,28 @@ function createMockTelemetryD1() {
           return null;
         },
         async all<T = Record<string, unknown>>() {
+          if (sql.includes("FROM laps l")) {
+            const found = new Set<string>();
+            for (const l of laps) {
+              const sid = String(l.session_id || "");
+              const s = sessions.get(sid);
+              if (!s) continue;
+              const fmt = String(s.session_format || "circuit");
+              const sim = String(s.sim || "ea_f1").toLowerCase();
+              const totalLaps = Number(s.total_lap_count || 0);
+              if (
+                fmt !== "stage" &&
+                (totalLaps > 1 || sim === "ea_f1" || sim === "acc") &&
+                Number(l.coverage_pct ?? 100) < 95 &&
+                (Number(l.is_partial ?? 0) === 0 ||
+                  Number(l.is_valid ?? 0) === 1 ||
+                  Number(l.is_best ?? 0) === 1)
+              ) {
+                found.add(sid);
+              }
+            }
+            return { results: [...found].map((session_id) => ({ session_id })) as T[] };
+          }
           if (sql.includes("FROM sessions")) {
             return { results: [...sessions.values()] as T[] };
           }
@@ -382,6 +421,11 @@ function createMockTelemetryD1() {
   return db as unknown as D1Database & {
     sessions: Map<string, Record<string, unknown>>;
     laps: Array<Record<string, unknown>>;
+    profile: {
+      latest_assists_json: string;
+      assists_by_sim_json: string;
+      track_pbs_json: string;
+    };
   };
 }
 
@@ -1081,5 +1125,704 @@ describe("telemetryRoutes 60Hz upgrade lifecycle", () => {
     expect(updated.valid_lap_count).toBe(2);
     expect(updated.best_lap_s).toBe(110.842);
     expect(updated.user_notes).toBe("Misano session note");
+  });
+
+  it("queues top-level known 60hz files when reparseTopLevelKnown is true, respects skipReparseKeys, and flags needs_reparse", async () => {
+    const oldTime = Date.now() - 60_000;
+    const lockedKey = getReparseTrackingKey("locked-top.csv", 5000, oldTime);
+
+    const dir = makeFakeDir("Telemetry", [
+      makeFakeFileHandle("top-known.csv", 5000, oldTime),
+      makeFakeFileHandle("locked-top.csv", 5000, oldTime),
+      makeFakeFileHandle("flagged-broken.csv", 5000, oldTime),
+      makeFakeDir("sub", [
+        makeFakeFileHandle("sub-known.csv", 5000, oldTime),
+      ]),
+    ]);
+
+    const known = new Map<string, KnownTelemetryFile>([
+      [
+        "top-known.csv",
+        {
+          id: "s1",
+          filename: "top-known.csv",
+          sim: "ea_f1",
+          trace_resolution: "60hz",
+          source_file_size: 5000,
+          total_lap_count: 3,
+          track_length_m: 5000,
+          has_capabilities: true,
+          has_session_rules: true,
+          needs_reparse: false,
+        },
+      ],
+      [
+        "locked-top.csv",
+        {
+          id: "s2",
+          filename: "locked-top.csv",
+          sim: "ea_f1",
+          trace_resolution: "60hz",
+          source_file_size: 5000,
+          total_lap_count: 3,
+          track_length_m: 5000,
+          has_capabilities: true,
+          has_session_rules: true,
+          needs_reparse: false,
+        },
+      ],
+      [
+        "flagged-broken.csv",
+        {
+          id: "s3",
+          filename: "flagged-broken.csv",
+          sim: "ea_f1",
+          trace_resolution: "60hz",
+          source_file_size: 5000,
+          total_lap_count: 3,
+          track_length_m: 5000,
+          has_capabilities: true,
+          has_session_rules: true,
+          needs_reparse: true,
+        },
+      ],
+      [
+        "sub-known.csv",
+        {
+          id: "s4",
+          filename: "sub-known.csv",
+          sim: "ea_f1",
+          trace_resolution: "60hz",
+          source_file_size: 5000,
+          total_lap_count: 3,
+          track_length_m: 5000,
+          has_capabilities: true,
+          has_session_rules: true,
+          needs_reparse: false,
+        },
+      ],
+    ]);
+
+    // When reparseTopLevelKnown is false, only needs_reparse is queued
+    const passiveScan = await scanFolderForSync(dir, known, { minAgeMs: 5000 });
+    expect(passiveScan.toUpload.map((b) => b.primaryFile.name)).toEqual(["flagged-broken.csv"]);
+    expect(passiveScan.toUpload[0].forceReparse).toBe(true);
+    expect(passiveScan.readyToArchive.map((b) => b.primaryFile.name).sort()).toEqual([
+      "locked-top.csv",
+      "sub-known.csv",
+      "top-known.csv",
+    ]);
+
+    // When reparseTopLevelKnown is true, top-level files are queued (except skipReparseKeys) while subdir files go to readyToArchive
+    const activeScan = await scanFolderForSync(dir, known, {
+      minAgeMs: 5000,
+      reparseTopLevelKnown: true,
+      skipReparseKeys: new Set([lockedKey]),
+    });
+    expect(activeScan.toUpload.map((b) => b.primaryFile.name)).toEqual([
+      "top-known.csv",
+      "flagged-broken.csv",
+    ]);
+    expect(activeScan.toUpload.every((b) => b.forceReparse === true)).toBe(true);
+    expect(activeScan.readyToArchive.map((b) => b.primaryFile.name).sort()).toEqual([
+      "locked-top.csv",
+      "sub-known.csv",
+    ]);
+
+    // Set overload also respects reparseTopLevelKnown and skipReparseKeys
+    const setScan = await scanFolderForSync(
+      dir,
+      new Set(["top-known.csv", "locked-top.csv", "flagged-broken.csv", "sub-known.csv"]),
+      {
+        minAgeMs: 5000,
+        reparseTopLevelKnown: true,
+        skipReparseKeys: new Set([lockedKey]),
+      }
+    );
+    expect(setScan.toUpload.map((b) => b.primaryFile.name)).toEqual([
+      "top-known.csv",
+      "flagged-broken.csv",
+    ]);
+    expect(setScan.toUpload.every((b) => b.forceReparse === true)).toBe(true);
+    expect(setScan.readyToArchive.map((b) => b.primaryFile.name).sort()).toEqual([
+      "locked-top.csv",
+      "sub-known.csv",
+    ]);
+  });
+
+  it("needsKnownFileUpgrade classifies all upgrade and re-parse conditions with correct priority", () => {
+    expect(needsKnownFileUpgrade("new.csv", 1000, 0, undefined)).toEqual({ needed: true, priority: 0 });
+    expect(
+      needsKnownFileUpgrade("grew.csv", 2000, 0, {
+        id: "1",
+        filename: "grew.csv",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 2,
+      })
+    ).toEqual({ needed: true, priority: 1 });
+    expect(
+      needsKnownFileUpgrade("imola.ld", 1000, 1, {
+        id: "2",
+        filename: "imola.ld",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 2,
+        companion_count: 0,
+      })
+    ).toEqual({ needed: true, priority: 1 });
+    expect(
+      needsKnownFileUpgrade("ACC-1.csv", 1000, 0, {
+        id: "3",
+        filename: "ACC-1.csv",
+        sim: "ea_f1",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 2,
+        has_capabilities: false,
+      })
+    ).toEqual({ needed: true, priority: 1 });
+    expect(
+      needsKnownFileUpgrade("ACC-2.csv", 1000, 0, {
+        id: "4",
+        filename: "ACC-2.csv",
+        sim: "acc",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 2,
+        has_capabilities: true,
+        has_session_rules: false,
+      })
+    ).toEqual({ needed: true, priority: 1 });
+    expect(
+      needsKnownFileUpgrade("ACC-3.csv", 1000, 0, {
+        id: "5",
+        filename: "ACC-3.csv",
+        sim: "acc",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 3,
+        track_length_m: 0,
+        has_capabilities: true,
+        has_session_rules: true,
+      })
+    ).toEqual({ needed: true, priority: 1 });
+    expect(
+      needsKnownFileUpgrade("F12026-1.csv", 1000, 0, {
+        id: "6",
+        filename: "F12026-1.csv",
+        sim: "ea_f1",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 3,
+        track_length_m: 5000,
+        has_capabilities: true,
+        has_session_rules: true,
+        needs_reparse: true,
+      })
+    ).toEqual({ needed: true, priority: 1 });
+    expect(
+      needsKnownFileUpgrade("legacy.csv", 1000, 0, {
+        id: "7",
+        filename: "legacy.csv",
+        sim: "ea_f1",
+        trace_resolution: "adaptive_650",
+        source_file_size: 1000,
+        total_lap_count: 3,
+        track_length_m: 5000,
+        has_capabilities: true,
+        has_session_rules: true,
+      })
+    ).toEqual({ needed: true, priority: 2 });
+    expect(
+      needsKnownFileUpgrade("healthy.csv", 1000, 0, {
+        id: "8",
+        filename: "healthy.csv",
+        sim: "ea_f1",
+        trace_resolution: "60hz",
+        source_file_size: 1000,
+        total_lap_count: 3,
+        track_length_m: 5000,
+        has_capabilities: true,
+        has_session_rules: true,
+        needs_reparse: false,
+      })
+    ).toEqual({ needed: false, priority: 2 });
+  });
+
+  it("force_reparse updates 60hz session in place, trims R2 60Hz blobs, preserves notes/manual edits, and reconciles track PBs", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket, store } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    const makeLap = (lapNum: number, timeS: number, isBest: boolean) => ({
+      lap_number: lapNum,
+      lap_time_s: timeS,
+      is_valid: true,
+      is_partial: false,
+      is_best: isBest,
+      coverage_pct: 100,
+      compound: "C5 (Soft)",
+      tyre_age: lapNum,
+      fuel_start_kg: 12,
+      fuel_end_kg: 10,
+      wear_fl_pct: 2,
+      wear_fr_pct: 1,
+      wear_rl_pct: 2,
+      wear_rr_pct: 1,
+      max_speed_kph: 320,
+      avg_tyre_temp_c: 98,
+      max_tyre_temp_c: 105,
+      ers_end_pct: 40,
+      pos_end: 4,
+      lockup_events: 0,
+      wheelspin_events: 0,
+      corner_metrics: [],
+    });
+
+    const initialPayload: ParsedSessionPayload = {
+      sim: "ea_f1",
+      game_display_name: "EA Sports F1 25",
+      filename: "F12026-1798000000000.csv",
+      car_id: "Ferrari '26",
+      track_raw: "monza",
+      track_city: "Monza",
+      track_length_m: 5793,
+      regulation_year: "2026",
+      session_type: "GP",
+      session_confidence: "medium",
+      session_reason: "auto",
+      game_mode_label: "Career",
+      recorded_at: "2026-12-20T10:00:00.000Z",
+      weather: "Clear",
+      track_temp_c: 32,
+      air_temp_c: 22,
+      best_lap_s: 70.1, // bogus faster partial lap
+      valid_lap_count: 3,
+      total_lap_count: 3,
+      constant_groups: {},
+      assists: {},
+      setup: {},
+      events: [{ lap: 1, distance_m: 500, lap_time_s: 12, category: "DAMAGE", message: "Rear wing damage: 0% -> 1%" }],
+      preamble_text: "",
+      laps: [makeLap(1, 80.5, false), makeLap(2, 81.0, false), makeLap(3, 70.1, true)],
+      traces: [],
+      source_file_size: 9000,
+    };
+
+    const createRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(initialPayload) },
+      env
+    );
+    const created = (await createRes.json()) as { id: string };
+
+    // Add manual edits + user_notes
+    await telemetryRoutes.request(
+      `/${created.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_type: "QUALI", user_notes: "Keep after reparse" }),
+      },
+      env
+    );
+
+    // Upload 3 per-lap 60Hz R2 blobs and mark 60hz
+    for (const ln of [1, 2, 3]) {
+      await putRawGzippedFullLapTrace(bucket, created.id, ln, await gzipJson(makeSampleFullLap(ln)));
+    }
+    await db.prepare("UPDATE sessions SET trace_resolution = '60hz' WHERE id = ?").bind(created.id).run();
+    expect(store.has(fullLapTraceKey(created.id, 3))).toBe(true);
+    expect(JSON.parse(db.profile.track_pbs_json)["Monza (2026)"].lap_time_s).toBe(70.1);
+
+    // Second session at Monza with a slower 82.0s PB for fallback testing later
+    const otherPayload: ParsedSessionPayload = {
+      ...initialPayload,
+      filename: "F12026-1798000000001.csv",
+      recorded_at: "2026-12-21T10:00:00.000Z",
+      best_lap_s: 82.0,
+      total_lap_count: 1,
+      valid_lap_count: 1,
+      events: [],
+      laps: [makeLap(1, 82.0, true)],
+    };
+    const otherRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(otherPayload) },
+      env
+    );
+    const other = (await otherRes.json()) as { id: string };
+
+    // Force re-parse first session with smaller size (trimmed file), 2 laps, slower valid best 80.5, fixed damage event
+    const reparsedPayload: ParsedSessionPayload = {
+      ...initialPayload,
+      best_lap_s: 80.5,
+      valid_lap_count: 2,
+      total_lap_count: 2,
+      events: [{ lap: 1, distance_m: 500, lap_time_s: 12, category: "DAMAGE", message: "Rear wing damage: 0% -> 100% (destroyed)" }],
+      laps: [makeLap(1, 80.5, true), makeLap(2, 81.0, false)],
+      source_file_size: 7500,
+      force_reparse: true,
+    };
+    const upRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reparsedPayload) },
+      env
+    );
+    expect(upRes.status).toBe(200);
+    expect(await upRes.json()).toEqual({
+      id: created.id,
+      status: "upgraded",
+      upgraded: true,
+      gained_laps: false,
+      reparsed: true,
+    });
+
+    const updated = db.sessions.get(created.id)!;
+    expect(updated.user_notes).toBe("Keep after reparse");
+    expect(updated.session_type).toBe("QUALI");
+    expect(updated.source_file_size).toBe(7500);
+    expect(updated.total_lap_count).toBe(2);
+    expect(JSON.parse(String(updated.events_json))[0].message).toContain("100% (destroyed)");
+    // Old per-lap 60Hz R2 blobs were cleared so lap 3 cannot linger
+    expect(store.has(fullLapTraceKey(created.id, 1))).toBe(false);
+    expect(store.has(fullLapTraceKey(created.id, 2))).toBe(false);
+    expect(store.has(fullLapTraceKey(created.id, 3))).toBe(false);
+    // PB reconciled down to the re-parsed session's valid 80.5s lap
+    expect(JSON.parse(db.profile.track_pbs_json)["Monza (2026)"]).toMatchObject({
+      session_id: created.id,
+      lap_time_s: 80.5,
+    });
+
+    // Now force re-parse with best_lap_s: null -> falls back to other session's 82.0s PB
+    const nullBestRes = await telemetryRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...reparsedPayload, best_lap_s: null, valid_lap_count: 0, laps: [] }),
+      },
+      env
+    );
+    expect(nullBestRes.status).toBe(200);
+    expect(JSON.parse(db.profile.track_pbs_json)["Monza (2026)"]).toMatchObject({
+      session_id: other.id,
+      lap_time_s: 82.0,
+    });
+
+    // Force re-parse the other session with best_lap_s: null -> deletes PB key entirely
+    const clearPbRes = await telemetryRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...otherPayload, best_lap_s: null, valid_lap_count: 0, laps: [], force_reparse: true }),
+      },
+      env
+    );
+    expect(clearPbRes.status).toBe(200);
+    expect(JSON.parse(db.profile.track_pbs_json)["Monza (2026)"]).toBeUndefined();
+  });
+
+  it("force_reparse falls back to filename-only lookup when track_city and recorded_at both changed", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    const origPayload: ParsedSessionPayload = {
+      sim: "ea_f1",
+      game_display_name: "EA Sports F1 25",
+      filename: "F12026-1799000000000.csv",
+      car_id: "McLaren '26",
+      track_raw: "unknown",
+      track_city: "OldCity",
+      track_length_m: 5000,
+      regulation_year: "2026",
+      session_type: "PRACTICE",
+      session_confidence: "medium",
+      session_reason: "old",
+      game_mode_label: "Practice",
+      recorded_at: "2026-12-01T00:00:00.000Z",
+      weather: "Clear",
+      track_temp_c: 25,
+      air_temp_c: 20,
+      best_lap_s: 90.0,
+      valid_lap_count: 1,
+      total_lap_count: 1,
+      constant_groups: {},
+      assists: {},
+      setup: {},
+      events: [],
+      preamble_text: "",
+      laps: [],
+      traces: [],
+      source_file_size: 4000,
+    };
+
+    const createRes = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(origPayload) },
+      env
+    );
+    const created = (await createRes.json()) as { id: string };
+    await db.prepare("UPDATE sessions SET trace_resolution = '60hz' WHERE id = ?").bind(created.id).run();
+    expect(db.sessions.size).toBe(1);
+
+    const movedPayload: ParsedSessionPayload = {
+      ...origPayload,
+      track_city: "Silverstone",
+      recorded_at: "2026-12-22T12:00:00.000Z",
+      force_reparse: true,
+    };
+    const res = await telemetryRoutes.request(
+      "/",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(movedPayload) },
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ id: created.id, status: "upgraded", upgraded: true, reparsed: true });
+    expect(db.sessions.size).toBe(1);
+    expect(db.sessions.get(created.id)!.track_city).toBe("Silverstone");
+    expect(JSON.parse(db.profile.track_pbs_json)["OldCity (2026)"]).toBeUndefined();
+    expect(JSON.parse(db.profile.track_pbs_json)["Silverstone (2026)"]).toMatchObject({
+      session_id: created.id,
+      lap_time_s: 90.0,
+    });
+  });
+
+  it("GET /filenames flags legacy DRS/ERS damage events and <95% circuit laps and POST / upgrades them without force_reparse", async () => {
+    const db = createMockTelemetryD1();
+    const { bucket } = createMockBucket();
+    const env = { DB: db, TELEMETRY_BUCKET: bucket } as unknown as Env;
+
+    const baseSession = (overrides: Record<string, unknown>) => ({
+      sim: "ea_f1",
+      game_display_name: "EA Sports F1 25",
+      car_id: "Williams '26",
+      track_raw: "spa",
+      track_city: "Spa",
+      track_length_m: 7004,
+      regulation_year: "2026",
+      discipline: "formula",
+      car_class: "",
+      session_format: "circuit",
+      surface_type: "tarmac",
+      sample_rate_hz: 60,
+      capabilities_json: JSON.stringify({ has_ers: true, has_aero_drs: true, max_gear: 8 }),
+      session_type: "PRACTICE",
+      session_confidence: "medium",
+      session_reason: "old",
+      game_mode_label: "Practice",
+      recorded_at: "2026-12-20T10:00:00.000Z",
+      weather: "Dry",
+      track_temp_c: 22,
+      air_temp_c: 18,
+      best_lap_s: 105.0,
+      valid_lap_count: 1,
+      total_lap_count: 1,
+      constant_groups_json: JSON.stringify({ "Session & Rules": { "Completion Status": "Non-Race" } }),
+      assists_json: "{}",
+      setup_json: "{}",
+      events_json: "[]",
+      preamble_text: "",
+      trace_resolution: "60hz",
+      source_file_size: 10000,
+      user_notes: "",
+      created_at: "2026-12-20T10:05:00.000Z",
+      ...overrides,
+    });
+
+    db.sessions.set("drs-bug", baseSession({
+      id: "drs-bug",
+      filename: "F12026-drs.csv",
+      r2_trace_key: "traces/drs-bug.json",
+      events_json: JSON.stringify([{ lap: 2, distance_m: 100, lap_time_s: 5, category: "DAMAGE", message: "DRS damage: 0% -> 1%" }]),
+    }));
+    db.sessions.set("ers-bug", baseSession({
+      id: "ers-bug",
+      filename: "F12026-ers.csv",
+      r2_trace_key: "traces/ers-bug.json",
+      events_json: JSON.stringify([{ lap: 2, distance_m: 100, lap_time_s: 5, category: "DAMAGE", message: "ERS damage: 0% -> 1%" }]),
+    }));
+    db.sessions.set("partial-bug", baseSession({
+      id: "partial-bug",
+      filename: "F12026-partial.csv",
+      r2_trace_key: "traces/partial-bug.json",
+      total_lap_count: 2,
+    }));
+    db.laps.push({
+      id: "lap-partial-bug",
+      session_id: "partial-bug",
+      lap_number: 2,
+      coverage_pct: 90.0,
+      is_partial: 0,
+      is_valid: 1,
+      is_best: 1,
+    });
+    // Single-lap non-F1/ACC MoTeC <95% and stage <95% should NOT be flagged
+    db.sessions.set("motec-single", baseSession({
+      id: "motec-single",
+      sim: "lmu",
+      filename: "lemans.ld",
+      r2_trace_key: "traces/motec-single.json",
+      total_lap_count: 1,
+    }));
+    db.laps.push({
+      id: "lap-motec-single",
+      session_id: "motec-single",
+      lap_number: 1,
+      coverage_pct: 80.0,
+      is_partial: 0,
+      is_valid: 1,
+      is_best: 1,
+    });
+    db.sessions.set("rally-stage", baseSession({
+      id: "rally-stage",
+      sim: "ea_wrc",
+      session_format: "stage",
+      filename: "WRC-stage.csv",
+      r2_trace_key: "traces/rally-stage.json",
+      total_lap_count: 2,
+    }));
+    db.laps.push({
+      id: "lap-rally-stage",
+      session_id: "rally-stage",
+      lap_number: 1,
+      coverage_pct: 80.0,
+      is_partial: 0,
+      is_valid: 1,
+      is_best: 1,
+    });
+
+    const fnRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const fnBody = (await fnRes.json()) as { files: KnownTelemetryFile[] };
+    const byId = new Map(fnBody.files.map((f) => [f.id, f]));
+    expect(byId.get("drs-bug")?.needs_reparse).toBe(true);
+    expect(byId.get("ers-bug")?.needs_reparse).toBe(true);
+    expect(byId.get("partial-bug")?.needs_reparse).toBe(true);
+    expect(byId.get("motec-single")?.needs_reparse).toBe(false);
+    expect(byId.get("rally-stage")?.needs_reparse).toBe(false);
+
+    // Upgrade drs-bug and partial-bug without force_reparse
+    const fixDrsRes = await telemetryRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sim: "ea_f1",
+          game_display_name: "EA Sports F1 25",
+          filename: "F12026-drs.csv",
+          car_id: "Williams '26",
+          track_raw: "spa",
+          track_city: "Spa",
+          track_length_m: 7004,
+          regulation_year: "2026",
+          session_type: "PRACTICE",
+          session_confidence: "medium",
+          session_reason: "re-parsed",
+          game_mode_label: "Practice",
+          recorded_at: "2026-12-20T10:00:00.000Z",
+          weather: "Dry",
+          track_temp_c: 22,
+          air_temp_c: 18,
+          best_lap_s: 105.0,
+          valid_lap_count: 1,
+          total_lap_count: 1,
+          constant_groups: { "Session & Rules": { "Completion Status": "Non-Race" } },
+          assists: {},
+          setup: {},
+          events: [{ lap: 2, distance_m: 100, lap_time_s: 5, category: "DAMAGE", message: "DRS fault detected" }],
+          preamble_text: "",
+          laps: [],
+          traces: [],
+          source_file_size: 10000,
+        }),
+      },
+      env
+    );
+    expect(await fixDrsRes.json()).toEqual({
+      id: "drs-bug",
+      status: "upgraded",
+      upgraded: true,
+      gained_laps: false,
+    });
+
+    const fixPartialRes = await telemetryRoutes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sim: "ea_f1",
+          game_display_name: "EA Sports F1 25",
+          filename: "F12026-partial.csv",
+          car_id: "Williams '26",
+          track_raw: "spa",
+          track_city: "Spa",
+          track_length_m: 7004,
+          regulation_year: "2026",
+          session_type: "PRACTICE",
+          session_confidence: "medium",
+          session_reason: "re-parsed",
+          game_mode_label: "Practice",
+          recorded_at: "2026-12-20T10:00:00.000Z",
+          weather: "Dry",
+          track_temp_c: 22,
+          air_temp_c: 18,
+          best_lap_s: 108.0,
+          valid_lap_count: 1,
+          total_lap_count: 2,
+          constant_groups: { "Session & Rules": { "Completion Status": "Non-Race" } },
+          assists: {},
+          setup: {},
+          events: [],
+          preamble_text: "",
+          laps: [
+            {
+              lap_number: 2,
+              lap_time_s: 95.0,
+              is_valid: false,
+              is_partial: true,
+              is_best: false,
+              coverage_pct: 90.0,
+              compound: "C3",
+              tyre_age: 1,
+              fuel_start_kg: 10,
+              fuel_end_kg: 8,
+              wear_fl_pct: 1,
+              wear_fr_pct: 1,
+              wear_rl_pct: 1,
+              wear_rr_pct: 1,
+              max_speed_kph: 310,
+              avg_tyre_temp_c: 95,
+              max_tyre_temp_c: 100,
+              ers_end_pct: 50,
+              pos_end: 1,
+              lockup_events: 0,
+              wheelspin_events: 0,
+              corner_metrics: [],
+            },
+          ],
+          traces: [],
+          source_file_size: 10000,
+        }),
+      },
+      env
+    );
+    expect(await fixPartialRes.json()).toEqual({
+      id: "partial-bug",
+      status: "upgraded",
+      upgraded: true,
+      gained_laps: false,
+    });
+
+    const afterRes = await telemetryRoutes.request("/filenames", { method: "GET" }, env);
+    const afterBody = (await afterRes.json()) as { files: KnownTelemetryFile[] };
+    const afterById = new Map(afterBody.files.map((f) => [f.id, f]));
+    expect(afterById.get("drs-bug")?.needs_reparse).toBe(false);
+    expect(afterById.get("partial-bug")?.needs_reparse).toBe(false);
+    expect(afterById.get("ers-bug")?.needs_reparse).toBe(true);
   });
 });

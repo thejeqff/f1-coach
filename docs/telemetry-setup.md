@@ -4,6 +4,8 @@ Pit Wall Coach supports **one single watched telemetry folder**. Drop exports fr
 
 > **Are previously processed files safe to delete?**
 > Yes—once a file finishes uploading at full rate (`60hz` / native rate) and is moved into `Processed/<Game>/`, Pit Wall Coach stores the session summary, lap metrics, corner diagnostics, and full-rate compressed traces in Cloudflare D1 + R2. The only reason to keep raw originals is if you ever want to re-parse unmodeled raw channels (e.g., `exhaust_temp`, `force_feedback`) or analyze them in external software like MoTeC i2.
+>
+> **Re-parsing a previously processed file:** Move or copy it back into the **top-level** watched folder (with **Auto-Clean** enabled and write permission granted) or re-upload it manually via **Upload Telemetry**. Pit Wall Coach will re-parse and update the existing session in place—preserving your notes and manual edits—before moving it back into `Processed/<Game>/`.
 
 ---
 

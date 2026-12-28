@@ -92,15 +92,14 @@ export async function getFullLapTrace60Hz(
 }
 
 /**
- * Delete the legacy/chart trace bundle and all paginated per-lap 60 Hz objects for a session.
+ * Delete all paginated per-lap 60 Hz objects for a session.
  */
-export async function deleteAllSessionTraces(
+export async function deleteFullLapTraces60Hz(
   bucket: R2Bucket,
-  sessionId: string,
-  legacyKey?: string
+  sessionId: string
 ): Promise<void> {
-  if (legacyKey) {
-    await bucket.delete(legacyKey);
+  if (typeof bucket.list !== "function" || typeof bucket.delete !== "function") {
+    return;
   }
   const prefix = `traces/${sessionId}/`;
   const allKeys: string[] = [];
@@ -116,4 +115,18 @@ export async function deleteAllSessionTraces(
   for (let i = 0; i < allKeys.length; i += 1000) {
     await bucket.delete(allKeys.slice(i, i + 1000));
   }
+}
+
+/**
+ * Delete the legacy/chart trace bundle and all paginated per-lap 60 Hz objects for a session.
+ */
+export async function deleteAllSessionTraces(
+  bucket: R2Bucket,
+  sessionId: string,
+  legacyKey?: string
+): Promise<void> {
+  if (legacyKey && typeof bucket.delete === "function") {
+    await bucket.delete(legacyKey);
+  }
+  await deleteFullLapTraces60Hz(bucket, sessionId);
 }

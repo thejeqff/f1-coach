@@ -32,9 +32,11 @@ import { api, ApiError } from "./api";
 import {
   clearDirectoryHandle,
   getFolderPermission,
+  getReparseTrackingKey,
   isFolderSyncSupported,
   loadDirectoryHandle,
   moveBundleToProcessed,
+  needsKnownFileUpgrade,
   pickTelemetryFolder,
   requestFolderPermission,
   scanFolderForSync,
@@ -212,6 +214,7 @@ export const App: React.FC = () => {
   const udpRecordingRef = useRef(false);
   const prevUdpSavedCountRef = useRef<number | null>(null);
   const pendingUdpSyncFilesRef = useRef<Set<string>>(new Set());
+  const failedArchiveReparseKeysRef = useRef<Set<string>>(new Set());
   const knownFilesLoadedRef = useRef(false);
 
   useEffect(() => {
@@ -475,7 +478,12 @@ export const App: React.FC = () => {
     ) => {
       if (processingBatchRef.current) return;
 
-      let workBundles: Array<{ primaryFile: File; companionFiles: File[]; syncBundle?: TelemetryBundle }> = [];
+      let workBundles: Array<{
+        primaryFile: File;
+        companionFiles: File[];
+        syncBundle?: TelemetryBundle;
+        forceReparse?: boolean;
+      }> = [];
       let batchInternalDupes = 0;
 
       if (syncBundles && syncBundles.length > 0) {
@@ -483,6 +491,7 @@ export const App: React.FC = () => {
           primaryFile: b.primaryFile,
           companionFiles: b.companionFiles,
           syncBundle: b,
+          forceReparse: b.forceReparse,
         }));
       } else {
         const rawList = Array.from(incoming);
@@ -517,23 +526,29 @@ export const App: React.FC = () => {
       }
 
       const toProcess: typeof workBundles = [];
+      const preSkippedBundles: typeof workBundles = [];
       let preSkipped = batchInternalDupes;
       for (const wb of workBundles) {
         const f = wb.primaryFile;
         const known = knownFilesMapRef.current.get(f.name.toLowerCase());
-        const fileGrew = Boolean(known && known.source_file_size > 0 && f.size > known.source_file_size);
-        const gainedLdx = Boolean(
-          known && /\.ld$/i.test(f.name) && wb.companionFiles.length > (known.companion_count ?? 0)
-        );
-        const needs60Hz = !known || known.trace_resolution !== "60hz";
-        const needsMultiSimUpgrade = Boolean(
-          known && known.has_capabilities === false && !/^f1\d{4}-/i.test(f.name)
-        );
-        if (!known || fileGrew || gainedLdx || needs60Hz || needsMultiSimUpgrade) {
+        const upgrade = needsKnownFileUpgrade(f.name, f.size, wb.companionFiles.length, known);
+        if (wb.syncBundle || wb.forceReparse || upgrade.needed) {
+          if (known?.needs_reparse) {
+            wb.forceReparse = true;
+          }
           toProcess.push(wb);
         } else {
           preSkipped++;
+          preSkippedBundles.push(wb);
         }
+      }
+
+      if (source === "manual" && toProcess.length === 0 && preSkippedBundles.length > 0) {
+        for (const wb of preSkippedBundles) {
+          wb.forceReparse = true;
+          toProcess.push(wb);
+        }
+        preSkipped = batchInternalDupes;
       }
 
       if (toProcess.length === 0) {
@@ -595,9 +610,15 @@ export const App: React.FC = () => {
               wb.companionFiles
             );
             payload.source_file_size = file.size;
+            if (wb.forceReparse) {
+              payload.force_reparse = true;
+            }
 
             const res = await api.saveSession(payload);
             let finalResOk = false;
+            const hasSessionRules = Boolean(
+              payload.constant_groups?.["Session & Rules"]?.["Completion Status"]
+            );
 
             if (res.skipped || res.status === "duplicate") {
               skippedCount++;
@@ -610,8 +631,11 @@ export const App: React.FC = () => {
                 trace_resolution: "60hz",
                 source_file_size: file.size,
                 total_lap_count: payload.total_lap_count,
+                track_length_m: payload.track_length_m,
                 companion_count: wb.companionFiles.length,
                 has_capabilities: true,
+                has_session_rules: hasSessionRules,
+                needs_reparse: false,
               });
             } else {
               let committed60Hz = false;
@@ -650,7 +674,7 @@ export const App: React.FC = () => {
                 );
                 committed60Hz = uploadRes.committed;
               }
-              finalResOk = committed60Hz;
+              finalResOk = gzippedFullLaps.length > 0 ? committed60Hz : true;
 
               knownFilesMapRef.current.set(file.name.toLowerCase(), {
                 id: res.id,
@@ -660,13 +684,16 @@ export const App: React.FC = () => {
                 trace_resolution: committed60Hz ? "60hz" : "adaptive_650",
                 source_file_size: file.size,
                 total_lap_count: payload.total_lap_count,
+                track_length_m: payload.track_length_m,
                 companion_count: wb.companionFiles.length,
                 has_capabilities: true,
+                has_session_rules: hasSessionRules,
+                needs_reparse: false,
               });
 
               if (res.upgraded) {
                 upgradedCount++;
-                if (res.gained_laps) {
+                if (res.gained_laps || wb.forceReparse) {
                   lastNewOrHealedId = res.id;
                 } else if (res.id === activeSessionIdRef.current) {
                   needsActiveReload = true;
@@ -681,14 +708,25 @@ export const App: React.FC = () => {
               setProfile(profRes.profile);
             }
 
+            const reparseKey = getReparseTrackingKey(file.name, file.size, file.lastModified);
             if (canArchive && finalResOk && wb.syncBundle && archiveRoot) {
               try {
                 const gameFolder = getGameFolderName(payload.sim, payload.game_display_name);
                 const moved = await moveBundleToProcessed(archiveRoot, wb.syncBundle, gameFolder);
-                movedCount += moved.movedFiles.length > 0 ? 1 : 0;
+                if (moved.movedFiles.length > 0) {
+                  movedCount += 1;
+                  failedArchiveReparseKeysRef.current.delete(reparseKey);
+                } else if (wb.forceReparse) {
+                  failedArchiveReparseKeysRef.current.add(reparseKey);
+                }
               } catch (moveErr) {
+                if (wb.forceReparse) {
+                  failedArchiveReparseKeysRef.current.add(reparseKey);
+                }
                 console.warn("Could not archive file to Processed/:", moveErr);
               }
+            } else if (finalResOk && wb.forceReparse && wb.syncBundle) {
+              failedArchiveReparseKeysRef.current.add(reparseKey);
             }
           } catch (err) {
             failedFiles.push({
@@ -752,9 +790,33 @@ export const App: React.FC = () => {
         }
         if (perm !== "granted") return;
 
+        if (manual) {
+          await refreshKnownFilenames().catch(() => {});
+        }
+
+        const canAutoArchive = autoOrganizeEnabled && wPerm === "granted";
         const { toUpload, readyToArchive } = await scanFolderForSync(target, knownFilesMapRef.current, {
           bypassAgeFor: options?.bypassAgeFor,
+          reparseTopLevelKnown: canAutoArchive,
+          skipReparseKeys: manual ? undefined : failedArchiveReparseKeysRef.current,
         });
+
+        const seenKeys = new Set<string>();
+        for (const bundle of [...toUpload, ...readyToArchive]) {
+          seenKeys.add(
+            getReparseTrackingKey(
+              bundle.primaryFile.name,
+              bundle.primaryFile.size,
+              bundle.primaryFile.lastModified
+            )
+          );
+        }
+        for (const key of failedArchiveReparseKeysRef.current) {
+          if (!seenKeys.has(key)) {
+            failedArchiveReparseKeysRef.current.delete(key);
+          }
+        }
+
         const hasWork = toUpload.length > 0 || readyToArchive.length > 0;
         if (manual || hasWork) {
           setLastFolderScanAt(new Date());
@@ -765,7 +827,7 @@ export const App: React.FC = () => {
           await handleSrtFiles([], "auto-sync", toUpload, target);
         }
 
-        if (autoOrganizeEnabled && wPerm === "granted" && readyToArchive.length > 0) {
+        if (canAutoArchive && readyToArchive.length > 0) {
           let archivedCount = 0;
           for (const bundle of readyToArchive) {
             try {
@@ -773,7 +835,16 @@ export const App: React.FC = () => {
               const display = bundle.existingKnown?.game_display_name;
               const folderName = getGameFolderName(sim, display);
               const moved = await moveBundleToProcessed(target, bundle, folderName);
-              if (moved.movedFiles.length > 0) archivedCount++;
+              if (moved.movedFiles.length > 0) {
+                archivedCount++;
+                failedArchiveReparseKeysRef.current.delete(
+                  getReparseTrackingKey(
+                    bundle.primaryFile.name,
+                    bundle.primaryFile.size,
+                    bundle.primaryFile.lastModified
+                  )
+                );
+              }
             } catch (moveErr) {
               console.warn("Could not archive existing file:", moveErr);
             }
@@ -797,7 +868,7 @@ export const App: React.FC = () => {
         setScanningFolder((prev) => (prev ? false : prev));
       }
     },
-    [autoOrganizeEnabled, folderHandle, handleSrtFiles]
+    [autoOrganizeEnabled, folderHandle, handleSrtFiles, refreshKnownFilenames]
   );
 
   const handleUdpStatusChange = useCallback(
@@ -1509,12 +1580,12 @@ export const App: React.FC = () => {
               {uploadSummary.uploaded > 0
                 ? `Uploaded ${uploadSummary.uploaded} new session${uploadSummary.uploaded === 1 ? "" : "s"}`
                 : uploadSummary.upgraded > 0
-                  ? `Upgraded ${uploadSummary.upgraded} session${uploadSummary.upgraded === 1 ? "" : "s"} to native rate`
+                  ? `Updated ${uploadSummary.upgraded} session${uploadSummary.upgraded === 1 ? "" : "s"}`
                   : uploadSummary.moved > 0
                     ? `Organized ${uploadSummary.moved} file${uploadSummary.moved === 1 ? "" : "s"} into Processed/`
                     : "No new sessions uploaded"}
               {uploadSummary.uploaded > 0 && uploadSummary.upgraded > 0
-                ? ` · Upgraded ${uploadSummary.upgraded}`
+                ? ` · Updated ${uploadSummary.upgraded}`
                 : ""}
               {(uploadSummary.uploaded > 0 || uploadSummary.upgraded > 0) && uploadSummary.moved > 0
                 ? ` · Moved ${uploadSummary.moved} to Processed/`

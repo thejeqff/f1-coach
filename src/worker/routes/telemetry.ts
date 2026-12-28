@@ -22,12 +22,19 @@ import {
 import { isRaceSessionType } from "../../telemetry/analysisCore";
 import {
   deleteAllSessionTraces,
+  deleteFullLapTraces60Hz,
   getTraceBundle,
   putRawGzippedFullLapTrace,
   putTraceBundle,
 } from "../services/traceStorage";
 
 export const telemetryRoutes = new Hono<{ Bindings: Env }>();
+
+const LEGACY_FAULT_DAMAGE_RE = /\b(?:DRS|ERS)\s+damage:/i;
+function hasLegacyDamageBugEvent(eventsJson: unknown): boolean {
+  if (!eventsJson) return false;
+  return LEGACY_FAULT_DAMAGE_RE.test(String(eventsJson));
+}
 
 function parseJsonObject<T>(raw: unknown): T | undefined {
   if (!raw) return undefined;
@@ -153,7 +160,8 @@ telemetryRoutes.get("/filenames", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT id, filename, sim, game_display_name, session_reason,
             capabilities_json, constant_groups_json, session_confidence,
-            trace_resolution, source_file_size, total_lap_count, track_length_m
+            trace_resolution, source_file_size, total_lap_count, track_length_m,
+            events_json
      FROM sessions`
   ).all<{
     id: string;
@@ -168,7 +176,26 @@ telemetryRoutes.get("/filenames", async (c) => {
     source_file_size?: number;
     total_lap_count?: number;
     track_length_m?: number;
+    events_json?: string | null;
   }>();
+
+  const brokenPartialSessionIds = new Set<string>();
+  try {
+    const { results: brokenLapRows } = await c.env.DB.prepare(
+      `SELECT DISTINCT l.session_id
+       FROM laps l
+       JOIN sessions s ON s.id = l.session_id
+       WHERE COALESCE(s.session_format, 'circuit') != 'stage'
+         AND (s.total_lap_count > 1 OR LOWER(COALESCE(s.sim, 'ea_f1')) IN ('ea_f1', 'acc'))
+         AND l.coverage_pct < 95
+         AND (l.is_partial = 0 OR l.is_valid = 1 OR l.is_best = 1)`
+    ).all<{ session_id: string }>();
+    for (const row of brokenLapRows) {
+      if (row.session_id) brokenPartialSessionIds.add(String(row.session_id));
+    }
+  } catch {
+    // Ignore if laps query fails on partial schemas/mocks
+  }
 
   const files: KnownTelemetryFile[] = results.map((r) => {
     const reason = String(r.session_reason || "");
@@ -182,6 +209,8 @@ telemetryRoutes.get("/filenames", async (c) => {
     } catch {
       hasSessionRules = false;
     }
+    const needsReparse =
+      hasLegacyDamageBugEvent(r.events_json) || brokenPartialSessionIds.has(String(r.id));
     return {
       id: String(r.id),
       filename: String(r.filename),
@@ -193,6 +222,7 @@ telemetryRoutes.get("/filenames", async (c) => {
       track_length_m: Number(r.track_length_m || 0),
       has_capabilities: hasCapabilities,
       has_session_rules: hasSessionRules,
+      needs_reparse: needsReparse,
       ...(isMotec ? { companion_count: hasLdx ? 1 : 0 } : {}),
     };
   });
@@ -326,6 +356,70 @@ async function updateProfileStats(
 
   const pbs = JSON.parse(profileRow.track_pbs_json || "{}") as Record<string, TrackPbEntry>;
   const pbKey = buildPbKey(payload);
+
+  const affectedPbKeys = new Set<string>();
+  for (const [k, entry] of Object.entries(pbs)) {
+    if (
+      entry?.session_id === sessionId &&
+      (k !== pbKey ||
+        payload.best_lap_s === null ||
+        payload.best_lap_s === undefined ||
+        payload.best_lap_s > entry.lap_time_s)
+    ) {
+      affectedPbKeys.add(k);
+    }
+  }
+
+  if (affectedPbKeys.size > 0) {
+    const { results: sessionRows } = await db
+      .prepare(
+        `SELECT id, sim, game_display_name, track_city, regulation_year,
+                discipline, car_class, car_id, best_lap_s, recorded_at
+         FROM sessions
+         WHERE best_lap_s IS NOT NULL AND best_lap_s > 0`
+      )
+      .all<Record<string, unknown>>();
+
+    const bestByKey = new Map<string, TrackPbEntry>();
+    for (const r of sessionRows) {
+      if (r.best_lap_s === null || r.best_lap_s === undefined) continue;
+      const lapTime = Number(r.best_lap_s);
+      if (!Number.isFinite(lapTime) || lapTime <= 0) continue;
+      const rSim = r.sim ? String(r.sim) : "ea_f1";
+      const rKey = buildPbKey({
+        sim: rSim,
+        game_display_name: r.game_display_name ? String(r.game_display_name) : undefined,
+        track_city: String(r.track_city || ""),
+        regulation_year: String(r.regulation_year || ""),
+        car_class: r.car_class ? String(r.car_class) : undefined,
+      });
+      if (!affectedPbKeys.has(rKey)) continue;
+      const prev = bestByKey.get(rKey);
+      if (!prev || lapTime < prev.lap_time_s) {
+        const carClass = r.car_class ? String(r.car_class) : undefined;
+        bestByKey.set(rKey, {
+          lap_time_s: lapTime,
+          car_id: String(r.car_id || ""),
+          regulation_year: String(r.regulation_year || ""),
+          session_id: String(r.id),
+          date: String(r.recorded_at || ""),
+          sim: rSim,
+          discipline: (r.discipline ? String(r.discipline) : "formula") as RacingDiscipline,
+          ...(carClass ? { car_class: carClass } : {}),
+        });
+      }
+    }
+
+    for (const key of affectedPbKeys) {
+      const bestEntry = bestByKey.get(key);
+      if (bestEntry) {
+        pbs[key] = bestEntry;
+      } else {
+        delete pbs[key];
+      }
+    }
+  }
+
   if (
     payload.best_lap_s !== null &&
     (!pbs[pbKey] || payload.best_lap_s < pbs[pbKey].lap_time_s)
@@ -402,9 +496,9 @@ telemetryRoutes.post("/", async (c) => {
   });
   const incomingFileSize = Math.max(0, Math.round(Number(payload.source_file_size || 0)));
 
-  const existing = await c.env.DB.prepare(
+  let existing = await c.env.DB.prepare(
     `SELECT id, filename, sim, game_display_name, capabilities_json, constant_groups_json,
-            trace_resolution, source_file_size, total_lap_count,
+            events_json, trace_resolution, source_file_size, total_lap_count,
             track_length_m, valid_lap_count, best_lap_s,
             user_notes, session_confidence, session_reason, session_type, game_mode_label,
             track_city, car_id, regulation_year, discipline, car_class,
@@ -423,7 +517,25 @@ telemetryRoutes.post("/", async (c) => {
     .bind(payload.filename, payload.recorded_at, payload.track_city)
     .first<Record<string, unknown>>();
 
+  if (!existing && payload.force_reparse) {
+    existing = await c.env.DB.prepare(
+      `SELECT id, filename, sim, game_display_name, capabilities_json, constant_groups_json,
+              events_json, trace_resolution, source_file_size, total_lap_count,
+              track_length_m, valid_lap_count, best_lap_s,
+              user_notes, session_confidence, session_reason, session_type, game_mode_label,
+              track_city, car_id, regulation_year, discipline, car_class,
+              session_format, surface_type, r2_trace_key
+       FROM sessions
+       WHERE LOWER(filename) = LOWER(?)
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+      .bind(payload.filename)
+      .first<Record<string, unknown>>();
+  }
+
   if (existing) {
+    const forcedReparse = Boolean(payload.force_reparse);
     const existingRes = normalizeResolution(existing.trace_resolution);
     const existingSize = Number(existing.source_file_size || 0);
     const existingLaps = Number(existing.total_lap_count || 0);
@@ -447,6 +559,7 @@ telemetryRoutes.post("/", async (c) => {
     );
     const simChanged = String(existing.sim || "ea_f1") !== sim;
     const legacyNonF1Reparse = !existingHasCaps && sim !== "ea_f1";
+    const hasLegacyFaultDamageEvent = hasLegacyDamageBugEvent(existing.events_json);
     const isManual = existing.session_confidence === "manual";
     let existingSessionRules: Record<string, string> = {};
     try {
@@ -464,7 +577,8 @@ telemetryRoutes.post("/", async (c) => {
       !isManual &&
       Boolean(payload.session_type) &&
       String(existing.session_type || "").toUpperCase() !== String(payload.session_type || "").toUpperCase();
-    const needsUpgrade =
+    let needsUpgrade =
+      forcedReparse ||
       existingRes !== "60hz" ||
       gainedLaps ||
       gainedTrackLength ||
@@ -475,7 +589,26 @@ telemetryRoutes.post("/", async (c) => {
       simChanged ||
       legacyNonF1Reparse ||
       autoSessionTypeChanged ||
-      gainedSessionRules;
+      gainedSessionRules ||
+      hasLegacyFaultDamageEvent;
+
+    if (!needsUpgrade && String(existing.session_format || "circuit") !== "stage") {
+      const { results: existingLapRows } = await c.env.DB.prepare(
+        "SELECT coverage_pct, is_partial, is_valid, is_best FROM laps WHERE session_id = ?"
+      )
+        .bind(existing.id)
+        .all<Record<string, unknown>>();
+      if (
+        (existingLapRows.length > 1 || sim === "ea_f1" || sim === "acc") &&
+        existingLapRows.some(
+          (l) =>
+            Number(l.coverage_pct ?? 100) < 95 &&
+            (Number(l.is_partial ?? 0) === 0 || Number(l.is_valid ?? 0) === 1 || Number(l.is_best ?? 0) === 1)
+        )
+      ) {
+        needsUpgrade = true;
+      }
+    }
 
     if (!needsUpgrade) {
       console.log(
@@ -529,6 +662,7 @@ telemetryRoutes.post("/", async (c) => {
       updatedConstantGroups = { ...updatedConstantGroups, "Session & Rules": clonedRules };
     }
 
+    await deleteFullLapTraces60Hz(c.env.TELEMETRY_BUCKET, sessionId);
     await putTraceBundle(c.env.TELEMETRY_BUCKET, r2Key, payload.traces ?? []);
 
     await c.env.DB.prepare(
@@ -575,7 +709,9 @@ telemetryRoutes.post("/", async (c) => {
         JSON.stringify(payload.events ?? []),
         payload.preamble_text ?? "",
         r2Key,
-        Math.max(existingSize, incomingFileSize),
+        forcedReparse && incomingFileSize > 0
+          ? incomingFileSize
+          : Math.max(existingSize, incomingFileSize),
         sessionId
       )
       .run();
@@ -598,7 +734,16 @@ telemetryRoutes.post("/", async (c) => {
       sessionId
     );
 
-    return c.json({ id: sessionId, status: "upgraded", upgraded: true, gained_laps: gainedLaps }, 200);
+    return c.json(
+      {
+        id: sessionId,
+        status: "upgraded",
+        upgraded: true,
+        gained_laps: gainedLaps,
+        ...(forcedReparse ? { reparsed: true } : {}),
+      },
+      200
+    );
   }
 
   const sessionId = crypto.randomUUID();
