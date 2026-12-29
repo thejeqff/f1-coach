@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { parseSrtStream, parseSrtStreamWithFullTraces } from "../src/telemetry/srtParser";
+import { classifySession, parseSrtStream, parseSrtStreamWithFullTraces } from "../src/telemetry/srtParser";
 
 function fileToWebStream(filePath: string): ReadableStream<Uint8Array> {
   const nodeStream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
@@ -390,5 +390,44 @@ describe("F1SrtAdapter streaming parser", () => {
     expect(msgs).toContain("DRS FAULT (system unavailable)");
     expect(msgs.some((m) => m.includes("Front Left Wing damage: 0% -> 100%"))).toBe(false);
     expect(msgs.some((m) => m.includes("DRS damage: 0% -> 1%"))).toBe(false);
+  });
+
+  it("prioritizes explicit F1 UDP sessionType over ruleSet/ERS/fuel heuristics while preserving legacy SRT & F1 23 compatibility", () => {
+    const base = {
+      ruleSet: 0,
+      gameMode: 28,
+      sessionLen: 4,
+      hasPitWindow: false,
+      maxLapNum: 4,
+      fuelSetup: 5,
+      fuelMax: 5,
+      hasHotlapErs: true,
+      todLabel: "14:00",
+      tyreLabel: "C5 (Soft)",
+      filenameHint: null,
+    };
+
+    // Existing UDP CSV (has sessionType, no isSprintWeekend column)
+    expect(classifySession({ ...base, sessionTypeCode: 1 }).sessionType).toBe("FP1");
+    expect(classifySession({ ...base, sessionTypeCode: 2 }).sessionType).toBe("FP2");
+    expect(classifySession({ ...base, sessionTypeCode: 3 }).sessionType).toBe("FP3");
+    expect(classifySession({ ...base, sessionTypeCode: 10 }).sessionType).toBe("SQ1");
+    expect(classifySession({ ...base, sessionTypeCode: 16, ruleSet: 1 }).sessionType).toBe("GP");
+
+    // Existing UDP CSV with sessionType=15 (Race) and no isSprintWeekend falls back to race heuristics
+    expect(
+      classifySession({ ...base, sessionTypeCode: 15, ruleSet: 1, hasPitWindow: false, fuelMax: 10, sessionLen: 4 }).sessionType
+    ).toBe("SPRINT");
+    expect(
+      classifySession({ ...base, sessionTypeCode: 15, ruleSet: 1, hasPitWindow: true, fuelMax: 25, sessionLen: 4 }).sessionType
+    ).toBe("GP");
+
+    // Legacy SRT CSV without sessionType column still uses heuristics
+    expect(classifySession({ ...base, sessionTypeCode: -1 }).sessionType).toBe("Q");
+    expect(classifySession({ ...base, sessionTypeCode: -1, hasHotlapErs: false, fuelSetup: 20, fuelMax: 20 }).sessionType).toBe("FP");
+
+    // Legacy F1 23 format guard: 10 with ruleSet=1 is Race, 13 with ruleSet=2 is Time Trial (not SQ)
+    expect(classifySession({ ...base, sessionTypeCode: 10, ruleSet: 1, hasPitWindow: true, filenameYear: 2023 }).sessionType).toBe("GP");
+    expect(classifySession({ ...base, sessionTypeCode: 13, ruleSet: 2, gameMode: 5, filenameYear: 2023 }).sessionType).toBe("TIME TRIAL");
   });
 });

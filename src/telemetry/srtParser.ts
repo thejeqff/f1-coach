@@ -332,7 +332,85 @@ function extractRecordingTimestamp(filename: string): string {
   return new Date().toISOString();
 }
 
-function classifySession(args: {
+const F1_UDP_SESSION_TYPE_MAP: Record<number, { sessionType: string; label: string }> = {
+  1: { sessionType: "FP1", label: "Practice 1" },
+  2: { sessionType: "FP2", label: "Practice 2" },
+  3: { sessionType: "FP3", label: "Practice 3" },
+  4: { sessionType: "FP", label: "Short Practice" },
+  5: { sessionType: "Q1", label: "Qualifying 1" },
+  6: { sessionType: "Q2", label: "Qualifying 2" },
+  7: { sessionType: "Q3", label: "Qualifying 3" },
+  8: { sessionType: "Q", label: "Short Qualifying" },
+  9: { sessionType: "Q", label: "One-Shot Qualifying" },
+  10: { sessionType: "SQ1", label: "Sprint Shootout 1" },
+  11: { sessionType: "SQ2", label: "Sprint Shootout 2" },
+  12: { sessionType: "SQ3", label: "Sprint Shootout 3" },
+  13: { sessionType: "SQ", label: "Short Sprint Shootout" },
+  14: { sessionType: "SQ", label: "One-Shot Sprint Shootout" },
+  18: { sessionType: "TIME TRIAL", label: "Time Trial" },
+};
+
+function classifyRaceVariant(args: {
+  sourceLabel: string;
+  isSprintWeekend: boolean | null;
+  filenameHint: string | null;
+  hasPitWindow: boolean;
+  gameMode: number;
+  maxLapNum: number;
+  totalLaps: number;
+  sessionLen: number;
+  fuelMax: number;
+}): { sessionType: string; confidence: "high" | "medium" | "low"; reason: string } {
+  const {
+    sourceLabel,
+    isSprintWeekend,
+    filenameHint,
+    hasPitWindow,
+    gameMode,
+    maxLapNum,
+    totalLaps,
+    sessionLen,
+    fuelMax,
+  } = args;
+
+  if (filenameHint === "GP" || filenameHint === "SPRINT") {
+    return { sessionType: filenameHint, confidence: "high", reason: `${sourceLabel} + filename hint (${filenameHint})` };
+  }
+  if (isSprintWeekend === true) {
+    return {
+      sessionType: "SPRINT",
+      confidence: "high",
+      reason: `${sourceLabel} (Race 1 on Sprint weekend)`,
+    };
+  }
+  if (isSprintWeekend === false) {
+    return {
+      sessionType: "GP",
+      confidence: "high",
+      reason: `${sourceLabel} (Grand Prix on standard weekend)`,
+    };
+  }
+  if (hasPitWindow) return { sessionType: "GP", confidence: "high", reason: "Race with mandatory pit window" };
+  if (gameMode === 75) return { sessionType: "GP", confidence: "high", reason: "APXGP Story Mode Grand Prix" };
+  if (maxLapNum >= 15) return { sessionType: "GP", confidence: "high", reason: `Race length (${maxLapNum + 1} laps)` };
+  if (sessionLen >= 4 && fuelMax < 15) {
+    return { sessionType: "SPRINT", confidence: "high", reason: "No-pit Sprint fuel load in 25%+/35%+ weekend" };
+  }
+  if (sessionLen >= 4 && fuelMax >= 15) {
+    return { sessionType: "GP", confidence: "medium", reason: "GP fuel load in 25%+ weekend" };
+  }
+  if (totalLaps >= 15) {
+    return { sessionType: "GP", confidence: "medium", reason: `Scheduled race distance (${totalLaps} laps)` };
+  }
+  if (sessionLen === 3) return { sessionType: "GP", confidence: "medium", reason: "5-lap Short/Online Race" };
+  return { sessionType: "SPRINT", confidence: "medium", reason: "Short no-pit race" };
+}
+
+export function classifySession(args: {
+  sessionTypeCode?: number;
+  isSprintWeekend?: boolean | null;
+  filenameYear?: number | null;
+  totalLaps?: number;
   ruleSet: number;
   gameMode: number;
   sessionLen: number;
@@ -346,6 +424,10 @@ function classifySession(args: {
   filenameHint: string | null;
 }): { sessionType: string; confidence: "high" | "medium" | "low"; reason: string } {
   const {
+    sessionTypeCode = -1,
+    isSprintWeekend = null,
+    filenameYear = null,
+    totalLaps = 0,
     ruleSet,
     gameMode,
     sessionLen,
@@ -359,24 +441,105 @@ function classifySession(args: {
     filenameHint,
   } = args;
 
+  // Priority 1: Explicit EA Sports F1 UDP PacketSessionData.m_sessionType column
+  if (sessionTypeCode > 0) {
+    const isLegacyF123 =
+      (filenameYear !== null && filenameYear <= 2023) ||
+      (sessionTypeCode >= 10 && sessionTypeCode <= 12 && ruleSet === 1) ||
+      (sessionTypeCode === 13 && (ruleSet === 2 || gameMode === 5));
+
+    if (isLegacyF123) {
+      if (sessionTypeCode === 13) {
+        return {
+          sessionType: "TIME TRIAL",
+          confidence: "high",
+          reason: "Explicit F1 23 UDP sessionType=13 (Time Trial)",
+        };
+      }
+      if (sessionTypeCode === 11 || sessionTypeCode === 12) {
+        if (filenameHint === "SPRINT") {
+          return {
+            sessionType: "SPRINT",
+            confidence: "high",
+            reason: `Explicit F1 23 UDP sessionType=${sessionTypeCode} + filename hint (SPRINT)`,
+          };
+        }
+        return {
+          sessionType: "GP",
+          confidence: "high",
+          reason: `Explicit F1 23 UDP sessionType=${sessionTypeCode} (Race ${sessionTypeCode - 9} / Grand Prix)`,
+        };
+      }
+      if (sessionTypeCode === 10) {
+        return classifyRaceVariant({
+          sourceLabel: "Explicit F1 23 UDP sessionType=10",
+          isSprintWeekend,
+          filenameHint,
+          hasPitWindow,
+          gameMode,
+          maxLapNum,
+          totalLaps,
+          sessionLen,
+          fuelMax,
+        });
+      }
+    }
+
+    const explicit = F1_UDP_SESSION_TYPE_MAP[sessionTypeCode];
+    if (explicit) {
+      return {
+        sessionType: explicit.sessionType,
+        confidence: "high",
+        reason: `Explicit F1 UDP sessionType=${sessionTypeCode} (${explicit.label})`,
+      };
+    }
+
+    if (sessionTypeCode === 16 || sessionTypeCode === 17) {
+      if (filenameHint === "SPRINT") {
+        return {
+          sessionType: "SPRINT",
+          confidence: "high",
+          reason: `Explicit F1 UDP sessionType=${sessionTypeCode} + filename hint (SPRINT)`,
+        };
+      }
+      return {
+        sessionType: "GP",
+        confidence: "high",
+        reason: `Explicit F1 UDP sessionType=${sessionTypeCode} (Race ${sessionTypeCode - 14} / Grand Prix)`,
+      };
+    }
+
+    if (sessionTypeCode === 15) {
+      return classifyRaceVariant({
+        sourceLabel: "Explicit F1 UDP sessionType=15",
+        isSprintWeekend,
+        filenameHint,
+        hasPitWindow,
+        gameMode,
+        maxLapNum,
+        totalLaps,
+        sessionLen,
+        fuelMax,
+      });
+    }
+  }
+
+  // Priority 2: Legacy SRT CSV fallback (no explicit sessionType column)
   if (ruleSet === 2 || gameMode === 5) {
     return { sessionType: "TIME TRIAL", confidence: "high", reason: "ruleSet=2 / Time Trial mode" };
   }
   if (ruleSet === 1) {
-    if (filenameHint === "GP" || filenameHint === "SPRINT") {
-      return { sessionType: filenameHint, confidence: "high", reason: `ruleSet=1 + filename hint (${filenameHint})` };
-    }
-    if (hasPitWindow) return { sessionType: "GP", confidence: "high", reason: "Race with mandatory pit window" };
-    if (gameMode === 75) return { sessionType: "GP", confidence: "high", reason: "APXGP Story Mode Grand Prix" };
-    if (maxLapNum >= 15) return { sessionType: "GP", confidence: "high", reason: `Race length (${maxLapNum + 1} laps)` };
-    if (sessionLen >= 4 && fuelMax < 15) {
-      return { sessionType: "SPRINT", confidence: "high", reason: "No-pit Sprint fuel load in 25%+/35%+ weekend" };
-    }
-    if (sessionLen >= 4 && fuelMax >= 15) {
-      return { sessionType: "GP", confidence: "medium", reason: "GP fuel load in 25%+ weekend" };
-    }
-    if (sessionLen === 3) return { sessionType: "GP", confidence: "medium", reason: "5-lap Short/Online Race" };
-    return { sessionType: "SPRINT", confidence: "medium", reason: "Short no-pit race" };
+    return classifyRaceVariant({
+      sourceLabel: "ruleSet=1",
+      isSprintWeekend,
+      filenameHint,
+      hasPitWindow,
+      gameMode,
+      maxLapNum,
+      totalLaps,
+      sessionLen,
+      fuelMax,
+    });
   }
   if (ruleSet === 0) {
     if (
@@ -536,6 +699,9 @@ export class F1SrtAdapter implements TelemetryAdapter {
       "gameMode",
       "ruleSet",
       "sessionLength",
+      "sessionType",
+      "isSprintWeekend",
+      "totalLaps",
       "eqCarPerf",
       "weather",
       "track_temp",
@@ -1190,6 +1356,14 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const gameMode = Math.round(Number(getDominant("gameMode", new Set(["0"])) ?? 0));
       const ruleSet = Math.round(Number(getDominant("ruleSet", new Set(["-1"])) ?? -1));
       const sessionLen = Math.round(Number(getDominant("sessionLength") ?? 0));
+      const rawSessionTypeStr = getDominant("sessionType", new Set(["0", "-1"]));
+      const rawSessionTypeNum = rawSessionTypeStr !== null ? Math.round(Number(rawSessionTypeStr)) : -1;
+      const sessionTypeCode = Number.isFinite(rawSessionTypeNum) && rawSessionTypeNum > 0 ? rawSessionTypeNum : -1;
+      const rawSprintWkndStr = getDominant("isSprintWeekend", new Set(["-1"]));
+      const isSprintWeekend: boolean | null =
+        rawSprintWkndStr === "1" ? true : rawSprintWkndStr === "0" ? false : null;
+      const totalLaps = Math.round(Number(getDominant("totalLaps", new Set(["0"])) ?? 0));
+      const filenameYearNum = filenameYear ? Number.parseInt(filenameYear, 10) : null;
       const eqPerf = Math.round(Number(getDominant("eqCarPerf") ?? 0)) === 1;
       const weatherCode = Math.round(Number(getDominant("weather") ?? 0));
       const weather = decodeWeather(weatherCode);
@@ -1204,6 +1378,10 @@ export class F1SrtAdapter implements TelemetryAdapter {
           : "";
 
       const { sessionType, confidence, reason } = classifySession({
+        sessionTypeCode,
+        isSprintWeekend,
+        filenameYear: Number.isFinite(filenameYearNum ?? NaN) ? filenameYearNum : null,
+        totalLaps,
         ruleSet,
         gameMode,
         sessionLen,

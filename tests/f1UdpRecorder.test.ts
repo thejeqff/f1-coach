@@ -710,4 +710,169 @@ describe("EA Sports F1 UDP recorder (F1 24 / 25 / 26)", () => {
     expect(msgs).toContain("ERS FAULT (system unavailable)");
     expect(msgs.some((m) => m.includes("0% -> 1%"))).toBe(false);
   });
+
+  it("classifies FP1-FP3, Q1-Q3, SQ1-SQ3, Sprint, GP, and Time Trial accurately from F1 UDP sessionType and m_weekendStructure (even with Hotlap ERS / low fuel in Practice)", async () => {
+    const makeCustomSessionPacket = (opts: {
+      sessionType: number;
+      ruleSet: number;
+      gameMode?: number;
+      weekendStructure?: number[];
+      totalLaps?: number;
+    }) => {
+      const pkt = makeSessionPacket(2026, 1, 7, 1000);
+      const dv = new DataView(pkt.buffer);
+      const b = F1_HEADER_BYTES;
+      dv.setUint8(b + 3, opts.totalLaps ?? 0);
+      dv.setUint8(b + 6, opts.sessionType);
+      dv.setUint8(b + 665, opts.gameMode ?? 28); // Driver Career
+      dv.setUint8(b + 666, opts.ruleSet);
+      if (opts.weekendStructure && opts.weekendStructure.length > 0) {
+        dv.setUint8(b + 703, opts.weekendStructure.length);
+        opts.weekendStructure.forEach((st, idx) => dv.setUint8(b + 704 + idx, st));
+      }
+      return pkt;
+    };
+
+    const makeHotlapLowFuelStatus = (frameId: number) => {
+      const pkt = makeCarStatusPacket(2026, frameId);
+      const dv = new DataView(pkt.buffer);
+      const b = F1_HEADER_BYTES;
+      dv.setFloat32(b + 5, 5.5, true); // low fuel (<= 8.5kg) that fooled old heuristic
+      dv.setUint8(b + 41, 2); // Hotlap ERS deploy mode that fooled old heuristic
+      return pkt;
+    };
+
+    const runOneSession = async (
+      sessOpts: Parameters<typeof makeCustomSessionPacket>[0],
+      includeLeadingUnsyncedFrames = false
+    ) => {
+      const state = new F1SessionState();
+      const lines: string[] = [F1_SRT_COLUMNS.join("\t")];
+      if (!includeLeadingUnsyncedFrames) {
+        state.ingestPacket(makeCustomSessionPacket(sessOpts));
+      }
+      state.ingestPacket(makeHotlapLowFuelStatus(1));
+      for (let i = 1; i <= 40; i++) {
+        if (includeLeadingUnsyncedFrames && i === 10) {
+          state.ingestPacket(makeCustomSessionPacket(sessOpts));
+        }
+        state.ingestPacket(makeMotionPacket(2026, i, [i * 20, 0, 0], [65, 0, 0], [0, 0, 1]));
+        state.ingestPacket(makeLapDataPacket(2026, i, 1, i * 20, i * 100));
+        const res = state.ingestPacket(
+          makeCarTelemetryPacket(2026, i, { speedKph: 234, throttle: 1, brake: 0, steer: 0, gear: 7, rpm: 11200 })
+        );
+        if (res.row) lines.push(res.row);
+      }
+      const { payload } = await parseTelemetryFile({
+        file: new File([lines.join("\n")], "F12026-1766795600000.csv", { type: "text/csv" }),
+      });
+      return payload;
+    };
+
+    const stdWeekend = [1, 2, 3, 5, 6, 7, 15];
+    const sprintWeekend = [1, 10, 11, 12, 15, 5, 6, 7, 16];
+
+    // Practice sessions with Hotlap ERS + 5.5kg fuel MUST NOT be misclassified as Qualifying
+    const fp1 = await runOneSession({ sessionType: 1, ruleSet: 0, weekendStructure: stdWeekend });
+    expect(fp1.session_type).toBe("FP1");
+    expect(fp1.session_confidence).toBe("high");
+
+    // Leading unsynced sessionType=0 rows before first Session packet still resolve cleanly
+    const fp2 = await runOneSession({ sessionType: 2, ruleSet: 0, weekendStructure: stdWeekend }, true);
+    expect(fp2.session_type).toBe("FP2");
+    expect(fp2.session_confidence).toBe("high");
+
+    const fp3 = await runOneSession({ sessionType: 3, ruleSet: 0, weekendStructure: stdWeekend });
+    expect(fp3.session_type).toBe("FP3");
+
+    const shortFp = await runOneSession({ sessionType: 4, ruleSet: 0, weekendStructure: stdWeekend });
+    expect(shortFp.session_type).toBe("FP");
+
+    // Qualifying sessions
+    expect((await runOneSession({ sessionType: 5, ruleSet: 0, weekendStructure: stdWeekend })).session_type).toBe("Q1");
+    expect((await runOneSession({ sessionType: 6, ruleSet: 0, weekendStructure: stdWeekend })).session_type).toBe("Q2");
+    expect((await runOneSession({ sessionType: 7, ruleSet: 0, weekendStructure: stdWeekend })).session_type).toBe("Q3");
+    expect((await runOneSession({ sessionType: 8, ruleSet: 0, weekendStructure: stdWeekend })).session_type).toBe("Q");
+    expect((await runOneSession({ sessionType: 9, ruleSet: 0, weekendStructure: stdWeekend })).session_type).toBe("Q");
+
+    // Sprint Qualifying (Sprint Shootout) sessions are distinct from Q1-Q3 in F1 24/25/26
+    expect((await runOneSession({ sessionType: 10, ruleSet: 0, weekendStructure: sprintWeekend })).session_type).toBe("SQ1");
+    expect((await runOneSession({ sessionType: 11, ruleSet: 0, weekendStructure: sprintWeekend })).session_type).toBe("SQ2");
+    expect((await runOneSession({ sessionType: 12, ruleSet: 0, weekendStructure: sprintWeekend })).session_type).toBe("SQ3");
+    expect((await runOneSession({ sessionType: 13, ruleSet: 0, weekendStructure: sprintWeekend })).session_type).toBe("SQ");
+    expect((await runOneSession({ sessionType: 14, ruleSet: 0, weekendStructure: sprintWeekend })).session_type).toBe("SQ");
+
+    // Race 1 (15) on Sprint weekend = SPRINT; Race 2 (16) on Sprint weekend = GP
+    const sprintRace = await runOneSession({ sessionType: 15, ruleSet: 1, weekendStructure: sprintWeekend, totalLaps: 17 });
+    expect(sprintRace.session_type).toBe("SPRINT");
+    expect(sprintRace.session_confidence).toBe("high");
+
+    const sprintWeekendGp = await runOneSession({ sessionType: 16, ruleSet: 1, weekendStructure: sprintWeekend, totalLaps: 52 });
+    expect(sprintWeekendGp.session_type).toBe("GP");
+    expect(sprintWeekendGp.session_confidence).toBe("high");
+
+    // Race 1 (15) on Standard weekend = GP (even if short / no pit window)
+    const stdGp = await runOneSession({ sessionType: 15, ruleSet: 1, weekendStructure: stdWeekend, totalLaps: 5 });
+    expect(stdGp.session_type).toBe("GP");
+    expect(stdGp.session_confidence).toBe("high");
+
+    // Time Trial
+    const tt = await runOneSession({ sessionType: 18, ruleSet: 2, gameMode: 5 });
+    expect(tt.session_type).toBe("TIME TRIAL");
+    expect(tt.session_confidence).toBe("high");
+
+    // Ensure isSprintWeekend is never leaked into Auto-Discovered Parameters
+    expect(sprintRace.constant_groups?.["Auto-Discovered Parameters"]?.["Is Sprint Weekend"]).toBeUndefined();
+  });
+
+  it("splits F1 recording cleanly if m_sessionType changes on the same sessionUID", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "f1-udp-sess-split-"));
+    const ctrl = createF1RecorderController({
+      out: tmpDir,
+      port: 0,
+      controlPort: 0,
+      noControl: true,
+      idleMs: 15000,
+    });
+
+    try {
+      const sQ1 = makeSessionPacket(2026, 1, 7, 1000);
+      new DataView(sQ1.buffer).setUint8(F1_HEADER_BYTES + 6, 5); // Q1
+      ctrl.handleMessage(sQ1);
+      for (let i = 1; i <= 125; i++) {
+        const lap = makeLapDataPacket(2026, i, 1, i * 5, i * 50);
+        new DataView(lap.buffer).setUint8(F1_HEADER_BYTES + 44, 4);
+        new DataView(lap.buffer).setUint8(F1_HEADER_BYTES + 45, 2);
+        ctrl.handleMessage(lap);
+        ctrl.handleMessage(
+          makeCarTelemetryPacket(2026, i, { speedKph: 220, throttle: 1, brake: 0, steer: 0, gear: 6, rpm: 11000 })
+        );
+      }
+      const q1File = ctrl.getStatus().file;
+      expect(ctrl.getStatus().recording).toBe(true);
+
+      // Transition to Q2 (sessionType=6) reusing the same sessionUID
+      const sQ2 = makeSessionPacket(2026, 200, 7, 1000);
+      new DataView(sQ2.buffer).setUint8(F1_HEADER_BYTES + 6, 6); // Q2
+      ctrl.handleMessage(sQ2);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(ctrl.getStatus().savedCount).toBe(1);
+      expect(ctrl.getStatus().lastSavedFile).toBe(q1File);
+      expect(ctrl.getStatus().recording).toBe(false);
+
+      const lap2 = makeLapDataPacket(2026, 201, 1, 10, 100);
+      new DataView(lap2.buffer).setUint8(F1_HEADER_BYTES + 44, 4);
+      new DataView(lap2.buffer).setUint8(F1_HEADER_BYTES + 45, 2);
+      ctrl.handleMessage(lap2);
+      ctrl.handleMessage(
+        makeCarTelemetryPacket(2026, 201, { speedKph: 210, throttle: 1, brake: 0, steer: 0, gear: 6, rpm: 10800 })
+      );
+      expect(ctrl.getStatus().recording).toBe(true);
+      expect(ctrl.getStatus().file).not.toBe(q1File);
+    } finally {
+      await ctrl.shutdown();
+      await new Promise((r) => setTimeout(r, 80));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

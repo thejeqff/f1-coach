@@ -116,6 +116,7 @@ export const F1_SRT_COLUMNS = [
   "ruleSet",
   "sessionLength",
   "sessionType",
+  "isSprintWeekend",
   "totalLaps",
   "timeOfDay",
   "weather",
@@ -355,6 +356,21 @@ export function decodeSessionPacket(buf, header) {
   const timeOfDay = view.byteLength > base + 670 ? view.getUint32(base + 667, true) : 0;
   const sessionLength = view.byteLength > base + 671 ? view.getUint8(base + 671) : 0;
 
+  // m_numSessionsInWeekend(1) at base+703, m_weekendStructure[12] at base+704..715 (F1 24/25/26)
+  const weekendStructure = [];
+  if (view.byteLength >= base + 716) {
+    const declaredCount = Math.min(12, view.getUint8(base + 703));
+    const limit = declaredCount > 0 ? declaredCount : 12;
+    for (let i = 0; i < limit; i++) {
+      const st = view.getUint8(base + 704 + i);
+      if (st > 0) weekendStructure.push(st);
+    }
+  }
+  const hasSprintShootout = weekendStructure.some((st) => st >= 10 && st <= 14);
+  const hasMultiRace = weekendStructure.includes(15) && weekendStructure.includes(16);
+  const isSprintWeekend =
+    weekendStructure.length > 0 ? (hasMultiRace || hasSprintShootout ? 1 : 0) : -1;
+
   let absAssist = 0;
   let tractionCtrlAssist = 0;
   if (isFormat2026(header.packetFormat) && view.byteLength >= 926) {
@@ -370,6 +386,8 @@ export function decodeSessionPacket(buf, header) {
     totalLaps,
     trackLength,
     sessionType,
+    weekendStructure,
+    isSprintWeekend,
     trackId,
     trackName: F1_TRACK_ID_TO_NAME[trackId] ?? `Track ${trackId}`,
     formula,
@@ -943,6 +961,7 @@ export class F1SessionState {
       s?.ruleSet ?? 0,
       s?.sessionLength ?? 0,
       s?.sessionType ?? 0,
+      s?.isSprintWeekend ?? -1,
       s?.totalLaps ?? 0,
       s?.timeOfDay ?? 0,
       s?.weather ?? 0,
@@ -1197,6 +1216,13 @@ export function buildLiveF1TelemetrySnapshot(state, { connected = false, now = D
   const weatherCode = s?.weather ?? 0;
   const safetyCarStatus = s?.safetyCarStatus ?? 0;
   const sessionType = s?.sessionType ?? 0;
+  const isSprintWeekend = s?.isSprintWeekend ?? -1;
+  const sessionLabel =
+    sessionType === 15 && isSprintWeekend === 1
+      ? "Sprint"
+      : sessionType === 16 && isSprintWeekend === 1
+        ? "Grand Prix"
+        : F1_SESSION_TYPE_LABELS[sessionType] ?? "Session";
   const inGarage = (l?.driverStatus ?? -1) === 0 && (t?.speedKph ?? 0) < 5;
 
   return {
@@ -1210,7 +1236,7 @@ export function buildLiveF1TelemetrySnapshot(state, { connected = false, now = D
     session: {
       trackName: s?.trackName ?? null,
       sessionType,
-      sessionLabel: F1_SESSION_TYPE_LABELS[sessionType] ?? "Session",
+      sessionLabel,
       currentLap,
       totalLaps,
       lapProgress: roundNum(lapProgress, 3),
@@ -1639,7 +1665,24 @@ export function createF1RecorderController(opts) {
       if (stream && activeSessionUID && header.sessionUID !== activeSessionUID) {
         closeSession("sessionUID changed", { resetState: false });
       }
+      const prevSessionType = state.session?.sessionType ?? 0;
       result = state.ingestPacket(msg);
+      const nextSessionType = state.session?.sessionType ?? 0;
+      if (
+        stream &&
+        activeGame === "f1" &&
+        prevSessionType > 0 &&
+        nextSessionType > 0 &&
+        nextSessionType !== prevSessionType
+      ) {
+        closeSession(`sessionType changed (${prevSessionType} -> ${nextSessionType})`, { resetState: false });
+        state.prevLapNum = -1;
+        state.prevLapMs = -1;
+        state.pendingSfCatchup = false;
+        state.lapShift = 0;
+        state.lastEmittedLap = -1;
+        state.lastSessionTime = -1;
+      }
     } catch {
       return;
     }
