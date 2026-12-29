@@ -43,6 +43,7 @@ import {
   classifyAccTyreTemp,
   classifyBrakeTemp,
   classifyDamage,
+  classifyF1WheelDamage,
   classifyTyreTemp,
   classifyWear,
   formatCountdownMs,
@@ -56,6 +57,7 @@ import {
   getActiveAccDamageItems,
   getActiveDamageItems,
   getCompoundColor,
+  getF1WearColor,
   getWearColor,
 } from "../overlay/lib/telemetryFormat.mjs";
 
@@ -434,6 +436,35 @@ describe("Overlay Layout & Telemetry Format Helpers", () => {
     expect(getWearColor(70)).toBe("#ef4444");
     expect(getWearColor(90)).toBe("#ef4444");
 
+    // F1 25 stepped wear/wheel scale: 0-10 green, 11-12 green-yellow, 13-20 yellow,
+    // 21-22 yellow-orange, 23-30 orange, 31-32 orange-red, >32 red
+    expect(getWearColor(0, { sim: "f1" })).toBe("#22c55e");
+    expect(getWearColor(3, { sim: "f1" })).toBe("#22c55e");
+    expect(getWearColor(10, { sim: "f1" })).toBe("#22c55e");
+    expect(getF1WearColor(11)).toBe("#86bc33");
+    expect(getF1WearColor(12)).toBe("#86bc33");
+    expect(getF1WearColor(13)).toBe("#eab308");
+    expect(getF1WearColor(20)).toBe("#eab308");
+    expect(getF1WearColor(21)).toBe("#f2930f");
+    expect(getF1WearColor(22)).toBe("#f2930f");
+    expect(getF1WearColor(23)).toBe("#f97316");
+    expect(getF1WearColor(30)).toBe("#f97316");
+    expect(getF1WearColor(31)).toBe("#f45c2d");
+    expect(getF1WearColor(32)).toBe("#f45c2d");
+    expect(getF1WearColor(32.1)).toBe("#ef4444");
+    expect(getF1WearColor(33)).toBe("#ef4444");
+
+    expect(classifyWear(3, { sim: "f1" })).toBe("good");
+    expect(classifyWear(10, { sim: "f1" })).toBe("good");
+    expect(classifyWear(15, { sim: "f1" })).toBe("warn");
+    expect(classifyWear(33, { sim: "f1" })).toBe("crit");
+
+    expect(classifyF1WheelDamage(3)).toBe("ok");
+    expect(classifyF1WheelDamage(10)).toBe("ok");
+    expect(classifyF1WheelDamage(18)).toBe("minor");
+    expect(classifyF1WheelDamage(25)).toBe("moderate");
+    expect(classifyF1WheelDamage(33)).toBe("severe");
+
     expect(classifyWear(15)).toBe("good");
     expect(classifyWear(45)).toBe("warn");
     expect(classifyWear(70)).toBe("crit");
@@ -457,13 +488,14 @@ describe("Overlay Layout & Telemetry Format Helpers", () => {
       ersFault: true,
       engineBlown: true,
       engineSeized: true,
-      tyres: [12, 0, 0, 0],
+      tyres: [12, 3, 0, 0],
       brakes: [18, 0, 0, 0],
     });
     expect(chips[0].label).toBe("SIDEPOD");
     expect(chips[1].label).toBe("DRS");
     expect(chips.some((c) => c.label === "FLOOR")).toBe(true);
     expect(chips.some((c) => c.label === "FL WHEEL" && c.valueText === "18%")).toBe(true);
+    expect(chips.some((c) => c.label === "FR WHEEL")).toBe(false);
     // Engine / PU / Gearbox / ERS statuses must be excluded
     expect(chips.some((c) => c.label === "ENGINE")).toBe(false);
     expect(chips.some((c) => c.label === "GEARBOX")).toBe(false);

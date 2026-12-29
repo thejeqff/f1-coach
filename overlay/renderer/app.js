@@ -369,8 +369,8 @@ function renderF1Telemetry(d, units) {
     const wearValEl = el(`wear-val-${i}`);
     const wearBarEl = el(`wear-bar-${i}`);
     const tyreCellEl = document.querySelector(`.tyre-cell[data-wheel="${i}"]`);
-    const wearClass = classifyWear(wear);
-    const wearColor = getWearColor(wear);
+    const wearClass = classifyWear(wear, { sim: "f1" });
+    const wearColor = getWearColor(wear, { sim: "f1" });
     wearValEl.textContent = wear !== undefined ? `${Math.round(wear)}%` : "--%";
     wearValEl.className = `wear-val mono ${wearClass}`;
     wearValEl.style.color = wear !== undefined ? wearColor : "";
@@ -430,6 +430,11 @@ function renderF1Telemetry(d, units) {
     const level = classifyDamage(pctVal, fault);
     node.setAttribute("fill", DAMAGE_COLORS[level] || DAMAGE_COLORS.ok);
   };
+  const setWheel = (id, wheelDmgPct) => {
+    const node = el(id);
+    if (!node) return;
+    node.setAttribute("fill", getWearColor(wheelDmgPct, { sim: "f1" }));
+  };
 
   setPart("dmg-fl-wing", dmg?.flWing ?? 0);
   setPart("dmg-fr-wing", dmg?.frWing ?? 0);
@@ -438,10 +443,10 @@ function renderF1Telemetry(d, units) {
   setPart("dmg-diffuser", dmg?.diffuser ?? 0);
   setPart("dmg-sidepod-l", dmg?.sidepod ?? 0);
   setPart("dmg-sidepod-r", dmg?.sidepod ?? 0);
-  setPart("dmg-wheel-fl", Math.max(dmg?.tyres?.[0] ?? 0, dmg?.brakes?.[0] ?? 0));
-  setPart("dmg-wheel-fr", Math.max(dmg?.tyres?.[1] ?? 0, dmg?.brakes?.[1] ?? 0));
-  setPart("dmg-wheel-rl", Math.max(dmg?.tyres?.[2] ?? 0, dmg?.brakes?.[2] ?? 0));
-  setPart("dmg-wheel-rr", Math.max(dmg?.tyres?.[3] ?? 0, dmg?.brakes?.[3] ?? 0));
+  setWheel("dmg-wheel-fl", Math.max(dmg?.tyres?.[0] ?? 0, dmg?.brakes?.[0] ?? 0));
+  setWheel("dmg-wheel-fr", Math.max(dmg?.tyres?.[1] ?? 0, dmg?.brakes?.[1] ?? 0));
+  setWheel("dmg-wheel-rl", Math.max(dmg?.tyres?.[2] ?? 0, dmg?.brakes?.[2] ?? 0));
+  setWheel("dmg-wheel-rr", Math.max(dmg?.tyres?.[3] ?? 0, dmg?.brakes?.[3] ?? 0));
 
   renderDamageChips(getActiveDamageItems(dmg));
 }

@@ -254,14 +254,64 @@ function interpolateHex(hexA, hexB, t) {
   return `#${((1 << 24) + (rr << 16) + (rg << 8) + rb).toString(16).slice(1)}`;
 }
 
+const F1_WEAR_COLORS = {
+  green: "#22c55e",
+  greenYellow: interpolateHex("#22c55e", "#eab308", 0.5),
+  yellow: "#eab308",
+  yellowOrange: interpolateHex("#eab308", "#f97316", 0.5),
+  orange: "#f97316",
+  orangeRed: interpolateHex("#f97316", "#ef4444", 0.5),
+  red: "#ef4444",
+};
+
 /**
- * Smooth green -> yellow -> orange -> red gradient color for F1 tire wear (0% = fresh, 100% = worn).
+ * Color scale for F1 25 tire wear and wheel damage (0% = fresh, 100% = worn):
+ * - 0–10%:  green
+ * - 11–12%: green-yellow
+ * - 13–20%: yellow
+ * - 21–22%: yellow-orange
+ * - 23–30%: orange
+ * - 31–32%: orange-red
+ * - >32%:   red
+ */
+export function getF1WearColor(wearPct) {
+  if (wearPct === null || wearPct === undefined || !Number.isFinite(Number(wearPct))) {
+    return "#a1a1aa";
+  }
+  const w = Math.max(0, Math.min(100, Number(wearPct)));
+  if (w <= 10) return F1_WEAR_COLORS.green;
+  if (w <= 12) return F1_WEAR_COLORS.greenYellow;
+  if (w <= 20) return F1_WEAR_COLORS.yellow;
+  if (w <= 22) return F1_WEAR_COLORS.yellowOrange;
+  if (w <= 30) return F1_WEAR_COLORS.orange;
+  if (w <= 32) return F1_WEAR_COLORS.orangeRed;
+  return F1_WEAR_COLORS.red;
+}
+
+/**
+ * Classify F1 25 wheel wear/damage percentage into damage chip levels.
+ */
+export function classifyF1WheelDamage(pct) {
+  const d = Number(pct ?? 0);
+  if (!Number.isFinite(d) || d <= 10) return "ok";
+  if (d <= 20) return "minor";
+  if (d <= 32) return "moderate";
+  return "severe";
+}
+
+/**
+ * Smooth green -> yellow -> orange -> red gradient color for tire wear (0% = fresh, 100% = worn).
+ * Pass `{ sim: "f1" }` to use the F1 25 stepped thresholds.
+ * Default (ACC):
  * - 0%–20%:  Fresh green (#22c55e)
  * - 20%–45%: Smooth blend green (#22c55e) -> yellow (#eab308)
  * - 45%–70%: Smooth blend yellow (#eab308) -> orange (#f97316) -> red (#ef4444)
  * - 70%+:    Critical red (#ef4444)
  */
-export function getWearColor(wearPct) {
+export function getWearColor(wearPct, { sim } = {}) {
+  if (sim === "f1") {
+    return getF1WearColor(wearPct);
+  }
   if (wearPct === null || wearPct === undefined || !Number.isFinite(Number(wearPct))) {
     return "#a1a1aa";
   }
@@ -276,11 +326,16 @@ export function getWearColor(wearPct) {
 /**
  * Classify tyre wear percentage (0% = fresh, 100% = worn out).
  */
-export function classifyWear(wearPct) {
+export function classifyWear(wearPct, { sim } = {}) {
   if (wearPct === null || wearPct === undefined || !Number.isFinite(Number(wearPct))) {
     return "muted";
   }
   const w = Number(wearPct);
+  if (sim === "f1") {
+    if (w > 32) return "crit";
+    if (w > 10) return "warn";
+    return "good";
+  }
   if (w >= 65) return "crit";
   if (w >= 35) return "warn";
   return "good";
@@ -322,10 +377,11 @@ export const DAMAGE_COLORS = {
 export function getActiveDamageItems(damage) {
   if (!damage) return [];
   const items = [];
-  const pushPct = (label, value) => {
+  const pushPct = (label, value, classifier = classifyDamage) => {
     const pct = Math.round(Number(value ?? 0));
-    if (pct > 0) {
-      items.push({ label, valueText: `${pct}%`, level: classifyDamage(pct) });
+    const level = classifier(pct);
+    if (pct > 0 && level !== "ok") {
+      items.push({ label, valueText: `${pct}%`, level });
     }
   };
   pushPct("FL WING", damage.flWing);
@@ -345,7 +401,7 @@ export function getActiveDamageItems(damage) {
       Number(damage.tyres?.[i] ?? 0),
       Number(damage.brakes?.[i] ?? 0)
     );
-    pushPct(wheelLabels[i], wheelDmg);
+    pushPct(wheelLabels[i], wheelDmg, classifyF1WheelDamage);
   }
 
   const order = { severe: 0, moderate: 1, minor: 2, ok: 3 };
