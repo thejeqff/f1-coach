@@ -208,10 +208,27 @@ function arr5(val) {
 
 /**
  * Fast check whether a UDP datagram looks like a JSON ACC bridge packet.
- * Binary EA Sports F1 packets start with uint16 packetFormat (2024..2027), never 0x7b ('{').
+ * Requires opening '{' (0x7b) and closing '}' (0x7d, ignoring trailing whitespace)
+ * so binary EA Sports WRC packets whose `packet_uid` low byte is 0x7b (123, 379, ...)
+ * are never misidentified as ACC JSON.
  */
 export function isAccUdpPacket(buf) {
-  return buf && buf.length >= 2 && buf[0] === 0x7b;
+  if (!buf || buf.byteLength < 2) return false;
+  const view =
+    buf instanceof DataView
+      ? buf
+      : new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (view.getUint8(0) !== 0x7b) return false;
+  let end = view.byteLength - 1;
+  while (end > 0) {
+    const b = view.getUint8(end);
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) {
+      end--;
+      continue;
+    }
+    return b === 0x7d;
+  }
+  return false;
 }
 
 /**

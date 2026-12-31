@@ -13,12 +13,15 @@ import {
   decodeCarDamagePacket,
   decodeCarStatusPacket,
   decodePacketHeader,
+  decodeSessionPacket,
+  isF1UdpPacket,
 } from "../tools/f1-udp-recorder.mjs";
 import {
   ACC_UDP_PROTO,
   ACC_UDP_VERSION,
   AccSessionState,
   buildLiveAccTelemetrySnapshot,
+  isAccUdpPacket,
 } from "../tools/acc-udp-protocol.mjs";
 import {
   WRC_PACKET_MIN_BYTES,
@@ -792,5 +795,269 @@ describe("Phase 2 Multi-Sim Live Overlay (ACC + EA Sports WRC)", () => {
     expect(accChips.some((c) => c.label === "FRONT" && c.level === "moderate")).toBe(true);
     expect(accChips.some((c) => c.label === "FL SUSP" && c.level === "moderate")).toBe(true);
     expect(accChips.some((c) => c.label === "AERO/CTR" && c.level === "minor")).toBe(true);
+  });
+
+  it("never misclassifies F1 25 (2026 Season Pack, packetId=16 CarTelemetry2, legacy format) or zeroed packets as EA Sports WRC", async () => {
+    const makeF1HeaderBuf = (
+      packetFormat: number,
+      gameYear: number,
+      packetId: number,
+      size: number,
+      frameId = 10
+    ) => {
+      const buf = new ArrayBuffer(size);
+      const dv = new DataView(buf);
+      dv.setUint16(0, packetFormat, true);
+      dv.setUint8(2, gameYear);
+      dv.setUint8(3, 1);
+      dv.setUint8(4, 15);
+      dv.setUint8(5, 1);
+      dv.setUint8(6, packetId);
+      dv.setBigUint64(7, 424242n, true);
+      dv.setFloat32(15, frameId / 60, true);
+      dv.setUint32(19, frameId, true);
+      dv.setUint32(23, frameId, true);
+      dv.setUint8(27, 0);
+      dv.setUint8(28, 255);
+      return new Uint8Array(buf);
+    };
+
+    // F1 25: 2026 Season Pack sends packetFormat=2026 with gameYear=25 and packetId=16 (CarTelemetry2, 269 bytes)
+    const f125PackTelemetry2 = makeF1HeaderBuf(2026, 25, F1_PACKET_ID.CAR_TELEMETRY_2, F1_HEADER_BYTES + 24 * 10);
+    const f126Telemetry2 = makeF1HeaderBuf(2026, 26, F1_PACKET_ID.CAR_TELEMETRY_2, F1_HEADER_BYTES + 24 * 10);
+    const f125PackSession = makeF1HeaderBuf(2026, 25, F1_PACKET_ID.SESSION, 926);
+    const f125Legacy2024 = makeF1HeaderBuf(2024, 25, F1_PACKET_ID.SESSION, 753);
+    const allZeros = new Uint8Array(WRC_PACKET_MIN_BYTES);
+
+    for (const pkt of [f125PackTelemetry2, f126Telemetry2, f125PackSession, f125Legacy2024]) {
+      expect(isF1UdpPacket(pkt)).toBe(true);
+      expect(isWrcUdpPacket(pkt)).toBe(false);
+    }
+    expect(isF1UdpPacket(allZeros)).toBe(false);
+    expect(isWrcUdpPacket(allZeros)).toBe(false);
+
+    // WRC packet whose packet_uid happens to equal 2025 or 2026 must still be classified as WRC, not F1
+    const wrcAtFrame2025 = makeWrcBinaryPacket({ frame: 2025 });
+    const wrcAtFrame2026 = makeWrcBinaryPacket({ frame: 2026 });
+    expect(isF1UdpPacket(wrcAtFrame2025)).toBe(false);
+    expect(isWrcUdpPacket(wrcAtFrame2025)).toBe(true);
+    expect(isF1UdpPacket(wrcAtFrame2026)).toBe(false);
+    expect(isWrcUdpPacket(wrcAtFrame2026)).toBe(true);
+
+    // End-to-end controller check: streaming F1 25 (2026 Season Pack) with CarTelemetry2 never flickers to ea_wrc
+    // and never prematurely closes the active F1 recording session
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-f1-wrc-flicker-"));
+    const controller = createF1RecorderController({
+      out: tmpDir,
+      port: 0,
+      controlPort: 0,
+      noControl: true,
+      standby: true,
+      idleMs: 15000,
+    });
+    const emittedSims: string[] = [];
+    const unsubscribe = controller.subscribeLive((event, payload) => {
+      if (event === "telemetry" && payload?.sim) {
+        emittedSims.push(payload.sim);
+      }
+    });
+
+    try {
+      const patchTo2026Pack = (pkt: Uint8Array) => {
+        const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+        dv.setUint16(0, 2026, true);
+        dv.setUint8(2, 25); // F1 25 gameYear with 2026 packetFormat
+        dv.setBigUint64(7, 424242n, true); // keep same sessionUID
+        return pkt;
+      };
+
+      const sess26 = makeF1HeaderBuf(2026, 25, F1_PACKET_ID.SESSION, 926, 1);
+      const sessDv = new DataView(sess26.buffer);
+      sessDv.setInt8(F1_HEADER_BYTES + 7, 7); // Silverstone
+      sessDv.setUint16(F1_HEADER_BYTES + 4, 5891, true);
+      controller.handleMessage(sess26);
+
+      const lap26 = makeF1HeaderBuf(2026, 25, F1_PACKET_ID.LAP_DATA, F1_HEADER_BYTES + 24 * 57 + 2, 1);
+      const lapDv = new DataView(lap26.buffer);
+      lapDv.setUint8(F1_HEADER_BYTES + 33, 1);
+      lapDv.setUint8(F1_HEADER_BYTES + 44, 4); // on track
+      lapDv.setUint8(F1_HEADER_BYTES + 45, 2); // active
+      controller.handleMessage(lap26);
+
+      const tel26 = makeF1HeaderBuf(2026, 25, F1_PACKET_ID.CAR_TELEMETRY, F1_HEADER_BYTES + 24 * 59 + 3, 1);
+      new DataView(tel26.buffer).setUint16(F1_HEADER_BYTES, 250, true);
+      controller.handleMessage(tel26);
+
+      const activeFile = controller.getStatus().file;
+      expect(controller.getStatus().recording).toBe(true);
+      expect(controller.getLiveTelemetry()?.sim).toBe("f1");
+
+      // Interleave CarTelemetry2 (packetId=16), mismatched-year F1 packets, and zeroed noise
+      for (let f = 2; f <= 8; f++) {
+        controller.handleMessage(makeF1HeaderBuf(2026, 25, F1_PACKET_ID.CAR_TELEMETRY_2, F1_HEADER_BYTES + 24 * 10, f));
+        controller.handleMessage(allZeros);
+        controller.handleMessage(patchTo2026Pack(makeF125SessionPacket(f)));
+        const nextTel = makeF1HeaderBuf(2026, 25, F1_PACKET_ID.CAR_TELEMETRY, F1_HEADER_BYTES + 24 * 59 + 3, f);
+        new DataView(nextTel.buffer).setUint16(F1_HEADER_BYTES, 250 + f, true);
+        controller.handleMessage(nextTel);
+        expect(controller.getLiveTelemetry()?.sim).toBe("f1");
+      }
+
+      expect(controller.getStatus().recording).toBe(true);
+      expect(controller.getStatus().file).toBe(activeFile);
+      expect(emittedSims.every((s) => s === "f1")).toBe(true);
+      expect(emittedSims).not.toContain("ea_wrc");
+    } finally {
+      unsubscribe();
+      await controller.shutdown();
+      await new Promise((r) => setTimeout(r, 80));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces clean F1 25 (2026 DLC) / EA Sports WRC / ACC boundaries (0x7b WRC frames, ACC_OFF isolation, Madrid track ID 42, sim-switch track sync)", async () => {
+    // 1) WRC packets whose packet_uid low byte is 0x7b ('{', i.e. 123, 379, ...) must NOT collide with ACC JSON
+    const wrc123 = makeWrcBinaryPacket({ frame: 123, time: 2.05, stageTime: 2.05, stageDist: 120 });
+    const wrc379 = makeWrcBinaryPacket({ frame: 379, time: 6.31, stageTime: 6.31, stageDist: 380 });
+    expect(wrc123[0]).toBe(0x7b);
+    expect(wrc379[0]).toBe(0x7b);
+    expect(isAccUdpPacket(wrc123)).toBe(false);
+    expect(isAccUdpPacket(wrc379)).toBe(false);
+    expect(isF1UdpPacket(wrc123)).toBe(false);
+    expect(isWrcUdpPacket(wrc123)).toBe(true);
+    expect(isWrcUdpPacket(wrc379)).toBe(true);
+
+    // 2) Official F1 25 / 2026 Season Pack track IDs (39..42 including Madrid = 42)
+    const makeTrackSession = (trackId: number) => {
+      const pkt = makeF125SessionPacket(1);
+      const dv = new DataView(pkt.buffer);
+      dv.setUint16(0, 2026, true);
+      dv.setUint8(2, 25);
+      dv.setInt8(F1_HEADER_BYTES + 7, trackId);
+      return pkt;
+    };
+    expect(decodeSessionPacket(makeTrackSession(39), decodePacketHeader(makeTrackSession(39)))?.trackName).toBe("Silverstone");
+    expect(decodeSessionPacket(makeTrackSession(40), decodePacketHeader(makeTrackSession(40)))?.trackName).toBe("Spielberg");
+    expect(decodeSessionPacket(makeTrackSession(41), decodePacketHeader(makeTrackSession(41)))?.trackName).toBe("Zandvoort");
+    expect(decodeSessionPacket(makeTrackSession(42), decodePacketHeader(makeTrackSession(42)))?.trackName).toBe("Madrid");
+
+    // 3) ACC_OFF and background ACC pause/garage keepalives must NOT interrupt active F1 or WRC sessions,
+    // and switching ACC -> F1 immediately updates status.track without leaking the old ACC track
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-cross-sim-"));
+    const controller = createF1RecorderController({
+      out: tmpDir,
+      port: 0,
+      controlPort: 0,
+      noControl: true,
+      standby: true,
+      idleMs: 15000,
+    });
+    const emittedEvents: Array<{ event: string; sim?: string; track?: string | null }> = [];
+    const unsubscribe = controller.subscribeLive((event, payload) => {
+      emittedEvents.push({
+        event,
+        sim: payload?.sim,
+        track: payload?.track ?? payload?.session?.trackName,
+      });
+    });
+
+    try {
+      // Start an ACC live session at Spa, then switch directly to F1 25 (2026 DLC) at Madrid (trackId 42)
+      const accLive = new TextEncoder().encode(
+        JSON.stringify({
+          proto: ACC_UDP_PROTO,
+          v: ACC_UDP_VERSION,
+          ts: Date.now(),
+          pkt: 10,
+          status: 2,
+          setupMenu: 0,
+          session: 0,
+          sessionIdx: 0,
+          car: "bmw_m4_gt3",
+          track: "spa",
+          trackLen: 7004,
+          lap: 0,
+          lapDistN: 0.1,
+          lapMs: 10000,
+          spd: 180,
+          rpm: 6500,
+          gear: 4,
+          thr: 0.9,
+          brk: 0,
+          fuel: 40,
+          maxFuel: 120,
+          tP: [26.5, 26.5, 26.4, 26.4],
+          tT: [85, 85, 82, 82],
+          bT: [350, 350, 300, 300],
+          dmg: [0, 0, 0, 0, 0],
+        })
+      );
+      controller.handleMessage(accLive);
+      expect(controller.getLiveTelemetry()?.sim).toBe("acc");
+      expect(controller.getStatus().track).toBe("spa");
+
+      // Switch to F1 25 2026 DLC at Madrid (session packet before first CSV row opens)
+      controller.handleMessage(makeTrackSession(42));
+      expect(controller.getLiveTelemetry()?.sim).toBe("f1");
+      expect(controller.getStatus().track).toBe("Madrid");
+
+      // Open F1 recording
+      const lapBuf = makeF125LapPacket(2, 1, 500);
+      const lapDv = new DataView(lapBuf.buffer);
+      lapDv.setUint16(0, 2026, true);
+      lapDv.setUint8(2, 25);
+      lapDv.setUint8(F1_HEADER_BYTES + 44, 4);
+      lapDv.setUint8(F1_HEADER_BYTES + 45, 2);
+      controller.handleMessage(lapBuf);
+      const telBuf = makeF125TelemetryPacket(2);
+      const telDv = new DataView(telBuf.buffer);
+      telDv.setUint16(0, 2026, true);
+      telDv.setUint8(2, 25);
+      controller.handleMessage(telBuf);
+      const f1File = controller.getStatus().file;
+      expect(controller.getStatus().recording).toBe(true);
+
+      // Stray ACC_OFF and ACC pause/garage keepalive packets must be ignored while F1 is active
+      const accOff = new TextEncoder().encode(
+        JSON.stringify({ proto: ACC_UDP_PROTO, v: ACC_UDP_VERSION, ts: Date.now(), status: 0 })
+      );
+      const accPauseKa = new TextEncoder().encode(
+        JSON.stringify({
+          proto: ACC_UDP_PROTO,
+          v: ACC_UDP_VERSION,
+          ts: Date.now(),
+          status: 3,
+          setupMenu: 1,
+          track: "spa",
+          car: "bmw_m4_gt3",
+          session: 0,
+          sessionIdx: 0,
+        })
+      );
+      controller.handleMessage(accOff);
+      controller.handleMessage(accPauseKa);
+      expect(controller.getStatus().recording).toBe(true);
+      expect(controller.getStatus().file).toBe(f1File);
+      expect(controller.getLiveTelemetry()?.sim).toBe("f1");
+
+      // Switch to EA Sports WRC and verify frame 123 (0x7b) is recorded, not dropped
+      controller.handleMessage(wrc123);
+      expect(controller.getLiveTelemetry()?.sim).toBe("ea_wrc");
+      expect(controller.getStatus().rows).toBe(1);
+      controller.handleMessage(wrc379);
+      expect(controller.getStatus().rows).toBe(2);
+
+      // Stray ACC_OFF must not interrupt active WRC recording either
+      controller.handleMessage(accOff);
+      expect(controller.getLiveTelemetry()?.sim).toBe("ea_wrc");
+      expect(controller.getStatus().recording).toBe(true);
+      expect(emittedEvents.some((e) => e.event === "telemetry" && e.sim === "f1")).toBe(true);
+      expect(emittedEvents.some((e) => e.event === "telemetry" && e.sim === "ea_wrc")).toBe(true);
+    } finally {
+      unsubscribe();
+      await controller.shutdown();
+      await new Promise((r) => setTimeout(r, 80));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

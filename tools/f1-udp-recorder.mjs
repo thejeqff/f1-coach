@@ -96,10 +96,14 @@ export const F1_TRACK_ID_TO_NAME = {
   30: "Miami",
   31: "Las Vegas",
   32: "Lusail",
-  33: "Silverstone", // Reverse layouts (F1 25+)
+  33: "Silverstone", // Legacy/alternate reverse layout IDs
   34: "Spielberg",
   35: "Zandvoort",
   36: "Madrid",
+  39: "Silverstone", // Official F1 25 / 2026 Season Pack reverse layouts
+  40: "Spielberg",
+  41: "Zandvoort",
+  42: "Madrid", // Official F1 25 2026 Season Pack / F1 26 Madrid (Madring)
 };
 
 /**
@@ -264,6 +268,41 @@ export function decodePacketHeader(buf) {
     playerCarIndex: view.getUint8(27),
     secondaryPlayerCarIndex: view.getUint8(28),
   };
+}
+
+/**
+ * Fast structural check whether a UDP datagram has a valid EA Sports F1
+ * (F1 23 / 24 / 25 / 26 & F1 25 2026 Season Pack) 29-byte PacketHeader.
+ * Note: m_gameYear is the game's release year (e.g. 25 for F1 25) and does NOT
+ * always equal m_packetFormat % 100 (e.g. F1 25 2026 Season Pack sends
+ * packetFormat=2026 with gameYear=25, and legacy UDP formats send 2024/2023
+ * with gameYear=25).
+ */
+export function isF1UdpPacket(buf) {
+  if (!buf || buf.byteLength < F1_HEADER_BYTES) return false;
+  const view = toDataView(buf);
+  // Reject JSON (ACC bridge packets start with '{')
+  if (view.getUint8(0) === 0x7b) return false;
+  const packetFormat = view.getUint16(0, true);
+  const gameYear = view.getUint8(2);
+  const packetVersion = view.getUint8(5);
+  const packetId = view.getUint8(6);
+  const sessionTime = view.getFloat32(15, true);
+  const playerCarIndex = view.getUint8(27);
+  const secondaryPlayerCarIndex = view.getUint8(28);
+  return (
+    packetFormat >= 2020 &&
+    packetFormat <= 2039 &&
+    gameYear >= 20 &&
+    gameYear <= 39 &&
+    packetVersion >= 1 &&
+    packetVersion <= 20 &&
+    packetId <= 31 &&
+    Number.isFinite(sessionTime) &&
+    sessionTime >= 0 &&
+    (playerCarIndex <= 31 || playerCarIndex === 255) &&
+    (secondaryPlayerCarIndex <= 31 || secondaryPlayerCarIndex === 255)
+  );
 }
 
 function isFormat2026(packetFormat) {
@@ -1416,6 +1455,7 @@ export function createF1RecorderController(opts) {
   let rows = 0;
   let lastPacketAt = 0;
   let lastLiveEmitAt = 0;
+  let lastEmittedConnected = false;
   let savedCount = 0;
   let lastSavedFile = "";
   let lastError = "";
@@ -1451,6 +1491,7 @@ export function createF1RecorderController(opts) {
     const snap = getLiveTelemetry();
     if (!snap) return;
     lastLiveEmitAt = now;
+    lastEmittedConnected = Boolean(snap.connected);
     emitLive("telemetry", snap);
   };
 
@@ -1582,15 +1623,36 @@ export function createF1RecorderController(opts) {
   };
 
   const handleMessage = (msg) => {
-    if (isAccUdpPacket(msg)) {
-      const pkt = decodeAccUdpPacket(msg);
-      if (!pkt) return;
+    const accPkt = isAccUdpPacket(msg) ? decodeAccUdpPacket(msg) : null;
+    if (accPkt) {
+      const accStatus = accPkt.status === undefined ? 2 : Number(accPkt.status);
+      const isAccLiveDrive = accStatus === 2 && !(Number(accPkt.setupMenu) > 0);
+      const otherSimActive =
+        (activeGame && activeGame !== "acc") ||
+        (!accState.sessionKey && lastLiveGame && lastLiveGame !== "acc");
+
+      // Never let ACC_OFF or background pause/garage keepalives interrupt an active F1 or WRC session
+      if (accStatus === 0) {
+        if (otherSimActive) return;
+        const result = accState.ingestPacket(accPkt);
+        if (result.sessionEnded && stream && activeGame === "acc") {
+          closeSession(result.reason || "ACC session ended", { resetState: true });
+        }
+        lastEmittedConnected = false;
+        emitLive("snapshot", { status: getStatus(), telemetry: getLiveTelemetry() });
+        return;
+      }
+      if (!isAccLiveDrive && otherSimActive) {
+        return;
+      }
+
+      const simSwitched = lastLiveGame !== "acc";
       lastPacketAt = Date.now();
       lastLiveGame = "acc";
       if (stream && activeGame && activeGame !== "acc") {
         closeSession("switched to ACC stream");
       }
-      const result = accState.ingestPacket(pkt);
+      const result = accState.ingestPacket(accPkt);
       if (result.sessionEnded && stream) {
         closeSession(result.reason || "ACC session ended", { resetState: true });
       } else if (result.sessionChanged && stream) {
@@ -1601,7 +1663,73 @@ export function createF1RecorderController(opts) {
         stream.write(result.row + "\n");
         rows++;
       }
-      maybeEmitTelemetry(false);
+      if (simSwitched) emitStatus();
+      maybeEmitTelemetry(simSwitched);
+      return;
+    }
+
+    if (isF1UdpPacket(msg)) {
+      const simSwitched = lastLiveGame !== "f1";
+      lastPacketAt = Date.now();
+      lastLiveGame = "f1";
+
+      let result;
+      try {
+        const header = decodePacketHeader(msg);
+        if (stream && activeGame && activeGame !== "f1") {
+          closeSession("switched to F1 stream");
+        }
+        if (header.packetId === F1_PACKET_ID.EVENT) {
+          const evt = decodeEventPacket(msg);
+          if (evt?.code === "SEND") {
+            closeSession("session ended (SEND)");
+            emitStatus();
+            return;
+          }
+          // Only treat SSTA as a new session when it belongs to a different
+          // sessionUID. Same-UID SSTAs (garage / practice-programme transitions)
+          // keep appending to the current file; true restarts are caught below
+          // via the lap counter reset or the sessionUID change check.
+          if (evt?.code === "SSTA" && stream && header.sessionUID !== activeSessionUID) {
+            closeSession("new session (SSTA)");
+          }
+        }
+        if (stream && activeSessionUID && header.sessionUID !== activeSessionUID) {
+          closeSession("sessionUID changed", { resetState: false });
+        }
+        const prevSessionType = state.session?.sessionType ?? 0;
+        result = state.ingestPacket(msg);
+        const nextSessionType = state.session?.sessionType ?? 0;
+        if (
+          stream &&
+          activeGame === "f1" &&
+          prevSessionType > 0 &&
+          nextSessionType > 0 &&
+          nextSessionType !== prevSessionType
+        ) {
+          closeSession(`sessionType changed (${prevSessionType} -> ${nextSessionType})`, { resetState: false });
+          state.prevLapNum = -1;
+          state.prevLapMs = -1;
+          state.pendingSfCatchup = false;
+          state.lapShift = 0;
+          state.lastEmittedLap = -1;
+          state.lastSessionTime = -1;
+        }
+      } catch {
+        return;
+      }
+
+      if (result.row && !manualPaused) {
+        if (result.lapReset && stream && activeGame === "f1") {
+          closeSession("session restarted (lap counter reset)", { resetState: false });
+        }
+        if (!stream) openSession(result.header);
+        stream.write(result.row + "\n");
+        rows++;
+      }
+
+      if (simSwitched) emitStatus();
+      maybeEmitTelemetry(simSwitched);
       return;
     }
 
@@ -1612,6 +1740,7 @@ export function createF1RecorderController(opts) {
       } catch {
         return;
       }
+      const simSwitched = lastLiveGame !== "wrc";
       lastPacketAt = Date.now();
       lastLiveGame = "wrc";
       if (stream && activeGame && activeGame !== "wrc") {
@@ -1633,75 +1762,16 @@ export function createF1RecorderController(opts) {
           }
         }
       }
-      maybeEmitTelemetry(false);
+      if (simSwitched) emitStatus();
+      maybeEmitTelemetry(simSwitched);
       return;
     }
-
-    if (msg.length < F1_HEADER_BYTES) return;
-    lastPacketAt = Date.now();
-    lastLiveGame = "f1";
-
-    let result;
-    try {
-      const header = decodePacketHeader(msg);
-      if (stream && activeGame && activeGame !== "f1") {
-        closeSession("switched to F1 stream");
-      }
-      if (header.packetId === F1_PACKET_ID.EVENT) {
-        const evt = decodeEventPacket(msg);
-        if (evt?.code === "SEND") {
-          closeSession("session ended (SEND)");
-          emitStatus();
-          return;
-        }
-        // Only treat SSTA as a new session when it belongs to a different
-        // sessionUID. Same-UID SSTAs (garage / practice-programme transitions)
-        // keep appending to the current file; true restarts are caught below
-        // via the lap counter reset or the sessionUID change check.
-        if (evt?.code === "SSTA" && stream && header.sessionUID !== activeSessionUID) {
-          closeSession("new session (SSTA)");
-        }
-      }
-      if (stream && activeSessionUID && header.sessionUID !== activeSessionUID) {
-        closeSession("sessionUID changed", { resetState: false });
-      }
-      const prevSessionType = state.session?.sessionType ?? 0;
-      result = state.ingestPacket(msg);
-      const nextSessionType = state.session?.sessionType ?? 0;
-      if (
-        stream &&
-        activeGame === "f1" &&
-        prevSessionType > 0 &&
-        nextSessionType > 0 &&
-        nextSessionType !== prevSessionType
-      ) {
-        closeSession(`sessionType changed (${prevSessionType} -> ${nextSessionType})`, { resetState: false });
-        state.prevLapNum = -1;
-        state.prevLapMs = -1;
-        state.pendingSfCatchup = false;
-        state.lapShift = 0;
-        state.lastEmittedLap = -1;
-        state.lastSessionTime = -1;
-      }
-    } catch {
-      return;
-    }
-
-    if (result.row && !manualPaused) {
-      if (result.lapReset && stream && activeGame === "f1") {
-        closeSession("session restarted (lap counter reset)", { resetState: false });
-      }
-      if (!stream) openSession(result.header);
-      stream.write(result.row + "\n");
-      rows++;
-    }
-
-    maybeEmitTelemetry(false);
   };
 
   const pauseRecording = () => {
     manualPaused = true;
     state.pendingManualResume = true;
+    accState.wasPausedOrMenu = true;
     const status = getStatus();
     emitLive("status", status);
     return status;
@@ -1710,6 +1780,7 @@ export function createF1RecorderController(opts) {
   const resumeRecording = () => {
     manualPaused = false;
     state.pendingManualResume = true;
+    accState.wasPausedOrMenu = true;
     const status = getStatus();
     emitLive("status", status);
     return status;
@@ -1776,6 +1847,7 @@ export function createF1RecorderController(opts) {
     const isAcc = activeGame === "acc";
     const isWrc = activeGame === "wrc";
     const isF1 = activeGame === "f1";
+    const effectiveGame = activeGame || lastLiveGame;
     const gameLabel = isAcc
       ? "Assetto Corsa Competizione"
       : isWrc
@@ -1783,13 +1855,14 @@ export function createF1RecorderController(opts) {
         : isF1
           ? "EA Sports F1 (24 / 25 / 26)"
           : "F1 24/25/26 + ACC + WRC";
-    const trackLabel = isAcc
-      ? accState.track
-      : isWrc
-        ? wrcState.stageLabel
-        : isF1
-          ? state.session?.trackName ?? null
-          : accState.track || wrcState.stageLabel || state.session?.trackName || null;
+    const trackLabel =
+      effectiveGame === "acc"
+        ? accState.track
+        : effectiveGame === "wrc"
+          ? wrcState.stageLabel
+          : effectiveGame === "f1"
+            ? state.session?.trackName ?? null
+            : accState.track || wrcState.stageLabel || state.session?.trackName || null;
 
     const getProcessSummary = (key) => {
       const entry = managedProcesses[key];
@@ -1953,8 +2026,14 @@ export function createF1RecorderController(opts) {
   const stopOverlay = () => stopManagedProcess("overlay", "Overlay");
 
   const idleTimer = setInterval(() => {
+    const now = Date.now();
+    if (lastEmittedConnected && lastPacketAt > 0 && now - lastPacketAt >= 3000) {
+      lastEmittedConnected = false;
+      emitStatus();
+      maybeEmitTelemetry(true);
+    }
     if (!stream || lastPacketAt <= 0 || manualPaused) return;
-    const silentMs = Date.now() - lastPacketAt;
+    const silentMs = now - lastPacketAt;
     // ACC streams send explicit pause keepalives, so a silent ACC stream really
     // has stopped. F1 goes quiet in the pause menu / pit garage screens, so keep
     // the same file open and resume it when the same sessionUID comes back.

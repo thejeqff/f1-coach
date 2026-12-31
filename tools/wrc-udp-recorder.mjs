@@ -270,42 +270,117 @@ export function matchWrcStageName(stageLengthM) {
   return best;
 }
 
+function isUnitVector3(x, y, z) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return false;
+  const normSq = x * x + y * y + z * z;
+  return normSq >= 0.5 && normSq <= 1.5;
+}
+
 /**
  * Fast heuristic check whether a UDP datagram is an EA Sports WRC binary `wrc` packet
  * (while rejecting ACC JSON and EA Sports F1 23/24/25/26 headers).
  */
 export function isWrcUdpPacket(buf) {
-  if (!buf || buf.length < WRC_PACKET_MIN_BYTES) return false;
-  // Reject JSON (ACC bridge packets start with '{')
-  if (buf[0] === 0x7b) return false;
+  if (!buf || buf.byteLength < WRC_PACKET_MIN_BYTES) return false;
 
   const view =
     buf instanceof DataView
       ? buf
       : new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 
-  // Reject valid EA Sports F1 headers (packetFormat 2020..2039 + matching gameYear + packetId <= 15)
+  // Reject JSON object datagrams (ACC bridge packets start with '{"' and end with '}')
+  if (
+    view.getUint8(0) === 0x7b &&
+    view.getUint8(1) === 0x22 &&
+    view.getUint8(view.byteLength - 1) === 0x7d
+  ) {
+    return false;
+  }
+
+  // Reject valid EA Sports F1 23/24/25/26 headers (including F1 25 2026 Season Pack
+  // where packetFormat=2026 & gameYear=25, legacy UDP formats, and packetId=16 CarTelemetry2)
   const maybeF1Format = view.getUint16(0, true);
   const maybeF1Year = view.getUint8(2);
+  const maybeF1PacketVersion = view.getUint8(5);
   const maybeF1PacketId = view.getUint8(6);
+  const maybeF1SessionTime = view.getFloat32(15, true);
+  const maybeF1PlayerIdx = view.getUint8(27);
+  const maybeF1SecondaryIdx = view.getUint8(28);
   if (
     maybeF1Format >= 2020 &&
     maybeF1Format <= 2039 &&
-    maybeF1Year === maybeF1Format % 100 &&
-    maybeF1PacketId <= 15
+    maybeF1Year >= 20 &&
+    maybeF1Year <= 39 &&
+    maybeF1PacketVersion >= 1 &&
+    maybeF1PacketVersion <= 20 &&
+    maybeF1PacketId <= 31 &&
+    Number.isFinite(maybeF1SessionTime) &&
+    maybeF1SessionTime >= 0 &&
+    (maybeF1PlayerIdx <= 31 || maybeF1PlayerIdx === 255) &&
+    (maybeF1SecondaryIdx <= 31 || maybeF1SecondaryIdx === 255)
   ) {
     return false;
   }
 
   try {
     const p = decodeWrcPacket(view);
-    if (!Number.isFinite(p.game_total_time) || p.game_total_time < 0) return false;
+    if (!Number.isFinite(p.game_total_time) || p.game_total_time < 0 || p.game_total_time > 1e7) return false;
     if (!Number.isFinite(p.game_delta_time) || p.game_delta_time < 0 || p.game_delta_time > 2) return false;
+    if (p.shiftlights_rpm_valid > 1) return false;
+    if (p.vehicle_gear_maximum < 1 || p.vehicle_gear_maximum > 12) return false;
+    if (p.vehicle_gear_index_neutral > 15) return false;
+    if (p.vehicle_gear_index_reverse > 15 && p.vehicle_gear_index_reverse !== 255) return false;
     if (!Number.isFinite(p.stage_length) || p.stage_length < 0 || p.stage_length > 500000) return false;
+    if (!Number.isFinite(p.stage_current_time) || p.stage_current_time < 0 || p.stage_current_time > 1e6) return false;
+    if (
+      !Number.isFinite(p.stage_current_distance) ||
+      p.stage_current_distance < -500 ||
+      p.stage_current_distance > Math.max(500000, p.stage_length + 5000)
+    ) {
+      return false;
+    }
     if (!Number.isFinite(p.vehicle_throttle) || p.vehicle_throttle < -0.05 || p.vehicle_throttle > 1.05) return false;
     if (!Number.isFinite(p.vehicle_brake) || p.vehicle_brake < -0.05 || p.vehicle_brake > 1.05) return false;
+    if (!Number.isFinite(p.vehicle_clutch) || p.vehicle_clutch < -0.05 || p.vehicle_clutch > 1.05) return false;
+    if (!Number.isFinite(p.vehicle_steering) || p.vehicle_steering < -1.05 || p.vehicle_steering > 1.05) return false;
     if (!Number.isFinite(p.vehicle_handbrake) || p.vehicle_handbrake < -0.05 || p.vehicle_handbrake > 1.05) return false;
-    if (!Number.isFinite(p.vehicle_engine_rpm_max) || p.vehicle_engine_rpm_max < 0 || p.vehicle_engine_rpm_max > 30000) {
+    if (!Number.isFinite(p.vehicle_engine_rpm_max) || p.vehicle_engine_rpm_max < 500 || p.vehicle_engine_rpm_max > 25000) {
+      return false;
+    }
+    if (
+      !Number.isFinite(p.vehicle_engine_rpm_idle) ||
+      p.vehicle_engine_rpm_idle < 0 ||
+      p.vehicle_engine_rpm_idle > p.vehicle_engine_rpm_max
+    ) {
+      return false;
+    }
+    if (
+      !Number.isFinite(p.vehicle_engine_rpm_current) ||
+      p.vehicle_engine_rpm_current < -100 ||
+      p.vehicle_engine_rpm_current > p.vehicle_engine_rpm_max * 1.5
+    ) {
+      return false;
+    }
+    if (
+      !isUnitVector3(p.vehicle_left_direction_x, p.vehicle_left_direction_y, p.vehicle_left_direction_z) ||
+      !isUnitVector3(p.vehicle_forward_direction_x, p.vehicle_forward_direction_y, p.vehicle_forward_direction_z) ||
+      !isUnitVector3(p.vehicle_up_direction_x, p.vehicle_up_direction_y, p.vehicle_up_direction_z)
+    ) {
+      return false;
+    }
+    const dotLF =
+      p.vehicle_left_direction_x * p.vehicle_forward_direction_x +
+      p.vehicle_left_direction_y * p.vehicle_forward_direction_y +
+      p.vehicle_left_direction_z * p.vehicle_forward_direction_z;
+    const dotLU =
+      p.vehicle_left_direction_x * p.vehicle_up_direction_x +
+      p.vehicle_left_direction_y * p.vehicle_up_direction_y +
+      p.vehicle_left_direction_z * p.vehicle_up_direction_z;
+    const dotFU =
+      p.vehicle_forward_direction_x * p.vehicle_up_direction_x +
+      p.vehicle_forward_direction_y * p.vehicle_up_direction_y +
+      p.vehicle_forward_direction_z * p.vehicle_up_direction_z;
+    if (Math.abs(dotLF) > 0.35 || Math.abs(dotLU) > 0.35 || Math.abs(dotFU) > 0.35) {
       return false;
     }
     return true;
