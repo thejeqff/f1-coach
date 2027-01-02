@@ -1183,4 +1183,12 @@ describe("ACC UDP protocol & recorder", () => {
     });
     expect(midRaceParsed.payload.laps.map((l) => l.lap_number)).toEqual([5, 6, 7]);
   });
+
+  it("promotes globalCheq=1 to flags_status=5 when ACC g.flag is not 5", () => {
+    const state = new AccSessionState();
+    const res = state.ingestPacket(makeAccPacket({ pkt: 99, flag: 7, globalCheq: 1 }));
+    expect(res.row).not.toBeNull();
+    const cols = res.row!.split("\t");
+    expect(cols[ACC_SRT_COLUMNS.indexOf("flags_status")]).toBe("5");
+  });
 });

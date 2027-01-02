@@ -731,6 +731,9 @@ function startRecorder(opts) {
     rows = 0;
     lastDist = 0;
     lastFrameCount = "";
+    if (reason === "stage finish") {
+      s.write("# stage_finished=1\n");
+    }
     s.end(() => {
       if (count >= 30) {
         fs.renameSync(tPath, fPath);

@@ -22,6 +22,7 @@ import {
   detectLapCorners60Hz,
   downsampleLapTrace,
   isPhysicallyPlausibleLapTime,
+  isRaceSessionType,
   recordExtraChannelSample,
   round1,
   round2,
@@ -172,6 +173,7 @@ const FLAG_MAP: Record<number, string> = {
   2: "Blue",
   3: "Yellow",
   4: "Red",
+  5: "Checkered",
 };
 
 const GAME_MODE_MAP: Record<number, string> = {
@@ -742,6 +744,8 @@ export class F1SrtAdapter implements TelemetryAdapter {
     let lastLoggedAirTemp: number | null = null;
     let prevSc: number | null = null;
     let prevFlag: number | null = null;
+    let sawCheckeredFlag = false;
+    let finalResultStatus = 0;
     let prevPos: number | null = null;
     let prevErsMode: number | null = null;
     let ersModeChanges = 0;
@@ -1180,10 +1184,17 @@ export class F1SrtAdapter implements TelemetryAdapter {
       prevSc = sc;
 
       const flag = Math.round(getNum(parts, "flags_status", 0));
+      if (flag === 5) sawCheckeredFlag = true;
       if (prevFlag !== null && flag !== prevFlag) {
         pushEvent("FLAG", `Track Flag: ${FLAG_MAP[prevFlag] ?? prevFlag} -> ${FLAG_MAP[flag] ?? flag}`);
       }
       prevFlag = flag;
+
+      if (colIdx["resultStatus"] !== undefined) {
+        const resStatus = Math.round(getNum(parts, "resultStatus", 0));
+        if (resStatus === 3) sawCheckeredFlag = true;
+        if (resStatus >= 3) finalResultStatus = resStatus;
+      }
 
       if (racePos > 0) {
         if (prevPos !== null && racePos !== prevPos && validRows > STARTUP_SYNC_WINDOW) {
@@ -1448,6 +1459,33 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const gridRaw = Math.round(Number(getDominant("startGridPosition", new Set(["-1"])) ?? -1));
       if (gridRaw >= 0) sessionRules["Start Grid Position"] = `P${gridRaw + 1}`;
 
+      const isRace =
+        isRaceSessionType(sessionType) ||
+        (sessionTypeCode >= 15 && sessionTypeCode <= 17);
+      let completionStatus: string;
+      if (!isRace) {
+        completionStatus = sawCheckeredFlag
+          ? `Non-Race Session (${sessionType}) — Session Ended (Checkered Flag Observed)`
+          : `Non-Race Session (${sessionType})`;
+      } else if (finalResultStatus === 5) {
+        completionStatus = "Disqualified (DSQ) — Did NOT Finish Classified";
+      } else if (finalResultStatus === 4) {
+        completionStatus = "Did Not Finish (DNF)";
+      } else if (finalResultStatus === 7) {
+        completionStatus = "Retired";
+      } else if (finalResultStatus === 6) {
+        completionStatus = "Not Classified";
+      } else if (sawCheckeredFlag) {
+        completionStatus = "Race Finished (Checkered Flag Observed)";
+      } else {
+        completionStatus =
+          "Unconfirmed / Likely Incomplete — No Checkered Flag Observed (verify with driver)";
+      }
+      if (colIdx["flags_status"] !== undefined || colIdx["fia_flag"] !== undefined) {
+        sessionRules["Checkered Flag"] = sawCheckeredFlag ? "Observed" : "Not Observed";
+      }
+      sessionRules["Completion Status"] = completionStatus;
+
       const constantGroups: Record<string, Record<string, string>> = {
         "Car Setup": setup,
         Assists: assists,
@@ -1608,6 +1646,7 @@ export class F1SrtAdapter implements TelemetryAdapter {
       const preambleLines: string[] = [
         `SESSION: ${gameDisplayName} | ${regulationYear} Regs | ${carId} @ ${trackCity} (${trackLengthM}m) | ${sessionType}`,
         `Date: ${recordedAt} | Weather: ${weather} (Track ${cToF(trackTempC)}°F / Air ${cToF(airTempC)}°F) | Mode: ${gameModeLabel}`,
+        `Completion Status: ${completionStatus}`,
         "",
         "[CAR SETUP]",
         ...Object.entries(setup).map(([k, v]) => `  ${k}: ${v}`),

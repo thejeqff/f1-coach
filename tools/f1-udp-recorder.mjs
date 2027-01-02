@@ -178,6 +178,7 @@ export const F1_SRT_COLUMNS = [
   "fuel",
   "front_brake_bias",
   "flags_status",
+  "resultStatus",
   "wheel_slip_ratio_0",
   "wheel_slip_ratio_1",
   "wheel_slip_ratio_2",
@@ -808,6 +809,8 @@ export class F1SessionState {
     this.pendingManualResume = false;
     this.lastSessionTime = -1;
     this.lastEmittedLap = -1;
+    this.sawCheckeredFlag = false;
+    this.finalResultStatus = 0;
   }
 
   /**
@@ -829,9 +832,26 @@ export class F1SessionState {
       case F1_PACKET_ID.SESSION:
         this.session = decodeSessionPacket(buf, header) ?? this.session;
         break;
-      case F1_PACKET_ID.LAP_DATA:
-        this.lap = decodeLapDataPacket(buf, header) ?? this.lap;
+      case F1_PACKET_ID.LAP_DATA: {
+        const lapData = decodeLapDataPacket(buf, header);
+        if (lapData) {
+          this.lap = lapData;
+          if (lapData.resultStatus === 3) {
+            this.sawCheckeredFlag = true;
+          }
+          if (lapData.resultStatus >= 3) {
+            this.finalResultStatus = lapData.resultStatus;
+          }
+        }
         break;
+      }
+      case F1_PACKET_ID.EVENT: {
+        const evt = decodeEventPacket(buf);
+        if (evt?.code === "CHQF") {
+          this.sawCheckeredFlag = true;
+        }
+        break;
+      }
       case F1_PACKET_ID.CAR_SETUPS:
         this.setup = decodeCarSetupsPacket(buf, header) ?? this.setup;
         break;
@@ -969,7 +989,10 @@ export class F1SessionState {
     return { header, row: null };
   }
 
-  formatSrtRow(emittedLap = Math.max(0, (this.lap?.currentLapNum ?? 1) - 1)) {
+  formatSrtRow(
+    emittedLap = Math.max(0, (this.lap?.currentLapNum ?? 1) - 1),
+    { forceCheckered = false } = {}
+  ) {
     const s = this.session;
     const m = this.motion;
     const l = this.lap;
@@ -989,6 +1012,14 @@ export class F1SessionState {
     const vy = m?.worldVelY ?? 0;
     const vz = m?.worldVelZ ?? 0;
     const reg2026 = t2?.regulations2026 ?? (this.packetFormat >= 2026 ? 1 : 0);
+    const flagsStatus =
+      forceCheckered || this.sawCheckeredFlag || l?.resultStatus === 3
+        ? 5
+        : (st?.vehicleFiaFlags ?? 0);
+    const resultStatus =
+      this.finalResultStatus >= 3
+        ? this.finalResultStatus
+        : (l?.resultStatus ?? 0);
 
     return [
       1, // validBin
@@ -1057,7 +1088,8 @@ export class F1SessionState {
       st?.ersDeployMode ?? 0,
       fmt(st?.fuelInTank ?? 0, 2),
       fmt((st?.frontBrakeBias ?? 0) / 100, 4),
-      st?.vehicleFiaFlags ?? 0,
+      flagsStatus,
+      resultStatus,
       fmt(slip[0], 4),
       fmt(slip[1], 4),
       fmt(slip[2], 4),
@@ -1453,6 +1485,8 @@ export function createF1RecorderController(opts) {
   let activeGame = ""; // "" | "f1" | "acc" | "wrc"
   let lastLiveGame = ""; // "" | "f1" | "acc" | "wrc"
   let rows = 0;
+  let lastF1RowCheckered = false;
+  let lastF1RowResultStatus = 0;
   let lastPacketAt = 0;
   let lastLiveEmitAt = 0;
   let lastEmittedConnected = false;
@@ -1510,13 +1544,37 @@ export function createF1RecorderController(opts) {
         else if (prevGame === "wrc") wrcState.reset();
         else if (prevGame === "f1") state.reset();
       }
+      lastF1RowCheckered = false;
+      lastF1RowResultStatus = 0;
       return;
     }
     const s = stream;
     const tPath = tmpPath;
     const fPath = finalPath;
     const fName = activeFile;
-    const count = rows;
+    let count = rows;
+    if (
+      prevGame === "f1" &&
+      reason !== "session restarted (lap counter reset)" &&
+      state.lastEmittedLap >= 0 &&
+      state.telemetry &&
+      state.lap
+    ) {
+      const pendingCheckered =
+        (state.sawCheckeredFlag || state.finalResultStatus === 3) && !lastF1RowCheckered;
+      const pendingResult =
+        state.finalResultStatus >= 3 && state.finalResultStatus !== lastF1RowResultStatus;
+      if (pendingCheckered || pendingResult) {
+        s.write(
+          state.formatSrtRow(state.lastEmittedLap, {
+            forceCheckered: state.sawCheckeredFlag || state.finalResultStatus === 3,
+          }) + "\n"
+        );
+        count++;
+      }
+    } else if (prevGame === "wrc" && reason === "WRC stage finished") {
+      s.write("# stage_finished=1\n");
+    }
     const minRows = prevGame === "wrc" ? 30 : 120;
     stream = null;
     tmpPath = "";
@@ -1525,6 +1583,8 @@ export function createF1RecorderController(opts) {
     activeSessionUID = "";
     activeGame = "";
     rows = 0;
+    lastF1RowCheckered = false;
+    lastF1RowResultStatus = 0;
     if (resetState) {
       if (prevGame === "acc") accState.reset();
       else if (prevGame === "wrc") wrcState.reset();
@@ -1726,6 +1786,11 @@ export function createF1RecorderController(opts) {
         if (!stream) openSession(result.header);
         stream.write(result.row + "\n");
         rows++;
+        lastF1RowCheckered = state.sawCheckeredFlag || state.lap?.resultStatus === 3;
+        lastF1RowResultStatus =
+          state.finalResultStatus >= 3
+            ? state.finalResultStatus
+            : (state.lap?.resultStatus ?? 0);
       }
 
       if (simSwitched) emitStatus();

@@ -125,4 +125,37 @@ describe("EA Sports WRC UDP recorder & stage CSV parser", () => {
     expect(run2.input_metrics?.pedal_overlap_ms).toBeGreaterThan(0); // intentional LFB preserved!
     expect(fullLaps60Hz[1].version).toBe(2);
   });
+
+  it("parses trailing # stage_finished=1 marker into Session & Rules Completion Status", async () => {
+    const lines: string[] = [
+      "# sim=ea_wrc",
+      "# stage_length=1000",
+      WRC_CSV_COLUMNS.join(","),
+    ];
+    for (let i = 0; i < 15; i++) {
+      lines.push(
+        [
+          String(i + 1), (i * 0.5).toFixed(3), (i * 0.5).toFixed(3), (i * 71.5).toFixed(1), "1000",
+          "25", "25", "3", "5", "6000", "8500",
+          "1", "0", "0", "0", "0",
+          (i * 71.5).toFixed(1), "0", "0",
+          "25", "0", "0",
+          "0", "9.8", "0",
+          "1", "0", "0",
+          "0", "0", "1",
+          "0", "1", "0",
+          "0", "0", "0", "0",
+          "25", "25", "25", "25",
+          "200", "200", "250", "250",
+        ].join(",")
+      );
+    }
+    lines.push("# stage_finished=1");
+
+    const file = new File([lines.join("\n")], "WRC-finished.csv", { type: "text/csv" });
+    const { payload } = await parseTelemetryFile({ file });
+    expect(payload.constant_groups["Session & Rules"]["Finish Marker"]).toBe("Observed (recorder)");
+    expect(payload.constant_groups["Session & Rules"]["Completion Status"]).toContain("Stage Finished");
+    expect(payload.preamble_text).toContain("Completion Status: Stage Finished");
+  });
 });

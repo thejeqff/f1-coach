@@ -129,7 +129,12 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
 
     for (let i = headerIdx + 1; i < lines.length; i++) {
       const raw = lines[i].trim();
-      if (!raw || raw.startsWith("#")) continue;
+      if (!raw) continue;
+      if (raw.startsWith("#")) {
+        const kv = raw.slice(1).trim().match(/^([a-zA-Z0-9_]+)\s*=\s*(.*)$/);
+        if (kv) meta[kv[1].toLowerCase()] = kv[2].trim();
+        continue;
+      }
       const parts = raw.split(delim);
       if (parts.length < 10) continue;
 
@@ -449,6 +454,18 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
 
     if (bestIdx >= 0) laps[bestIdx].is_best = true;
 
+    const stageFinishedMeta =
+      meta["stage_finished"] === "1" || meta["stage_finished"] === "true";
+    const lastAttempt = laps[laps.length - 1];
+    const fullDistanceCovered = Boolean(
+      lastAttempt && !lastAttempt.is_partial && (lastAttempt.coverage_pct ?? 0) >= 98
+    );
+    const completionStatus = stageFinishedMeta
+      ? "Stage Finished (Recorder Detected Finish Stop)"
+      : fullDistanceCovered
+        ? "Likely Finished (Full Stage Distance Covered; No Explicit Finish Flag in WRC UDP)"
+        : "Incomplete / Unfinished Stage Attempt (No Explicit Finish Flag in WRC UDP)";
+
     const basePayload: Omit<ParsedSessionPayload, "preamble_text"> = {
       sim: "ea_wrc",
       game_display_name: "EA Sports WRC",
@@ -475,7 +492,12 @@ export class WrcCsvAdapter implements TelemetryFileAdapter {
       best_lap_s: bestIdx >= 0 ? bestTime : null,
       valid_lap_count: laps.filter((l) => l.is_valid).length,
       total_lap_count: laps.length,
-      constant_groups: {},
+      constant_groups: {
+        "Session & Rules": {
+          "Completion Status": completionStatus,
+          "Finish Marker": stageFinishedMeta ? "Observed (recorder)" : "Not Observed",
+        },
+      },
       assists: {},
       setup: {},
       events: [],

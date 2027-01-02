@@ -580,7 +580,7 @@ export class AccSessionState {
       lapTimeInvalid,
       0, // lapFlag (explicit gameMode handles classification)
       Math.round(Number(p.pos) || 0),
-      Math.round(Number(p.flag) || 0),
+      Number(p.globalCheq) > 0 ? 5 : Math.round(Number(p.flag) || 0),
       fmt(Number(p.pen) || 0, 2),
       Math.round(Number(p.penType) || 0),
       pit,
@@ -798,7 +798,7 @@ export function buildLiveAccTelemetrySnapshot(accState, { connected = false, now
   const rain10 = p.rain10 === undefined ? 0 : Math.round(Number(p.rain10) || 0);
   const grip = intOrDefault(p.grip, -1);
   const sessionType = intOrDefault(p.session, -1);
-  const flag = Math.round(Number(p.flag) || 0);
+  const flag = Number(p.globalCheq) > 0 ? 5 : Math.round(Number(p.flag) || 0);
   const isWet = Number(p.rainTyres) > 0;
 
   const tP = arr4(p.tP).map((v) => roundNum(v, 1));

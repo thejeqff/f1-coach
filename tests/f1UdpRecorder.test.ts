@@ -875,4 +875,61 @@ describe("EA Sports F1 UDP recorder (F1 24 / 25 / 26)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("records F1 CHQF / resultStatus=3 as flags_status=5 and parses Completion Status in srtParser", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwc-f1-chqf-"));
+    const ctrl = createF1RecorderController({
+      out: tmpDir,
+      port: 0,
+      controlPort: 0,
+      noControl: true,
+      idleMs: 15000,
+    });
+
+    const makeEventPacket = (frameId: number, code: string): Uint8Array => {
+      const buf = new ArrayBuffer(F1_HEADER_BYTES + 4);
+      const dv = new DataView(buf);
+      writeHeader(dv, 2026, F1_PACKET_ID.EVENT, frameId);
+      for (let i = 0; i < 4; i++) {
+        dv.setUint8(F1_HEADER_BYTES + i, code.charCodeAt(i));
+      }
+      return new Uint8Array(buf);
+    };
+
+    try {
+      ctrl.handleMessage(makeSessionPacket(2026, 1, 7, 1000));
+      for (let i = 1; i <= 125; i++) {
+        const lap = makeLapDataPacket(2026, i, 1, i * 8, i * 400);
+        new DataView(lap.buffer).setUint8(F1_HEADER_BYTES + 44, 4);
+        new DataView(lap.buffer).setUint8(F1_HEADER_BYTES + 45, 2); // active
+        ctrl.handleMessage(lap);
+        ctrl.handleMessage(
+          makeCarTelemetryPacket(2026, i, { speedKph: 220, throttle: 1, brake: 0, steer: 0, gear: 6, rpm: 11000 })
+        );
+      }
+
+      // CHQF followed immediately by SEND with no CarTelemetry packet in between
+      ctrl.handleMessage(makeEventPacket(200, "CHQF"));
+      const finLap = makeLapDataPacket(2026, 201, 1, 1000, 50000);
+      new DataView(finLap.buffer).setUint8(F1_HEADER_BYTES + 45, 3); // finished
+      ctrl.handleMessage(finLap);
+      ctrl.handleMessage(makeEventPacket(202, "SEND"));
+
+      await new Promise((r) => setTimeout(r, 80));
+      const savedName = ctrl.getStatus().lastSavedFile;
+      expect(savedName).toBeTruthy();
+      const csvText = fs.readFileSync(path.join(tmpDir, savedName!), "utf8");
+      const { payload } = await parseTelemetryFile({
+        file: new File([csvText], savedName!, { type: "text/csv" }),
+      });
+
+      expect(payload.constant_groups["Session & Rules"]["Checkered Flag"]).toBe("Observed");
+      expect(payload.constant_groups["Session & Rules"]["Completion Status"]).toContain("Checkered Flag Observed");
+      expect(payload.preamble_text).toContain("Completion Status: Race Finished (Checkered Flag Observed)");
+    } finally {
+      await ctrl.shutdown();
+      await new Promise((r) => setTimeout(r, 80));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

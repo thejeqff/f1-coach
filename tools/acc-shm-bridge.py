@@ -411,6 +411,7 @@ def build_packet(
         "valid": int(g.isValidLap),
         "pos": int(g.position),
         "flag": int(g.flag),
+        "globalCheq": int(g.GlobalChequered),
         "pen": round(float(g.penaltyTime), 2),
         "penType": int(g.penalty),
         "pit": 2 if g.isInPit else (1 if g.isInPitLane else 0),
